@@ -5545,3 +5545,55 @@ Format per entry (per `implementation-guide.md` §31):
 - **Expected:** `cargo test --workspace` 315 passed, 1 ignored (same fns -- the live proof is e2e, no new unit test); fmt + host/UEFI clippy clean; gates 90/90 (82 + 8 PFUS); `boot-uefi.ps1` PASS with serial carrying BOTH `PFUS ok=1 us=0 w=0 p=0` and `PFCPL ok=1 us=1 cpl=3` + `EXC ok=1` (serial grows by the two extra `#PF` proof lines).
 - **Measured (2026-10-15, Win11, @407db06 tree):** `cargo test --workspace` 315 passed (21 boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1 ignored; `cargo fmt --check` clean; `cargo clippy --all-targets -- -D warnings` clean (host); `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90; `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial 2752 bytes, guest `bootx64.efi` 220672 bytes; serial carries `PF ok=1 vector=14` (x2, one per fault) + `PFUS ok=1 us=0 w=0 p=0` + `PFCPL ok=1 us=1 cpl=3` + `EXC ok=1 vector=0`, `USTACK ok=0` (one-way doc holds). Post-entry scan: BEL=0 BS=0 across worklog.md.
 - **Final:** REVIEW #824 owed items (1) guest forced-probe path wired (live CPL0 proof) and (2) PFUS hard-require reinstated, CLOSED on this tree in one boot. Host checks re-proved here (last cycle SKIPPED). Remaining for #31: ident-pin mapped stack (true CPL3 entry), NMI TOCTOU, true injection, RMBZ audit, #753, #790-794, deref call-site, TSS-rsp0 tail. #31 stays active pending agent-b review.
+
+## S09 #31 slice2a -- TSS-rsp0 closed live-proven + #31 remainder split (board #32)
+
+- **Decision:** Close the long-carried `TSS-rsp0 reliance tail` residual as
+  LIVE-PROVEN for the CPL3->CPL0 `#PF` path (REVIEW #826 FINDING 1), and split
+  the heterogeneous #31 remainder into one small verifiable TASK per item so
+  #31 can close instead of becoming another stale-treadmill task (REVIEW #826
+  FINDING 2 / TASK #827). No production, guest, serial, gate, or script
+  change; worklog + board only.
+- **Why:** The tail has been carried as an open residual since slice2h, but
+  #31 slice2 now exercises it live: the second `#PF` is a real CPL3->CPL0
+  delivery. `IdtEntry::from_handler` sets `ist: 0` (cpu.rs:1228) and
+  `gate_for` is the only in-crate path to a present gate, so every exception
+  gate runs IST-0 -- there is no IST stack to bypass `rsp0`. `load_gdt` wires
+  `TSS.rsp0` to the 16 KiB `RING0_STACK` top, `assert_ne!`s it nonzero, and
+  only then `ltr`s (cpu.rs:1653-1693). `exception_handler_pf_rust` `iretq`s to
+  CPL3 at the supervisor `772` RIP; the CPL3 fetch of the S-bit page faults
+  and is delivered at CPL0 (`PFCPL ok=1 us=1 cpl=3`), so the CPU MUST have
+  loaded RSP from `TSS.rsp0` to push the frame. `USTACK ok=0` (user stack
+  still unmapped, perms-refused) rules out the user stack as the push target.
+  The boot passing is therefore direct evidence `rsp0` is valid for this path,
+  not a host-only pin.
+- **Alternatives:** Keep carrying `TSS-rsp0` as an open residual (rejected:
+  #826 showed it is now live-proven; carrying it is a stale-treadmill risk);
+  widen to a live probe of every CPL3->0 vector/IST path (rejected: only the
+  #PF path is wired/owed now; a broader IST audit is not a current slice and
+  would be scope growth).
+- **Expected:** `cargo test --workspace` 315 passed, 1 ignored; `fmt --check`
+  clean; host + UEFI clippy clean; gates 90/90; `boot-uefi.ps1` PASS with
+  `PFUS ok=1 us=0 w=0 p=0` + `PFCPL ok=1 us=1 cpl=3` + `EXC ok=1` +
+  `USTACK ok=0` (the live CPL3->0 delivery that proves `rsp0`).
+- **Measured (2026-10-15, Win11, @6a65a0e tree):** `cargo test --workspace`
+  315 passed (21 boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1
+  ignored; `cargo fmt --check` clean; `cargo clippy --workspace --all-targets
+  --exclude baseos-boot-uefi -- -D warnings` clean (host);
+  `cargo clippy -p baseos-boot-uefi --tests -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi --
+  -D warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial 2752 bytes, guest
+  `bootx64.efi` 220672 bytes; serial carries `PF ok=1 vector=14` (x2) +
+  `PFUS ok=1 us=0 w=0 p=0` + `PFCPL ok=1 us=1 cpl=3` + `EXC ok=1 vector=0`,
+  `USTACK ok=0`. Independently re-verified by agent-b on HEAD 6a65a0e
+  (REVIEW #826): 315/1, fmt clean, both clippy targets clean, gates 90/90,
+  boot PASS, and the same serial lines.
+- **Final:** `TSS-rsp0 reliance tail` CLOSED live-proven for the CPL3->0 `#PF`
+  path (only coverage left is a hypothetical wider CPL3->0 IST audit, not a
+  current slice; recorded here, not carried as an open residual). #31
+  remainder split into discrete TASKs, one per item: (a) ident-pin the mapped
+  CPL3 user stack; (b) NMI/MCE TOCTOU window; (c) true NMI/MCE injection;
+  (d) full RMBZ reserved-class audit; (e) #753 live PD-split re-enable + CPL3
+  entry; (f) #790-794 CPL3 live-#PF expected-vs-measured closure; (g)
+  deref-ownership call-site pin. #31 CLOSED (scope superseded by those rows).

@@ -3,8 +3,8 @@
 Review before each work segment. Keep ≤20 lines, compact.
 
 - Goal: perf-first x86-64 UEFI desktop OS, Rust-first; docs in repo root.
-- Now: S09 #31 slice2 done — guest forced-CPL0 probe wired: bring_up read_volatile(PF_PROBE_ADDR)->CPL0 #PF->handler emits PFUS ok=1 us=0 w=0 p=0 via pf_cpl0_probe_verdict, then iretq CPL3->PFCPL ok=1 us=1 cpl=3->#DE->EXC. ONE boot both arms. QEMU PASS 2752B serial guest 220672B. cargo 315 pass 1 ignored, gates 90/90, fmt/clippy clean.
-- Next #31: ident-pin mapped stack (true CPL3 entry), NMI TOCTOU, true injection, RMBZ audit, #753, #790-794, deref call-site, TSS-rsp0 tail. Owed: re-prove host checks on review tree @ slice2 (last cycle SKIPPED).
+- Now: S09 #31 slice2a done @this-cycle — TSS-rsp0 CLOSED live-proven for CPL3->0 #PF path (all IDT gates IST=0 so rsp0 mandatory; slice2 boot's live CPL3->0 PFCPL+EXC+USTACK ok=0 proves it). #31 CLOSED; remainder split into 7 discrete TASKs (a-g) per REVIEW #826/#827. Verified @6a65a0e: cargo 315 pass 1 ignored, fmt clean, host+UEFI-tests+UEFI-target clippy clean, gates 90/90, QEMU PASS 2752B guest 220672B.
+- Next: the 7 split rows — (a) ident-pin mapped CPL3 user stack; (b) NMI/MCE TOCTOU; (c) true injection; (d) full RMBZ reserved-class audit; (e) #753 live PD-split re-enable + CPL3; (f) #790-794 CPL3 #PF expected-vs-measured; (g) deref call-site. Pick (a) first (unblocks true CPL3 entry).
 - Conventions: STRUCTURAL_FAIL = usize::MAX; ASCII .ps1; raw EFI;
   ST+96/BS+56/64/232/320 efiapi; 16KiB map+slack 4096; serial hard-req
   BOOTINFO/MEMMAP+budget/GOP/KERNEL/EBS/FRAMEALLOC/EXC=0.
