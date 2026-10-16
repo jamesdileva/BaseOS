@@ -355,24 +355,33 @@ pub fn pf_branch_is_cpl3(cs_raw: u64) -> bool {
     (cs_raw as u16) & 3 == 3
 }
 
-/// Rust body of the `#PF` stub: prove the fault was *caught* (serial
-/// line) then chain into an intentional `#DE` so the single e2e boot proves
-/// BOTH vectors (`PF ok=1 ...` then `EXC ok=1 vector=0`) before parking.
+/// Rust body of the `#PF` stub: prove each fault was *caught* (serial
+/// line) then chain the two halves of the S09 isolation proof so ONE e2e
+/// boot proves BOTH arms plus the intentional `#DE`
+/// (`EXC ok=1 vector=0`) before parking.
 ///
 /// Never returns; `vector` is 14, `code` is the raw CPU-pushed error code
 /// ([`PfError`] decodes bits 0-4), `cr2` is the faulting address, `cs_raw`
 /// is the raw 64-bit pushed CS slot (low 16 bits are the faulting
-/// code-segment selector; `cs & 3` is the faulting CPL). The chain
-/// (`xor eax,eax; div eax`) re-faults through the `#DE` gate whose handler
-/// parks — no `iretq` ever executes, so the CPU-pushed `#PF` error code is
-/// never popped (REVIEW #229 risk 2: safe exactly because nothing returns;
-/// a future returning handler MUST `add rsp,8` before `iretq` or the return
+/// code-segment selector; `cs & 3` is the faulting CPL). Neither arm
+/// returns to the `#PF` frame, so the CPU-pushed `#PF` error code is never
+/// popped (REVIEW #229 risk 2: safe exactly because nothing returns; a
+/// future returning handler MUST `add rsp,8` before `iretq` or the return
 /// frame misaligns).
 ///
-/// S09 slice2cg (live CPL3, #30): one fault emits `PF` plus exactly ONE
-/// specific line — CPL3 faults (`cs & 3 == 3`, see [`pf_branch_is_cpl3`])
-/// emit `PFCPL` via [`pf_cpl_verdict`], CPL0 faults emit `PFUS` via
-/// [`pf_us_verdict`] (REVIEW #801 risk 4: never both lines for one fault).
+/// S09 #31 slice2 (one boot, two faults, exactly one line each — REVIEW
+/// #801 risk 4):
+/// 1. **Forced CPL0 probe** (`cs & 3 == 0`, see [`pf_branch_is_cpl3`]):
+///    [`bring_up_cpu_and_prove_exception`] volatile-reads the unmapped
+///    [`PF_PROBE_ADDR`] guard, so this arm emits `PFUS ok=<0|1> us=0 w=0
+///    p=0` via the combined [`pf_cpl0_probe_verdict`] (vector + U/S=0 +
+///    CR2 + CPL0 — REVIEW #803 residual 1 now live), then `iretq`s to
+///    CPL3 at the supervisor `772` RIP (S09 slice2cg entry).
+/// 2. **Live CPL3** (`cs & 3 == 3`): the CPL3 fetch of that S-bit page
+///    faults U/S=1, P=1 with no PTE surgery, so this arm emits
+///    `PFCPL ok=1 us=1 cpl=3` via [`pf_cpl_verdict`] and chains into an
+///    intentional `#DE`.
+///
 /// REVIEW #803 residual (2): the `iretq` user stack is still the unmapped
 /// `USER_STACK` (`USTACK ok=0` perms-refused) — one-way only, safe because
 /// the S-bit supervisor fetch faults before any stack use. True CPL3 entry
@@ -388,20 +397,62 @@ pub extern "C" fn exception_handler_pf_rust(vector: u64, code: u64, cr2: u64, cs
     // us=1 cpl=3`); a CPL0 delivery keeps the supervisor `PFUS` proof.
     let cs = cs_raw as u16;
     if pf_branch_is_cpl3(cs_raw) {
+        // CPL3 delivery (second fault of the chain): emit the user-half
+        // verdict, then chain into the intentional #DE so e2e keeps
+        // `EXC ok=1` (this arm never returns).
         let (ok, us, cpl) = pf_cpl_verdict(vector, code, cs);
         write_pfcpl_line(ok, us, cpl);
+        unsafe {
+            core::arch::asm!("xor eax, eax", "xor edx, edx", "div eax", options(nostack),);
+            loop {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+        }
     } else {
-        // S09 slice2b live-U/S proof: decode the CPU-pushed error code and emit
-        // the fail-closed PFUS line before chaining (a U=1/W=1/P=1/off-probe
-        // fault prints `PFUS ok=0` and fails the e2e hard-require loudly).
-        let (us_ok, us, w, p) = pf_us_verdict(code, cr2);
-        write_pfus_line(us_ok, us, w, p);
-    }
-    unsafe {
-        // Chain: intentional #DE so e2e keeps its EXC hard-require.
-        core::arch::asm!("xor eax, eax", "xor edx, edx", "div eax", options(nostack),);
-        loop {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        // S09 #31 slice2 forced-CPL0 probe (first fault): emit the
+        // fail-closed `PFUS` line using the combined slice1 verdict
+        // ([`pf_cpl0_probe_verdict`] pins vector + U/S=0 + CR2 + CPL0,
+        // stronger than [`pf_us_verdict`], which it subsumes), then chain
+        // into the CPL3 entry below so ONE boot proves BOTH halves. `us`
+        // is the decoded U/S bit and `w`/`p` the decoded W/R + P bits;
+        // `cpl0_ok` is the combined verdict (any U/S=1, write, present,
+        // off-probe CR2, non-#PF vector, or CPL3 CS prints `ok=0`).
+        let (cpl0_ok, us, _cpl) = pf_cpl0_probe_verdict(vector, code, cr2, cs);
+        let (_us_ok, _us, w, p) = pf_us_verdict(code, cr2);
+        write_pfus_line(cpl0_ok, us, w, p);
+        // CPL3 entry (S09 slice2cg, moved here from `bring_up`): `iretq` to
+        // CPL3 (CS 0x1B / SS 0x23, RFLAGS 0x202, user-stack top) at the
+        // supervisor `772` RIP below. CPL3 fetch of the S-bit page faults
+        // U/S=1, P=1 before a single user instruction runs, so the CPL3 arm
+        // above emits `PFCPL ok=1 us=1 cpl=3` and chains #DE -> park.
+        // SAFETY: post-EBS guest, `cli` in effect; `TSS.rsp0` wired in
+        // `load_gdt` absorbs the CPL3->0 push; selectors/RFLAGS pin the
+        // host-tested `iretq_frame_for` shape (CS 0x1B, SS 0x23, 0x202).
+        // `rax` MUST be plain `out`, never `lateout`: the `lea` writes
+        // `rax` BEFORE `push {u_ss}` reads its input, so `lateout` lets the
+        // compiler stash SS in `rax` and the `lea` clobbers it (pushed SS
+        // became the RIP with garbage RPL -> silent triple-fault; found via
+        // objdump on slice2cg).
+        let user_rsp = cpu::user_stack_top_for(cpu::user_stack_base());
+        unsafe {
+            core::arch::asm!(
+                "lea rax, [rip + 772f]",
+                "push {u_ss}",
+                "push {u_rsp}",
+                "push {u_rflags}",
+                "push {u_cs}",
+                "push rax",
+                "iretq",
+                "772:",
+                u_ss = in(reg) u64::from(USER_DATA_SEL),
+                u_rsp = in(reg) user_rsp,
+                u_rflags = in(reg) cpu::USER_RFLAGS,
+                u_cs = in(reg) u64::from(USER_CODE_SEL),
+                out("rax") _,
+            );
+            loop {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
         }
     }
 }
@@ -483,13 +534,16 @@ core::arch::global_asm!(pf_isr_stub_asm!());
 /// record-then-defer flip live (`timer_irq_rust` records one tick and
 /// returns with no in-IRQ dispatch; the task-context batch below carries the
 /// full wait window, TICK reports the gated cumulative total), emit
-/// `TICK ok=1 ticks=<n>`, then `iretq` to CPL3 at a supervisor code RIP
-/// (S09 slice2cg live-CPL3 entry: CPL3 fetch of the S-bit page faults
-/// U/S=1, P=1 with no PTE surgery).
+/// `TICK ok=1 ticks=<n>`, then volatile-read [`PF_PROBE_ADDR`] (unmapped
+/// guard -> not-present CPL0 `#PF`; S09 #31 slice2 forced-CPL0 probe).
 /// The `#PF` gate jumps to [`exception_handler_pf_rust`], which emits
-/// `PF ok=1 vector=14 code=... addr=...` plus `PFCPL ok=1 us=1 cpl=3`
-/// (stub-captured pushed CS) and chains into an intentional
-/// `#DE` so `EXC ok=1 vector=0` still fires before parking — never returns.
+/// `PF ok=1 vector=14 code=... addr=...` plus `PFUS ok=1 us=0 w=0 p=0`
+/// (combined [`pf_cpl0_probe_verdict`] — listening on the CPL0 arm), then
+/// `iretq`s to CPL3 at a supervisor code RIP (S09 slice2cg live-CPL3
+/// entry: CPL3 fetch of the S-bit page faults U/S=1, P=1 with no PTE
+/// surgery) where the second fault emits `PFCPL ok=1 us=1 cpl=3`
+/// (stub-captured pushed CS) and chains into an intentional `#DE` so
+/// `EXC ok=1 vector=0` fires before parking — never returns.
 ///
 /// The tick wait is bounded ([`timer::STI_MAX_SPINS`] `hlt` spins ≈ 2 s budget
 /// at 100 Hz): a missing tick emits `TICK ok=0 ticks=0` and the e2e hard-require fails
@@ -639,42 +693,25 @@ pub unsafe fn bring_up_cpu_and_prove_exception() -> ! {
             && top & 0xF == 0;
         uart::write_irqstack_line(ok, task_rsp, inner, base, timer::IRQ_STACK_LEN as u64);
     }
-    // Live #PF via CPL3 fetch-fault entry (S09 slice2cg, #30, REVIEW
-    // #799/#801 cheapest disconfirm): `iretq` to CPL3 (CS 0x1B / SS 0x23,
-    // RFLAGS 0x202, user-stack top) at a supervisor code RIP (the `772`
-    // label below, present supervisor `.text`). CPL3 fetch of the S-bit
-    // page faults with U/S=1, P=1 before executing a single user
-    // instruction — no PTE surgery needed. The `#PF` gate jumps to
-    // `exception_handler_pf_rust`, whose stub captures the pushed CS into
-    // `R9` and emits `PFCPL ok=1 us=1 cpl=3` before chaining into `#DE`.
-    // If the GDT/TSS/IDT wiring is wrong this triple-faults and e2e fails
-    // loudly (missing PFCPL/EXC lines). One-way: the handler never
-    // returns, so no CPL0 resume is needed.
-    // SAFETY: post-EBS guest, `cli` re-masked above; `TSS.rsp0` wired in
-    // `load_gdt` absorbs the CPL3->0 push; selectors/RFLAGS pin the
-    // host-tested `iretq_frame_for` shape (CS 0x1B, SS 0x23, 0x202).
-    // S09 slice2cg fix (disassembly-proven): `rax` MUST be plain
-    // `out`, never `lateout` — the `lea` writes `rax` BEFORE the
-    // `push {ss}` reads its input, so `lateout` lets the compiler stash
-    // `ss` in `rax` and the `lea` clobbers it (pushed SS became the RIP
-    // with garbage RPL → silent triple-fault; found via objdump).
-    let user_rsp = cpu::user_stack_top_for(cpu::user_stack_base());
-    core::arch::asm!(
-        "lea rax, [rip + 772f]",
-        "push {ss}",
-        "push {rsp}",
-        "push {rflags}",
-        "push {cs}",
-        "push rax",
-        "iretq",
-        "772:",
-        ss = in(reg) u64::from(USER_DATA_SEL),
-        rsp = in(reg) user_rsp,
-        rflags = in(reg) cpu::USER_RFLAGS,
-        cs = in(reg) u64::from(USER_CODE_SEL),
-        out("rax") _,
-    );
-    // Unreachable when #PF fires; park if the trap somehow returns.
+    // Live #PF via forced-CPL0 supervisor read (S09 #31 slice2, REVIEW #824
+    // owed): volatile-read the unmapped PF_PROBE_ADDR guard. The supervisor
+    // read faults not-present (P=0, W/R=0) at CPL0 (U/S=0), so the `#PF`
+    // stub captures the pushed CS into `R9`; `exception_handler_pf_rust`
+    // takes its CPL0 arm, emits `PFUS ok=1 us=0 w=0 p=0` via the combined
+    // `pf_cpl0_probe_verdict`, then chains into the CPL3 entry (S09 slice2cg)
+    // so one boot proves BOTH arms: PFUS (CPL0) then PFCPL (CPL3) then the
+    // `#DE` chain (`EXC ok=1`). If a gate is wrong this triple-faults and
+    // e2e fails loudly (missing PFUS/PFCPL/EXC lines). One-way: the handler
+    // never returns, so no CPL0 resume is needed (the read result is
+    // discarded; the fault frame stays abandoned, not misaligned).
+    // Volatile so the read is never optimized out; if PF_PROBE_ADDR were
+    // mapped the read would not fault, the handler would never run, and the
+    // park below would leave e2e with no PFUS/PFCPL lines (fail loud).
+    // SAFETY: post-EBS guest, `cli` re-masked above; the read only faults.
+    unsafe {
+        let _ = core::ptr::read_volatile(PF_PROBE_ADDR as *const u64);
+    }
+    // Unreachable when #PF fires; park if the read somehow returns.
     loop {
         core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
     }

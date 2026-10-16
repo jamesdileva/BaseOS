@@ -18,9 +18,12 @@
   RMBZ (S04 slice 36 viol-enforcement, #139 note 1): ok=1 viol=0 passes;
   viol=10 / viol=1 / ok=0-viol=1 fail (fail-closed value gate);
   ok=10 / ok=1x fail; missing viol fails; newline-split fails.
-  PFCPL (S09 slice2cg live-CPL3 #PF, REVIEW #799/#801, supersedes PFUS):
+  PFCPL (S09 slice2cg live-CPL3 #PF, REVIEW #799/#801):
   ok=1 us=1 cpl=3 passes; us=0 / cpl=0 fail (fail-closed value gate);
   ok=10 fails; missing cpl fails; newline-split fails.
+  PFUS (S09 #31 slice2 forced-CPL0 probe, REVIEW #824, reinstates slice2b
+  alongside PFCPL): ok=1 us=0 w=0 p=0 passes; us=1 / w=1 / p=1 / ok=0 fail
+  (fail-closed value gate); ok=10 fails; missing p fails; newline-split fails.
   TRYSTORE (S09 slice2bt rok hard-require, #30 REVIEW #767: three green
   rok=1 boots slice2bq+br+bs): low=0 high=1 lcode=0x0 hcode=0x3 rok=1
   passes; low=1 / high=0 / wrong-hcode / rok=0 fail (fail-closed value
@@ -53,6 +56,7 @@ $g = Get-Pat "guardPat"
 $u = Get-Pat "userPat"
 $r = Get-Pat "rmbzPat"
 $f = Get-Pat "pfcplPat"
+$z = Get-Pat "pfusPat"
 $y = Get-Pat "trystorePat"
 $yn = Get-Pat "trystoreNmiPat"
 $t = Get-Pat "trPat"
@@ -112,6 +116,16 @@ if (($r -notlike '*RMBZ ok=1 *') -or (-not $r.Contains('[^\r\n]*viol=0')) -or ($
 # value pin so us=0 / cpl=0 / missing-cpl / newline-split pairs fail.
 if (($f -notlike '*PFCPL ok=1 *') -or (-not $f.Contains('us=1')) -or (-not $f.Contains('[^\r\n]*cpl=3')) -or ($f -notlike '*cpl=3(\s|$)*')) {
   Write-Output "GATE TEST FAIL (PFCPL pattern missing ok=1/us/cpl tightening: $f)"
+  exit 1
+}
+# S09 #31 slice2 forced-CPL0-probe (REVIEW #824 owed, reinstates PFUS next
+# to PFCPL): pattern must carry the literal space after `ok=1` (boundary),
+# mid-line `us=0[ \t]` + `w=0[ \t]` pins (single same-line blank: `(\s|$)`
+# would match `\n` and false-pass a split pair), same-line `[^\r\n]*p=0`
+# with a `p=0(\s|$)` value pin so us=1 / w=1 / p=1 / ok=0 / missing-p /
+# newline-split pairs fail.
+if (($z -notlike '*PFUS ok=1 *') -or (-not $z.Contains('us=0[ \t]')) -or (-not $z.Contains('w=0[ \t]')) -or (-not $z.Contains('[^\r\n]*p=0')) -or ($z -notlike '*p=0(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (PFUS pattern missing ok=1/us/w/p tightening: $z)"
   exit 1
 }
 # S09 slice2bt TRYSTORE rok hard-require (#30, REVIEW #767: three green
@@ -212,6 +226,14 @@ $cases = @(
   @("F-ten", $f, "PFCPL ok=10 us=1 cpl=3`n", $false, "ok=10 fails"),
   @("F-nocpl", $f, "PFCPL ok=1 us=1`n", $false, "missing cpl fails"),
   @("F-split", $f, "PFCPL ok=1 us=1`n cpl=3`n", $false, "newline-split fails"),
+  @("Z-good", $z, "PFUS ok=1 us=0 w=0 p=0`n", $true, "ok=1 us=0 w=0 p=0 passes"),
+  @("Z-us1", $z, "PFUS ok=1 us=1 w=0 p=0`n", $false, "us=1 fails fail-closed"),
+  @("Z-w1", $z, "PFUS ok=1 us=0 w=1 p=0`n", $false, "w=1 fails fail-closed"),
+  @("Z-p1", $z, "PFUS ok=1 us=0 w=0 p=1`n", $false, "p=1 fails fail-closed"),
+  @("Z-ok0", $z, "PFUS ok=0 us=0 w=0 p=0`n", $false, "ok=0 fails fail-closed"),
+  @("Z-ten", $z, "PFUS ok=10 us=0 w=0 p=0`n", $false, "ok=10 fails"),
+  @("Z-nop", $z, "PFUS ok=1 us=0 w=0`n", $false, "missing p fails"),
+  @("Z-split", $z, "PFUS ok=1 us=0 w=0`n p=0`n", $false, "newline-split fails"),
   @("Y-good", $y, "TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1`n", $true, "low/high/code/rok passes"),
   @("Y-low1", $y, "TRYSTORE low=1 high=1 lcode=0x0 hcode=0x3 rok=1`n", $false, "low=1 fails fail-closed"),
   @("Y-high0", $y, "TRYSTORE low=0 high=0 lcode=0x0 hcode=0x3 rok=1`n", $false, "high=0 fails fail-closed"),
@@ -262,5 +284,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (82/82)"
+Write-Output "GATE TEST PASS (90/90)"
 exit 0
