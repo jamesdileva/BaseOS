@@ -5622,7 +5622,7 @@ Format per entry (per `implementation-guide.md` §31):
   clean; host + UEFI clippy clean; gates 90/90; `boot-uefi.ps1` PASS with the
   `PTDUMP` line now carrying `pdb=0xf803000 pdi=111` alongside the existing
   `fwok=1 fraw=0xf8000e1 flvl=1` (firmware leaf W=0).
-- **Measured (2026-10-16, Win11, @69e24cf tree):** `cargo test --workspace` 315 passed
+- **Measured (2026-10-16, Win11, @bb9be50 tree):** `cargo test --workspace` 315 passed
   (21 boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1 ignored; `cargo fmt
   --check` clean; `cargo clippy --workspace --all-targets --exclude
   baseos-boot-uefi -- -D warnings` clean (host); `cargo clippy -p
