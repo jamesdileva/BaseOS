@@ -28,9 +28,9 @@
   rok=1 boots slice2bq+br+bs): low=0 high=1 lcode=0x0 hcode=0x3 rok=1
   passes; low=1 / high=0 / wrong-hcode / rok=0 fail (fail-closed value
   gate); rok=10 fails; missing rok fails; newline-split fails.
-  USTACK (S09 slice2bb live U-map attempt reverted to slice2aw ok=0
-  baseline): ok=0 either-refuse passes; ok=1 valid fails; ok=0 label=valid
-  drift fails; missing label fails; newline-split fails.
+  USTACK (S09 #37 live PD-split swap re-enabled: ok=1 valid wired gate):
+  ok=1 label=valid passes; ok=0 / wrong-label (perms-refused|walk-failed) /
+  missing label / ok=10 / newline-split fail (fail-closed value gate).
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -150,14 +150,14 @@ if (($yn -notlike '*TRYSTORE-NMI ok=1 *') -or (-not $yn.Contains('nmi=0[ \t]')) 
   Write-Output "GATE TEST FAIL (TRYSTORE-NMI pattern missing ok=1/nmi/mce/idtr tightening: $yn)"
   exit 1
 }
-# S09 slice2bb live U-map attempt (reverted to slice2aw ok=0 baseline after
-# live QEMU refusal -- install path diagnosis pending): pattern must carry
-# the literal space after `ok=0` (boundary), same-line label pin, and the
-# `(perms-refused|walk-failed)` alternation so ok=1 / missing-label /
-# newline-split / ok-label drift (ok=0 label=valid, ok=1 perms-refused)
-# pairs fail. The ok=1 valid flip rides with the diagnosed fix.
-if (($s -notlike '*USTACK ok=0 *') -or (-not $s.Contains('[^\r\n]*label=(perms-refused|walk-failed)')) -or ($s -notlike '*label=(perms-refused|walk-failed)(\s|$)*')) {
-  Write-Output "GATE TEST FAIL (USTACK pattern missing ok=0/refuse-label tightening)"
+# S09 #37 live PD-split swap re-enabled (WpOffGuard CR0.WP window): the
+# guest now installs the 4-page U-map and re-walks to `USTACK ok=1
+# label=valid`, so pattern must carry the literal space after `ok=1`
+# (boundary), same-line `label=valid` pin, and `(\s|$)` termination so
+# ok=0 / ok=10 / wrong-label (perms-refused|walk-failed) / missing-label /
+# newline-split pairs all fail (fail-closed value gate).
+if (($s -notlike '*USTACK ok=1 *') -or (-not $s.Contains('[^\r\n]*label=valid')) -or ($s -notlike '*label=valid(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (USTACK pattern missing ok=1/valid-label tightening)"
   exit 1
 }
 # S09 slice2l TR gate (REVIEW #648 risk 1 load-bearing gap: TR liveness was
@@ -259,13 +259,13 @@ $cases = @(
   @("T-onex", $t, "TR ok=1x sel=0x28`n", $false, "ok=1x fails"),
   @("T-badsel", $t, "TR ok=1 sel=0x30`n", $false, "wrong sel fails"),
   @("T-split", $t, "TR ok=1`n sel=0x28`n", $false, "newline-split fails"),
-  @("S-good-refuse-perms", $s, "USTACK ok=0 label=perms-refused`n", $true, "ok=0 perms-refused passes baseline"),
-  @("S-good-refuse-walk", $s, "USTACK ok=0 label=walk-failed`n", $true, "ok=0 walk-failed passes baseline"),
-  @("S-wired-ok1", $s, "USTACK ok=1 label=valid`n", $false, "ok=1 valid fails baseline gate"),
-  @("S-drift", $s, "USTACK ok=0 label=valid`n", $false, "ok=0 label=valid drift fails"),
-  @("S-wronglabel", $s, "USTACK ok=1 label=perms-refused`n", $false, "ok=1 wrong label fails"),
-  @("S-nolabel", $s, "USTACK ok=0`n", $false, "missing label fails"),
-  @("S-split", $s, "USTACK ok=0`n label=perms-refused`n", $false, "newline-split fails")
+  @("S-good-valid", $s, "USTACK ok=1 label=valid`n", $true, "ok=1 valid passes wired gate"),
+  @("S-ok0", $s, "USTACK ok=0 label=valid`n", $false, "ok=0 fails fail-closed"),
+  @("S-refuse-perms", $s, "USTACK ok=1 label=perms-refused`n", $false, "perms-refused label fails wired gate"),
+  @("S-refuse-walk", $s, "USTACK ok=1 label=walk-failed`n", $false, "walk-failed label fails wired gate"),
+  @("S-nolabel", $s, "USTACK ok=1`n", $false, "missing label fails"),
+  @("S-ten", $s, "USTACK ok=10 label=valid`n", $false, "ok=10 fails"),
+  @("S-split", $s, "USTACK ok=1`n label=valid`n", $false, "newline-split fails")
 )
 
 $failed = 0

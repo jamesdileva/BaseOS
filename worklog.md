@@ -5740,3 +5740,55 @@ Format per entry (per `implementation-guide.md` §31):
   blocked -> active. #33 (ident-pin mapped CPL3 stack, `USTACK ok=1`) rides
   on the same re-enable: the split install IS the mapped stack the entry
   needs.
+
+## S09 #37 slice -- CR0.WP window re-enables the live PD-split swap (board #37)
+
+- **Decision:** Implement the #37 design call: add `cpu::read_cr0` /
+  `cpu::write_cr0` / `clear_cr0_wp` + `CR0_WP_BIT` and a boot-uefi RAII
+  `WpOffGuard` (saves raw `CR0`, clears only `WP` on `enter`, restores the
+  exact saved value on `Drop`). Wrap the live PD-split swap's read-only
+  firmware PD-table stores in that guard, spanning the swap store, the
+  re-walk, and the re-walk-failure rollback store; retarget the fail-closed
+  gate from `frame_writable` (PRESENT+WRITABLE) to `frame_present`
+  (PRESENT-only); flip `SPLIT_LIVE_SWAP_ENABLED` to `true`; move the USTACK
+  boot/gate expectation to `ok=1 label=valid`.
+- **Why:** REVIEW #847 (following #845/#840) found the CR0.WP window as first
+  written covered only two stores, missing the third write to the same RO
+  firmware PD table: the re-walk-failure ROLLBACK at the old `:2196`
+  `(*pd_ptr)[pd_idx] = pd_raw`. If WP were restored before the re-walk, that
+  rollback would #PF into the RO table and escape the fail-closed `ok=0`
+  contract -- the #30 fail-open, now on the failure path. The RAII guard
+  keeps the window alive across the whole re-walk decision so every early
+  return (split/encode refusal, rollback) restores `WP`. `frame_writable`'s
+  WRITABLE requirement had to drop to PRESENT-only, otherwise the const flip
+  still refuses stage=3 (RO-but-present is now the WP-handled case, not a
+  refuse). `cli` is already held for the whole call, so the window is
+  single-CPU safe.
+- **Alternatives:** (a) re-enter a second guard window just for the rollback
+  -- rejected (two windows = two restore sites and a gap between them; one
+  RAII guard spanning the decision is smaller and cannot leave WP cleared on
+  any exit); (b) keep the WRITABLE gate and flip the firmware PD PTE
+  writable first -- rejected (chicken-and-egg: that store is the RO store
+  being fixed). Kernel-owned tables + new CR3 remains the scheduled
+  long-term follow-up.
+- **Expected:** `cargo test --workspace` 317 passed, 1 ignored (21 boot-info
+  + 59 boot-uefi + 227 kernel + 4 + 4 + 2); `fmt --check` clean; host + UEFI
+  clippy clean; gates 90/90; `boot-uefi.ps1` PASS with the new hard-required
+  `USTACK ok=1 label=valid` and `UMAP ok=1`.
+- **Measured (2026-10-16, Win11, @9a6c312 + this tree):** `cargo test
+  --workspace` 317 passed (21 + 59 + 227 + 4 + 4 + 2), 1 ignored; `cargo fmt
+  --check` clean; `cargo clippy --all-targets` clean (host); `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi` clean; `test-boot-uefi-gates.ps1`
+  GATE TEST PASS 90/90; `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial 2872
+  bytes, guest `bootx64.efi` 215040 bytes; serial carries
+  `UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xde12000 pt=0x4000 pd=0xde000e3` and
+  `USTACK ok=1 label=valid`.
+- **Final:** REVIEW #847 finding closed: the CR0.WP window spans the swap,
+  re-walk, and rollback stores (host-pinned by
+  `wp_guard_spans_swap_and_rollback_stores`), the decode/clear rule is
+  host-pinned by `cr0_wp_decode_pins_bit16_and_clear_preserves_other_bits`,
+  and the gate is PRESENT-only (`presence_gate_refuses_absent_frames`). #37
+  implemented and QEMU-proven; the live 4-page U-map install no longer
+  #PFs at CPL0. Remaining #37 follow-up: kernel-owned page tables + new CR3
+  (scheduled, not this slice). #33 (ident-pin mapped CPL3 stack) is now
+  satisfied by the same re-enable -- the split install IS the mapped stack.

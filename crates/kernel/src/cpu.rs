@@ -1483,6 +1483,62 @@ pub unsafe fn read_cr4() -> u64 {
     value
 }
 
+/// `WP` (write-protect enable) bit in `CR0` (bit 16).
+///
+/// With `WP=1` a supervisor (CPL0) write to a read-only page faults; with
+/// `WP=0` it is allowed (S09 #37: the live PD-split swap clears it for the
+/// scoped read-only firmware PD-table mutate window).
+pub const CR0_WP_BIT: u64 = 1 << 16;
+
+/// True when `CR0.WP` is set in a raw `CR0` value read via `mov {}, cr0`.
+///
+/// Pure / `const`-compatible so host tests and the guest share the exact
+/// decode rule.
+#[must_use]
+pub const fn cr0_wp_enabled(cr0: u64) -> bool {
+    cr0 & CR0_WP_BIT != 0
+}
+
+/// Clear only `CR0.WP`, preserving every other `CR0` bit (S09 #37).
+///
+/// Pure / `const`-compatible so host tests pin the exact mask the guest
+/// writes back after clearing `WP` for the read-only PD-table store window:
+/// the saved raw `CR0` is restored wholesale, so no other bit is disturbed.
+#[must_use]
+pub const fn clear_cr0_wp(cr0: u64) -> u64 {
+    cr0 & !CR0_WP_BIT
+}
+
+/// Read the live `CR0` on the boot CPU (S09 #37).
+///
+/// Pure register read (`mov {}, cr0`); valid on x86-64 at CPL0. The guest
+/// reads it before clearing `WP` for the live PD-split swap so the exact raw
+/// value (all other bits included) is restored afterwards.
+///
+/// # Safety
+/// Same contract as [`read_cr3`]: CPL0 guest, boot thread post-`EBS`.
+/// Host tests never call this; host coverage is the decode-rule test.
+pub unsafe fn read_cr0() -> u64 {
+    let value: u64;
+    core::arch::asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    value
+}
+
+/// Write `CR0` on the boot CPU (S09 #37).
+///
+/// Restores/loads the full raw value: callers save [`read_cr0`], clear only
+/// `WP` via [`clear_cr0_wp`], and write the saved value back so every other
+/// `CR0` bit is preserved. Deliberately omits `options(nomem)` so the write
+/// orders against the surrounding read-only table stores (a compiler memory
+/// barrier) — the stores land after `WP=0` and before `WP` is restored.
+///
+/// # Safety
+/// Same contract as [`read_cr3`]; additionally the caller must hold
+/// interrupts (the live path holds `cli`) and restore the exact saved value.
+pub unsafe fn write_cr0(value: u64) {
+    core::arch::asm!("mov cr0, {}", in(reg) value, options(nostack, preserves_flags));
+}
+
 /// Live `RSP` read (S07 slice68, #21 nit 3 RSP-switch proof).
 ///
 /// Unprivileged `mov {}, rsp` — safe on all builds, so host `cargo test`
@@ -3236,6 +3292,24 @@ mod tests {
         assert!(cr4_la57_enabled(u64::MAX));
         assert!(!cr4_la57_enabled(0));
         assert!(!cr4_la57_enabled(!CR4_LA57_BIT));
+    }
+
+    #[test]
+    fn cr0_wp_decode_pins_bit16_and_clear_preserves_other_bits() {
+        // S09 #37 (REVIEW #847): the live PD-split swap clears only CR0.WP
+        // for the read-only firmware PD-table mutate window and restores the
+        // saved raw CR0 wholesale, so every other bit (paging (PG), caching,
+        // PE) must survive the clear.
+        assert_eq!(CR0_WP_BIT, 1 << 16);
+        assert!(cr0_wp_enabled(CR0_WP_BIT));
+        assert!(cr0_wp_enabled(u64::MAX));
+        assert!(!cr0_wp_enabled(0));
+        assert!(!cr0_wp_enabled(!CR0_WP_BIT));
+        assert_eq!(clear_cr0_wp(u64::MAX), !CR0_WP_BIT);
+        assert_eq!(clear_cr0_wp(0), 0);
+        let pg = 1u64 << 31;
+        let raw = pg | CR0_WP_BIT | 0x1;
+        assert_eq!(clear_cr0_wp(raw), pg | 0x1);
     }
 
     #[test]

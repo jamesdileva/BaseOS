@@ -382,10 +382,11 @@ pub fn pf_branch_is_cpl3(cs_raw: u64) -> bool {
 ///    `PFCPL ok=1 us=1 cpl=3` via [`pf_cpl_verdict`] and chains into an
 ///    intentional `#DE`.
 ///
-/// REVIEW #803 residual (2): the `iretq` user stack is still the unmapped
-/// `USER_STACK` (`USTACK ok=0` perms-refused) — one-way only, safe because
-/// the S-bit supervisor fetch faults before any stack use. True CPL3 entry
-/// (executing user code) needs the owed ident-pin mapped stack.
+/// REVIEW #803 residual (2): the `iretq` user stack is now the mapped
+/// `USER_STACK` (`USTACK ok=1` valid after S09 #37 re-enabled the live
+/// PD-split swap) — the S-bit supervisor fetch still faults before any
+/// stack use, so this arm stays one-way. True CPL3 entry (executing user
+/// code) needs the owed user-mode code mapping.
 #[no_mangle]
 pub extern "C" fn exception_handler_pf_rust(vector: u64, code: u64, cr2: u64, cs_raw: u64) -> ! {
     // Port I/O is a safe wrapper now (`uart::write_pf_line`); only the
