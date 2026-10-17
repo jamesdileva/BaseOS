@@ -5597,3 +5597,48 @@ Format per entry (per `implementation-guide.md` §31):
   (d) full RMBZ reserved-class audit; (e) #753 live PD-split re-enable + CPL3
   entry; (f) #790-794 CPL3 live-#PF expected-vs-measured closure; (g)
   deref-ownership call-site pin. #31 CLOSED (scope superseded by those rows).
+
+## S09 #40 slice2bu -- live PD-table field pins the slice2bk verdict (board #40)
+
+- **Decision:** Print the live `pd_base`/`pd_idx` returned by
+  `live_pd_table_for_va` (main.rs:714) on the reporting-only `PTDUMP` line as
+  the new `pdb`/`pdi` fields (`PtDump` gains `pdb: u64`, `pdi: u8`, both
+  `STRUCTURAL_FAIL`/`0xFF` in `PtDump::empty()`), populated in
+  `install_user_stack_mapping_diag` from a second read-only walk of the stack
+  VA. No live mutation; the fail-closed contract is unchanged. Host pin
+  `ptdump_line_pins_exact_shape` grows the two fields on both the populated
+  and `empty()` shapes.
+- **Why:** REVIEW #840 (D#3567 verdict SOUND) flagged that the load-bearing
+  `pd_base=0xf803000` of the slice2bk root cause was DEDUCED from CR2
+  arithmetic (`0xf803378 = 0xf803000 + 111*8`), never printed -- so the
+  cheapest, zero-risk disconfirm was missing. This pins it on the boot instead
+  of inferring it: if `pdb != 0xf803000` the verdict is refuted.
+- **Alternatives:** Keep deducing from CR2 (rejected: the disconfirm was one
+  reporting line, and the verdict is load-bearing for #37/#33); combine with
+  the REVIEW #840 finding-3 gate retarget (rejected this slice: the gate fix
+  is a behavior change and belongs with the #37 re-enable, not the
+  reporting-only disconfirm).
+- **Expected:** `cargo test --workspace` 315 passed, 1 ignored; `fmt --check`
+  clean; host + UEFI clippy clean; gates 90/90; `boot-uefi.ps1` PASS with the
+  `PTDUMP` line now carrying `pdb=0xf803000 pdi=111` alongside the existing
+  `fwok=1 fraw=0xf8000e1 flvl=1` (firmware leaf W=0).
+- **Measured (2026-10-16, Win11, @69e24cf tree):** `cargo test --workspace` 315 passed
+  (21 boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1 ignored; `cargo fmt
+  --check` clean; `cargo clippy --workspace --all-targets --exclude
+  baseos-boot-uefi -- -D warnings` clean (host); `cargo clippy -p
+  baseos-boot-uefi --tests -- -D warnings` clean; `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean;
+  `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90; `boot-uefi.ps1` UEFI BOOT
+  PASS exit 0, serial 2774 bytes. Live serial: `PTDUMP frame=0x4000
+  cr3=0xf801000 ... fraw=0xf8000e1 flvl=1 ... craw=0xf8000e1 clvl=1
+  pdb=0xf803000 pdi=111`. The printed `pdb=0xf803000` equals the CR2-deduced
+  base exactly, and `fraw=0xf8000e1` (W=0) is the READ-ONLY firmware leaf over
+  the PD table -- the slice2bk root cause is now LIVE-PINNED, not inferred.
+- **Final:** REVIEW #840 item 2 (cheapest disconfirm) SATISFIED live; D#3567
+  verdict confirmed by direct measurement. Root cause of the split-store
+  divergence = PD-slot swap into the RO firmware PD table at `0xf803000`, not
+  `split_2m_leaf_fill`. Board #40 root-cause CLOSED. The REVIEW #840 finding-3
+  mis-targeted writability gate (main.rs:2110 probes `pt_frame`, but the
+  faulting store at main.rs:2169 writes `pd_table_phys`) is the entry work for
+  board #37 (in-place swap impossible on RO tables -> CR0.WP window or
+  kernel-owned tables/new CR3), not this reporting slice.

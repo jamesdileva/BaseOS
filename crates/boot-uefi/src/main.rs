@@ -1151,6 +1151,8 @@ struct PtDump {
     cwok: bool,
     craw: u64,
     clvl: u8,
+    pdb: u64,
+    pdi: u8,
 }
 
 /// Historic slice2bk fault-frame base (S09 slice2bm, #30, REVIEW #751
@@ -1195,6 +1197,8 @@ impl PtDump {
             cwok: false,
             craw: STRUCTURAL_FAIL as u64,
             clvl: 0xFF,
+            pdb: STRUCTURAL_FAIL as u64,
+            pdi: 0xFF,
         }
     }
 }
@@ -1203,8 +1207,12 @@ impl PtDump {
 /// `PTDUMP frame=0x... cr3=0x... la57=<0|1> wok=<0|1> wphys=0x...
 /// wflags=0x... raw=0x... lvl=<n> map=<0|1> rdok=<0|1> rval=0x...
 /// fwok=<0|1> fraw=0x... flvl=<n> awok=<0|1> araw=0x... alvl=<n>
-/// cwok=<0|1> craw=0x... clvl=<n>`.
+/// cwok=<0|1> craw=0x... clvl=<n> pdb=0x... pdi=<n>`.
 /// Reporting-only companion to `UMAP`; the e2e script does not gate on it.
+/// S09 slice2bu (#40, REVIEW #840): `pdb`/`pdi` are the live PD table base
+/// and PD index from [`live_pd_table_for_va`] for the stack VA — the
+/// load-bearing `pd_base=0xf803000` of the slice2bk verdict was previously
+/// deduced from CR2 arithmetic, never printed; this pins it on the boot.
 fn write_ptdump_line<E>(dump: PtDump, emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
     write_str(emit, "PTDUMP frame=")?;
     write_u64_hex(emit, dump.frame)?;
@@ -1246,6 +1254,10 @@ fn write_ptdump_line<E>(dump: PtDump, emit: &mut impl FnMut(u8) -> Result<(), E>
     write_u64_hex(emit, dump.craw)?;
     write_str(emit, " clvl=")?;
     write_u64_dec(emit, u64::from(dump.clvl))?;
+    write_str(emit, " pdb=")?;
+    write_u64_hex(emit, dump.pdb)?;
+    write_str(emit, " pdi=")?;
+    write_u64_dec(emit, u64::from(dump.pdi))?;
     write_str(emit, "\n")
 }
 
@@ -1936,6 +1948,17 @@ unsafe fn install_user_stack_mapping_diag(
                 let cr3_raw = read_cr3();
                 dump.cr3 = cr3_raw;
                 dump.la57 = cr4_la57_enabled(read_cr4());
+                // REVIEW #840 (slice2bu, #40): pin the load-bearing PD table
+                // base/index on the boot instead of deducing them from CR2.
+                // Pure read-only walk; no live mutation, so the quarantined
+                // fail-closed contract is unchanged. If pdb != 0xf803000 the
+                // slice2bk verdict is refuted.
+                if let Some((pdb, pdi)) =
+                    live_pd_table_for_va(cr3, stack_base, |base| phys_to_table_ptr(info, base))
+                {
+                    dump.pdb = pdb;
+                    dump.pdi = pdi as u8;
+                }
                 if let Some(frame) = alloc.alloc(1) {
                     dump.frame = frame;
                     dump.map = table_base_in_boot_map(info, frame);
@@ -6141,6 +6164,8 @@ mod tests {
                 cwok: true,
                 craw: 0x0f80_3003,
                 clvl: 0,
+                pdb: 0x0f80_3000,
+                pdi: 111,
             },
             &mut |b| {
                 out.push(b);
@@ -6150,7 +6175,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "PTDUMP frame=0xf803000 cr3=0x7f01000 la57=0 wok=1 wphys=0xf803000 wflags=0x3 raw=0xf803003 lvl=0 map=1 rdok=1 rval=0xf803003 fwok=1 fraw=0xf803003 flvl=0 awok=1 araw=0xf803003 alvl=0 cwok=1 craw=0xf803003 clvl=0\n"
+            "PTDUMP frame=0xf803000 cr3=0x7f01000 la57=0 wok=1 wphys=0xf803000 wflags=0x3 raw=0xf803003 lvl=0 map=1 rdok=1 rval=0xf803003 fwok=1 fraw=0xf803003 flvl=0 awok=1 araw=0xf803003 alvl=0 cwok=1 craw=0xf803003 clvl=0 pdb=0xf803000 pdi=111\n"
         );
         let mut out_empty = Vec::new();
         write_ptdump_line::<core::convert::Infallible>(PtDump::empty(), &mut |b| {
@@ -6160,7 +6185,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out_empty).unwrap(),
-            "PTDUMP frame=0xffffffffffffffff cr3=0xffffffffffffffff la57=0 wok=0 wphys=0xffffffffffffffff wflags=0x0 raw=0xffffffffffffffff lvl=255 map=0 rdok=0 rval=0xffffffffffffffff fwok=0 fraw=0xffffffffffffffff flvl=255 awok=0 araw=0xffffffffffffffff alvl=255 cwok=0 craw=0xffffffffffffffff clvl=255\n"
+            "PTDUMP frame=0xffffffffffffffff cr3=0xffffffffffffffff la57=0 wok=0 wphys=0xffffffffffffffff wflags=0x0 raw=0xffffffffffffffff lvl=255 map=0 rdok=0 rval=0xffffffffffffffff fwok=0 fraw=0xffffffffffffffff flvl=255 awok=0 araw=0xffffffffffffffff alvl=255 cwok=0 craw=0xffffffffffffffff clvl=255 pdb=0xffffffffffffffff pdi=255\n"
         );
     }
 
