@@ -1857,11 +1857,13 @@ unsafe fn install_user_stack_mapping(info: &BootInfo) -> bool {
     install_user_stack_mapping_diag(info).0
 }
 
-/// Live-split quarantine switch (S09 slice2bk, #30): `false` keeps the
-/// 2M-leaf split diagnostic-only (UMAP reports stage=2 rsn=7, no live
-/// store/swap) after the 2026-10-13 QEMU #PF proved the PT-frame store
-/// escapes fail-closed handling as a CPU exception. Flip to `true` only
-/// with a green QEMU proof on the same tree.
+/// Live-split quarantine switch (S09 slice2bk, #30; root cause pinned by
+/// #40/slice2bu): `false` keeps the 2M-leaf split diagnostic-only (UMAP
+/// reports stage=2 rsn=7, no live store/swap) after the 2026-10-13 QEMU
+/// #PF proved the PD-slot store into the read-only firmware PD table
+/// (pdb=0xf803000, pdi=111) escapes fail-closed handling as a CPU
+/// exception. Flip to `true` only with a green QEMU proof on the same
+/// tree.
 const SPLIT_LIVE_SWAP_ENABLED: bool = false;
 
 /// Diag twin of [`install_user_stack_mapping`] (S09 slice2bd, #30; slice2be
@@ -1923,18 +1925,20 @@ unsafe fn install_user_stack_mapping_diag(
                     PtDump::empty(),
                 );
             }
-            // S09 slice2bk (#30): live PD-split quarantined to
-            // diagnostic-only. Two consecutive QEMU runs fault (#PF U=0 W=1
-            // P=1, CR2=0xf803378 = index 111 of the freshly allocated
-            // 0xf803000 PT frame) in `split_2m_leaf_fill`, and the new
-            // PRESENT+WRITABLE live-walk gate PASSES yet the store still
-            // faults — the guest walker's view of that frame diverges from
-            // the hardware walk (stale BootInfo-map lookup vs live CR3, or
-            // a RO large-leaf decode gap). Any live store here escapes as
-            // a CPU exception, violating the fail-closed ok=0 contract, so
+            // S09 slice2bk, root cause re-pinned by #40/slice2bu (#30):
+            // live PD-split quarantined to diagnostic-only. Two consecutive
+            // QEMU runs fault (#PF U=0 W=1 P=1, CR2=0xf803378) at the
+            // PD-slot swap store `(*pd_ptr)[pd_idx] = new_pd`, NOT inside
+            // `split_2m_leaf_fill`. #40 pinned the load-bearing frame live:
+            // pdb=0xf803000, pdi=111, so CR2 = pd_base + pd_idx*8 =
+            // 0xf803000 + 888 = 0xf803378. That frame is the read-only
+            // firmware PD table, not a freshly allocated PT frame
+            // (slice2bi conflated the two; frame=0x4000 in the live PTDUMP
+            // line is the probe frame). Any live store here escapes as a
+            // CPU exception, violating the fail-closed ok=0 contract, so
             // return stage=2 rsn=7 with no alloc/store/swap until the
-            // mapping theory is fixed. UMAP stays ok=0, USTACK stays ok=0,
-            // boot stays PASS.
+            // RO-table design decision is made (#37). UMAP stays ok=0,
+            // USTACK stays ok=0, boot stays PASS.
             //
             // S09 slice2bl (#30, REVIEW #749): before returning, run the
             // read-only [`PtDump`] probe on the exact frame the live path
@@ -2098,25 +2102,30 @@ unsafe fn install_user_stack_mapping_diag(
                     PtDump::empty(),
                 );
             };
-            // S09 slice2bk (#30): fail-closed writability gate. The 2026-10-13
-            // QEMU run triple-faulted here: the freshly allocated PT frame
-            // (CR2=0xf803378, index 111 of the 0xf803000 frame) is present
-            // but read-only in the live tables (#PF U=0 W=1 P=1), so the
-            // `split_2m_leaf_fill` store faults instead of returning ok=0.
-            // `table_base_in_boot_map` only proves the frame lies in the
-            // BootInfo map, not that the live PTE is writable — probe the
-            // identity VA through the live walker and refuse stage=3 (no
-            // live mutation, frame freed) unless PRESENT+WRITABLE.
-            let pt_frame_writable = match walk_full_leaf_flags(cr3, pt_frame, |base| unsafe {
-                phys_to_table_ptr(info, base)
-            }) {
-                Ok((_, flags)) => {
-                    flags.contains(baseos_kernel::page_table::PageFlags::PRESENT)
-                        && flags.contains(baseos_kernel::page_table::PageFlags::WRITABLE)
-                }
-                Err(_) => false,
-            };
-            if !pt_frame_writable {
+            // S09 slice2bk; retargeted to the PD table frame by #41 (#37a).
+            // Fail-closed writability gate. The 2026-10-13 QEMU run
+            // triple-faulted at the PD-slot store `(*pd_ptr)[pd_idx] =
+            // new_pd` (CR2=0xf803378 = pd_table_phys 0xf803000 + pd_idx
+            // 111*8; #40 pinned pdb/pdi live). That 0xf803000 frame is the
+            // read-only firmware PD table, not the freshly allocated PT
+            // frame. `table_base_in_boot_map` only proves BootInfo
+            // containment, not live-PTE writability, so every frame a live
+            // store targets is probed through the live walker and refused
+            // stage=3 (no live mutation, frame freed) unless
+            // PRESENT+WRITABLE: pd_table_phys (the proven faulting
+            // split-swap store) and pt_frame (the split_2m_leaf_fill
+            // store).
+            let frame_writable =
+                |frame: u64| match walk_full_leaf_flags(cr3, frame, |base| unsafe {
+                    phys_to_table_ptr(info, base)
+                }) {
+                    Ok((_, flags)) => {
+                        flags.contains(baseos_kernel::page_table::PageFlags::PRESENT)
+                            && flags.contains(baseos_kernel::page_table::PageFlags::WRITABLE)
+                    }
+                    Err(_) => false,
+                };
+            if !frame_writable(pd_table_phys) || !frame_writable(pt_frame) {
                 let _ = alloc.free(pt_frame, 1);
                 return (
                     false,
@@ -6886,12 +6895,16 @@ mod tests {
     }
 
     #[test]
-    fn pt_frame_writability_gate_refuses_readonly() {
-        // S09 slice2bk (#30): the 2026-10-13 QEMU run faulted (#PF U=0 W=1
-        // P=1 at the PT frame) because `table_base_in_boot_map` proves
-        // BootInfo containment, not live PTE writability. The guest gate
-        // requires PRESENT+WRITABLE from `walk_full_leaf_flags` before the
-        // `split_2m_leaf_fill` store — pin the predicate shape host-side.
+    fn writability_gate_refuses_readonly_frames() {
+        // S09 slice2bk (#30), retargeted by #41 (#37a): the 2026-10-13
+        // QEMU run faulted (#PF U=0 W=1 P=1) at the PD-slot swap store
+        // into the read-only firmware PD table (pdb=0xf803000, pdi=111,
+        // pinned live by #40). `table_base_in_boot_map` proves BootInfo
+        // containment, not live PTE writability, so the gate probes both
+        // frames a live store targets (pd_table_phys for the swap,
+        // pt_frame for split_2m_leaf_fill) and requires PRESENT+WRITABLE.
+        // Pin the predicate shape host-side and the retargeted call sites
+        // source-side.
         use baseos_kernel::page_table::PageFlags;
         let rw = PageFlags::PRESENT.union(PageFlags::WRITABLE);
         let ro = PageFlags::PRESENT;
@@ -6899,6 +6912,17 @@ mod tests {
         assert!(gate(rw));
         assert!(!gate(ro));
         assert!(!gate(PageFlags::empty()));
+        // NOTE: the needles are built via concat so this test's own source
+        // cannot self-match them through `include_str!`.
+        const SRC: &str = include_str!("main.rs");
+        assert!(
+            SRC.contains(concat!("frame_writable", "(pd_table_phys)")),
+            "writability gate must probe the PD table frame (the proven fault frame)"
+        );
+        assert!(
+            SRC.contains(concat!("frame_writable", "(pt_frame)")),
+            "writability gate must still probe the split_2m_leaf_fill frame"
+        );
     }
 
     #[test]

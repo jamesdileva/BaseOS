@@ -5642,3 +5642,50 @@ Format per entry (per `implementation-guide.md` §31):
   faulting store at main.rs:2169 writes `pd_table_phys`) is the entry work for
   board #37 (in-place swap impossible on RO tables -> CR0.WP window or
   kernel-owned tables/new CR3), not this reporting slice.
+
+## S09 #37a slice -- retarget fail-closed writability gate to the PD table frame (board #41)
+
+- **Decision:** Retarget the live-split fail-closed writability gate so it
+  probes the frame the proven faulting store actually writes: the PD table
+  frame (`pd_table_phys`), not the freshly allocated PT frame. The gate is now
+  a shared `frame_writable` predicate applied to BOTH live-store targets
+  (`pd_table_phys` for `(*pd_ptr)[pd_idx] = new_pd`, `pt_frame` for
+  `split_2m_leaf_fill`); either missing PRESENT+WRITABLE still refuses
+  fail-closed (stage=3, frame freed, no live mutation). Correct the two
+  in-tree comments (quarantine block + gate block) and the
+  `SPLIT_LIVE_SWAP_ENABLED` doc that still asserted the refuted
+  `split_2m_leaf_fill`-on-RO-PT-frame cause, to name the #40-live-pinned root
+  cause (PD-slot swap into the RO firmware PD table, pdb=0xf803000 pdi=111).
+  Shape test renamed `writability_gate_refuses_readonly_frames` and extended
+  with `concat!` source needles pinning both retargeted call sites.
+- **Why:** REVIEW #843 GAP: the worklog `Final` named the PD-table root cause,
+  but two load-bearing comments still asserted the discredited PT-frame /
+  `split_2m_leaf_fill` cause (slice2bi conflated the RO firmware PD table with
+  the fresh probe frame). REVIEW #840 finding 3 (board #41): the gate at
+  main.rs:2110 probed `pt_frame`, but the faulting store at main.rs:2169 writes
+  `pd_table_phys`; left as-is, the #37 re-enable triple-faults before it can
+  fail closed. Reporting/hardening only — `SPLIT_LIVE_SWAP_ENABLED` stays
+  `false`, so the booted guest path is byte-shape unchanged and the RO-table
+  design decision stays in #37 (CR0.WP window vs kernel-owned tables/new CR3).
+- **Alternatives:** Swap the PT-frame gate for a PD-frame gate only (rejected:
+  `split_2m_leaf_fill` also does live stores, so both frames need the check);
+  defer every edit to #37 (rejected: the stale comments actively mislead the
+  #37/#41 design call, and the retarget is zero-boot-risk while quarantined).
+- **Expected:** `cargo test --workspace` 315 passed, 1 ignored; `fmt --check`
+  clean; host + UEFI clippy clean; gates 90/90; `boot-uefi.ps1` PASS with the
+  quarantine held (`USTACK ok=0`) and serial still carrying
+  `pdb=0xf803000 pdi=111`.
+- **Measured (2026-10-16, Win11):** `cargo test --workspace` 315 passed (21
+  boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1 ignored; `cargo fmt
+  --check` clean; `cargo clippy --all-targets -- -D warnings` clean (host);
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D
+  warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial 2774 bytes, guest `bootx64.efi`
+  221696 bytes; serial still carries `PTDUMP ... pdb=0xf803000 pdi=111` and
+  `USTACK ok=0` (quarantine unchanged).
+- **Final:** REVIEW #840 finding 3 / board #41 gate retarget DONE — the gate now
+  guards the proven faulting PD-table store before the swap, fail-closed on
+  both live-store frames, and the stale refuted-cause comments are corrected to
+  the #40-pinned root cause. #37 stays blocked on the RO-table design decision
+  (CR0.WP window vs kernel-owned tables/new CR3); #33 (ident-pin user stack)
+  remains the next queued slice.
