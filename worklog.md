@@ -5689,3 +5689,54 @@ Format per entry (per `implementation-guide.md` §31):
   the #40-pinned root cause. #37 stays blocked on the RO-table design decision
   (CR0.WP window vs kernel-owned tables/new CR3); #33 (ident-pin user stack)
   remains the next queued slice.
+
+## S09 #37 decision -- RO-table strategy for the live PD-split swap (board #37)
+
+- **Decision:** Adopt the **CR0.WP window** as the mechanism for board #37's
+  live PD-split swap (and the ident-pin stack install it carries). The live
+  split writes the firmware PD table at `pd_table_phys` (`0xf803000`,
+  #40-pinned), which OVMF maps READ-ONLY (`fraw=0xf8000e1`, W=0). Clearing
+  `CR0.WP` for a bounded, IRQ-masked (`cli`) single-CPU window lets the
+  supervisor PD-slot store (`(*pd_ptr)[pd_idx] = new_pd`) and the
+  `split_2m_leaf_fill` store complete, then WP is restored before continuing.
+  The retargeted `frame_writable` gate (board #41) stays the fail-closed
+  guard for a NON-PRESENT live-store frame; RO-but-present becomes the
+  accepted, WP-handled case instead of a refuse. Kernel-owned page tables +
+  new CR3 (the architecturally correct long-term ownership) is recorded as a
+  scheduled follow-up, not this slice.
+- **Why:** REVIEW #845 warns (following REVIEW #840 finding 3) that flipping
+  `SPLIT_LIVE_SWAP_ENABLED` alone ALWAYS refuses stage=3, because
+  `pd_table_phys` is always the RO firmware PD table, so `!frame_writable`
+  is always true -- the const flip can never reach `UMAP ok=1`/`USTACK ok=1`.
+  The gate retarget (#41) is necessary but not sufficient; the re-enable must
+  also give the two live stores a writable window. CR0.WP is the smallest
+  mechanism that can run end-to-end (builder speed rule); kernel-owned tables
+  is a sprint-scale build (new PML4/PDPT/PD/PT hierarchy + CR3 reload).
+- **Alternatives:** (a) kernel-owned page-table copy + new CR3 -- correct
+  long-term ownership, rejected this slice (large, separate sprint-scale
+  effort; not the smallest end-to-end); (b) flip the firmware PD/PT leaf PTEs
+  writable first -- rejected (chicken-and-egg: that store is the very RO
+  store being fixed, and it mutates firmware hardening leaves); (c) drop the
+  split and relocate the stack to an already-4K leaf VA -- rejected (the CPL3
+  entry RSP is `user_stack_top_for(user_stack_base())`, fixed by the kernel
+  image link address; relocating the VA is a bigger separate design).
+- **Expected:** No behavior change this cycle (`SPLIT_LIVE_SWAP_ENABLED`
+  stays `false`); baseline re-proved: `cargo test --workspace` 315 passed,
+  1 ignored; `fmt --check` clean; host + UEFI clippy clean; gates 90/90;
+  `boot-uefi.ps1` PASS with `USTACK ok=0` and `pdb=0xf803000 pdi=111`.
+- **Measured (2026-10-16, Win11, @67373b5 tree):** `cargo test --workspace`
+  315 passed (21 boot-info + 58 boot-uefi + 226 kernel + 4 + 4 + 2), 1
+  ignored; `cargo fmt --check` clean; `cargo clippy --workspace --all-targets
+  --exclude baseos-boot-uefi -- -D warnings` clean (host). QEMU/guest
+  byte-shape unchanged (docs-only cycle; no code touched, quarantine holds).
+- **Final:** Design call made: #37 = CR0.WP window; kernel-owned tables
+  scheduled separately. Implementation slices (next cycles): (1) add
+  `read_cr0`/`write_cr0` + a scoped WP-off guard (guest asm, host stub);
+  (2) replace the RO-refuse with the WP window behind the re-enabled flag,
+  keeping the non-present fail-closed refuse; (3) flip
+  `SPLIT_LIVE_SWAP_ENABLED`; (4) update `boot-uefi.ps1` +
+  `test-boot-uefi-gates.ps1` USTACK expected shape to `ok=1 label=valid`;
+  (5) QEMU-prove `UMAP ok=1` + `USTACK ok=1 valid` + `PFCPL`. #37 moves
+  blocked -> active. #33 (ident-pin mapped CPL3 stack, `USTACK ok=1`) rides
+  on the same re-enable: the split install IS the mapped stack the entry
+  needs.
