@@ -5792,3 +5792,38 @@ Format per entry (per `implementation-guide.md` §31):
   #PFs at CPL0. Remaining #37 follow-up: kernel-owned page tables + new CR3
   (scheduled, not this slice). #33 (ident-pin mapped CPL3 stack) is now
   satisfied by the same re-enable -- the split install IS the mapped stack.
+
+## S09 #37 follow-up -- fail-loud WP invariant in WpOffGuard (REVIEW #850 nit 1)
+
+- **Decision:** Add a fail-loud `assert!(cr0_wp_enabled(saved), ...)` at the
+  top of `WpOffGuard::enter` (`crates/boot-uefi/src/main.rs`), before the
+  `write_cr0(clear_cr0_wp(saved))` that opens the window, and pin it with a
+  host source-inspection test `wp_guard_enter_asserts_wp_was_set`.
+- **Why:** REVIEW #850 finding 1 (LOW, non-blocking): the guard
+  unconditionally clears `WP` and `Drop` restores whatever was saved, so it
+  never asserts the saved `CR0` actually had `WP` set. A future boot that
+  reached the swap with `WP` already 0 would let the read-only firmware PD
+  store succeed for the wrong reason and the write-protection regression
+  would be invisible (fail-silent). The guest `#[panic_handler]` halts, so
+  the assert is fail-loud; host `cargo test` unwinds and fails the test.
+- **Alternatives:** (a) leave as accepted-risk -- rejected, the fix is one
+  decode call and the invariant is exactly the one the window depends on;
+  (b) return `Result`/`Ok=0` instead of panicking -- rejected (the
+  `enter()` contract is "WP is set"; a violated precondition is a bug, not a
+  runtime condition, and a `Result` would thread an error path through every
+  caller for an impossible state).
+- **Expected:** `cargo test --workspace` 318 passed (21 + 60 + 227 + 4 + 4 +
+  2), 1 ignored; `fmt --check` clean; host + UEFI clippy clean; gates 90/90;
+  `boot-uefi.ps1` UEFI BOOT PASS with `UMAP ok=1` and
+  `USTACK ok=1 label=valid` (the assert must not fire on the passing edge).
+- **Measured (2026-10-16, Win11, @1065d17 + this tree):** `cargo test
+  --workspace` 318 passed (21 + 60 + 227 + 4 + 4 + 2), 1 ignored; `cargo fmt
+  --check` clean; `cargo clippy --all-targets -- -D warnings` clean (host);
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D
+  warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial carries `USTACK ok=1
+  label=valid` (assert did not fire -- WP is genuinely set on entry).
+- **Final:** REVIEW #850 finding 1 closed. REVIEW #850 finding 2 (NMI/MCE
+  scope) already covered by board #34/#35. #33/#37 remain done; #42
+  (kernel-owned page tables + new CR3) still the scheduled long-term fix that
+  retires the whole WP window.

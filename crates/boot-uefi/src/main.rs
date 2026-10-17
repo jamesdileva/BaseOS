@@ -36,8 +36,8 @@
 
 use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
 use baseos_kernel::cpu::{
-    clear_cr0_wp, cr3_pml4_base, cr4_la57_enabled, efer_nxe_enabled, read_cr0, read_cr3, read_cr4,
-    read_efer, write_cr0, IrqGuard,
+    clear_cr0_wp, cr0_wp_enabled, cr3_pml4_base, cr4_la57_enabled, efer_nxe_enabled, read_cr0,
+    read_cr3, read_cr4, read_efer, write_cr0, IrqGuard,
 };
 #[cfg(not(test))]
 use baseos_kernel::cpu::{
@@ -774,6 +774,16 @@ impl WpOffGuard {
     /// other context.
     unsafe fn enter() -> Self {
         let saved = read_cr0();
+        // REVIEW #850 finding 1 (fail-silent WP invariant): the guard clears
+        // `WP` and restores whatever was saved, so if a future boot enters
+        // with `WP` already 0 the read-only PD store would succeed for the
+        // wrong reason and the write-protection regression would be
+        // invisible. Refuse loudly instead of silently preserving a broken
+        // state: `WP` must be set on entry.
+        assert!(
+            cr0_wp_enabled(saved),
+            "WpOffGuard::enter: CR0.WP must be set before opening the window"
+        );
         write_cr0(clear_cr0_wp(saved));
         Self { saved_cr0: saved }
     }
@@ -7005,6 +7015,29 @@ mod tests {
         assert!(
             SRC.contains(concat!("impl Drop for ", "WpOffGuard")),
             "RAII restore of the saved raw CR0 is required"
+        );
+    }
+
+    #[test]
+    fn wp_guard_enter_asserts_wp_was_set() {
+        // S09 #37 follow-up (REVIEW #850 finding 1): `WpOffGuard::enter` must
+        // fail loud when the saved CR0 lacks WP, otherwise a future WP=0 boot
+        // would silently succeed the read-only PD store for the wrong reason.
+        // Host cannot execute the privileged window, so pin the guard
+        // source-side: the `cr0_wp_enabled(saved)` assert precedes the
+        // `write_cr0(clear_cr0_wp(saved))` that actually clears WP.
+        // NOTE: needles via concat so this test's own source cannot
+        // self-match them through `include_str!`.
+        const SRC: &str = include_str!("main.rs");
+        let assert_pos = SRC
+            .find(concat!("cr0_wp_enabled(", "saved),"))
+            .expect("enter() must assert the saved CR0 had WP set");
+        let clear_pos = SRC
+            .find(concat!("write_cr0(clear_cr0_wp(", "saved));"))
+            .expect("enter() must still clear only WP");
+        assert!(
+            assert_pos < clear_pos,
+            "the WP invariant assert must precede the clearing store"
         );
     }
 
