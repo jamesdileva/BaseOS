@@ -7154,10 +7154,12 @@ mod tests {
         //   (B) the CR0.WP-off window: `WpOffGuard` (RAII) spans the swap +
         //       re-walk + rollback stores; an in-window NMI/MCE runs the
         //       firmware handler with WP=0 (accepted risk; board #42 is the
-        //       structural fix).
+        //       structural fix). Its bound is pinned here too (REVIEW #859
+        //       nit: keep #34's "both windows bounded" claim self-contained,
+        //       not only in `wp_guard_spans_swap_and_rollback_stores`).
         // Host cannot execute either privileged window, so pin (A)'s bounds
-        // and (B)'s naming + RAII restore source-side. NOTE: needles via
-        // concat so this test's own source cannot self-match them through
+        // and (B)'s naming + RAII restore + order source-side. NOTE: needles
+        // via concat so this test's own source cannot self-match them through
         // `include_str!`; the named-doc phrase below must not appear
         // contiguously in this test body.
         const SRC: &str = include_str!("main.rs");
@@ -7191,6 +7193,26 @@ mod tests {
         assert!(
             SRC.contains(concat!("impl Drop for ", "WpOffGuard")),
             "the CR0.WP-off window must restore CR0 via RAII"
+        );
+        // (B) bound, self-contained (REVIEW #859 nit): the RAII window must
+        // open before BOTH the swap store and the rollback store, so the #34
+        // "both windows bounded" claim no longer rests on a same-tree sibling
+        // test alone. Cross-ref: `wp_guard_spans_swap_and_rollback_stores`.
+        let wp_enter = SRC
+            .find(concat!(
+                "let _wp_guard = unsafe { WpOffGuard",
+                "::enter() };"
+            ))
+            .expect("the CR0.WP-off window must open a WpOffGuard scope");
+        let wp_swap = SRC
+            .find(concat!("(*pd_ptr)[pd_idx] = ", "new_pd;"))
+            .expect("PD-split swap store must exist");
+        let wp_rollback = SRC
+            .find(concat!("(*pd_ptr)[pd_idx] = ", "pd_raw;"))
+            .expect("PD-split rollback store must exist");
+        assert!(
+            wp_enter < wp_swap && wp_enter < wp_rollback,
+            "the CR0.WP-off window must bound both the swap and rollback stores"
         );
     }
 
