@@ -5870,3 +5870,51 @@ Format per entry (per `implementation-guide.md` §31):
   and the gate is fail-closed on any other frame. Board #38 done. The
   deref-ownership call-site boundary (#39, `(false, Some)` path) remains the
   next S09 slice.
+
+## S09 #31g -- pin the deref-ownership call-site boundary (board #39)
+
+- **Decision:** Add host source-inspection test
+  `trystore_call_site_owns_live_table_deref_safety` (boot-uefi, `#[cfg(test)]`)
+  pinning that at the live NMI/MCE branch the caller's `if idtr_ok` guard owns
+  the deref, not the resolver. The test `include_str!`s `main.rs` and asserts,
+  via `concat!` needles (no self-match), that: (1) `let (nmi_present,
+  mce_present) = if idtr_ok {` precedes the live-table deref
+  `let live_table = &*(live_base as *const [[u64; 2]; 32]);`; (2) the deref
+  precedes the resolver call `trystore_resolve_live_nmi_mce(true,
+  Some(live_table))`; (3) the `(false, None)` else arm follows the `Some` arm;
+  (4) no `else` splits the guard from the `Some` call; and (5) the resolver's
+  `(false, Some(` arm appears exactly once in the file and only after the live
+  else arm (i.e. in the deliberate pure-resolver host test, never in
+  `try_store_probe`). No guest/serial/gate/ps1 change.
+- **Why:** REVIEW #787 / worklog slice2cc established that deref safety is
+  owned by the caller guard, but the `(false, Some)` arm was documented-only --
+  nothing host-side prevented a future edit from passing a table with
+  `idtr_ok == false` (reaching the defense-in-depth arm with an unverified
+  base). The live deref is `cfg(not(test))`, so host tests can never execute
+  it; a source-order pin is the cheapest disconfirm, same class as
+  `wp_guard_enter_asserts_wp_was_set`.
+- **Alternatives:** (a) move the raw deref into the pure resolver so a host
+  test could call it -- rejected (makes the host-pinned helper `unsafe` and
+  untestable, reverses the REVIEW #782 narrowing); (b) assert no
+  `(false, Some(` anywhere in the file -- rejected (the deliberate
+  pure-resolver host test at `trystore_live_resolver_pins_fail_closed_branches`
+  must keep exercising that arm; a whole-file negative would false-fail, so the
+  pin scopes to "exactly one occurrence, after the live else arm").
+- **Expected:** `cargo test --workspace` 321 passed (21 + 61 + 229 + 4 + 4 +
+  2), 1 ignored; `fmt --check` clean; host + UEFI clippy clean; gates 97/97
+  (unchanged -- no gate edit); `boot-uefi.ps1` UEFI BOOT PASS with the
+  `#38` serial unchanged (guest byte-identical: the change is `cfg(test)` only).
+- **Measured (2026-10-17, Win11):** `cargo test --workspace` 321 passed
+  (21 + 61 + 229 + 4 + 4 + 2), 1 ignored; `cargo fmt --check` clean;
+  `cargo clippy --workspace --exclude baseos-boot-uefi --all-targets -- -D
+  warnings` clean (host); `cargo clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -- -D warnings` clean; `test-boot-uefi-gates.ps1` GATE
+  TEST PASS 97/97; `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial carries
+  `PFFRAME ok=1 cs=0x1b ec=0x15` + `TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1` +
+  `EXC ok=1 vector=0` (no regression). Guest `bootx64.efi` 217088 bytes
+  (unchanged).
+- **Final:** #39 CLOSED. The `(false, Some)` deref-ownership boundary is now
+  host-verifiable: the live call site provably passes `Some(live_table)` only
+  under `if idtr_ok`, and the defense-in-depth arm is reachable only from the
+  deliberate unit test. Remaining S09: #34 NMI/MCE TOCTOU, #35 true injection,
+  #36 RMBZ, #42 kernel-owned PTs + new CR3 (long-term fix).

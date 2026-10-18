@@ -6467,6 +6467,75 @@ mod tests {
     }
 
     #[test]
+    fn trystore_call_site_owns_live_table_deref_safety() {
+        // S09 #31g (#39, REVIEW #787 boundary / slice2cc): deref safety at the
+        // live NMI/MCE branch is owned by the CALLER guard, not the resolver.
+        // The live-table deref and the `Some(live_table)` read must sit inside
+        // the `if idtr_ok` true-arm (which binds the SIDT-verified base+limit),
+        // and NO call site may ever pass a table while `idtr_ok` is false --
+        // that would reach the resolver's `(false, Some)` defense-in-depth arm,
+        // which the live path must never exercise. Host cannot run the
+        // cfg(not(test)) deref, so pin the call-site structure source-side.
+        // NOTE: needles via concat so this test's own source cannot self-match
+        // them through `include_str!`.
+        const SRC: &str = include_str!("main.rs");
+        let guard = SRC
+            .find(concat!("let (nmi_present, mce_present) = if ", "idtr_ok {"))
+            .expect("the NMI/MCE branch must open on the `if idtr_ok` guard");
+        let deref = SRC
+            .find(concat!(
+                "let live_table = &*(live_base as *const ",
+                "[[u64; 2]; 32]);"
+            ))
+            .expect("the guarded arm must bind the live table from the SIDT base");
+        let some_call = SRC
+            .find(concat!(
+                "trystore_resolve_live_nmi_mce",
+                "(true, Some(live_table))"
+            ))
+            .expect("the guarded arm must resolve with the bound live table");
+        let else_call = SRC
+            .find(concat!("trystore_resolve_live_nmi_mce", "(false, None)"))
+            .expect("the fail-closed arm must pass no table");
+        assert!(
+            guard < deref,
+            "live-table deref must follow the idtr_ok guard"
+        );
+        assert!(
+            deref < some_call,
+            "the resolver must receive the bound table"
+        );
+        assert!(
+            some_call < else_call,
+            "the Some arm must precede the fail-closed else arm"
+        );
+        // The read must be in the true-arm: no `else` may split the guard from
+        // the Some call (a future reorder would make the deref reachable with
+        // idtr_ok == false while still passing the ordering asserts above).
+        assert!(
+            !SRC[guard..some_call].contains("else"),
+            "the live-table read must stay in the idtr_ok true-arm"
+        );
+        // The whole point of #39: the resolver's `(false, Some)` arm is
+        // defense-in-depth and must be reached ONLY by the deliberate
+        // pure-resolver host test, never by the live call site. Exactly one
+        // such call exists in the file, and it must sit after the live else
+        // arm -- i.e. in test code, not inside `try_store_probe`.
+        let false_some = concat!("trystore_resolve_live_nmi_mce", "(false, Some(");
+        assert_eq!(
+            SRC.matches(false_some).count(),
+            1,
+            "only the pure-resolver host test may pass Some(_) with idtr_ok false"
+        );
+        assert!(
+            SRC.find(false_some)
+                .expect("count check guarantees presence")
+                > else_call,
+            "the (false, Some) arm must not appear at the live call site"
+        );
+    }
+
+    #[test]
     fn trystore_rip_decode_pins_mov_encoding() {
         // S09 slice2bq (#30, REVIEW #761 R2): the fault-RIP byte decode
         // accepts exactly `mov [rdi], rax` (48 89 07) and rejects any
