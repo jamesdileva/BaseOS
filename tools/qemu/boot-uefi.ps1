@@ -307,6 +307,15 @@ if ($serialText -and $serialText.Contains($marker)) {
   # (single same-line blank; `(\s|$)` would match `\n` and false-pass a
   # newline-split pair), line-terminal `p` uses `(\s|$)`.
   $pfusPat = "PFUS ok=1 [^\r\n]*us=0[ \t][^\r\n]*w=0[ \t][^\r\n]*p=0(\s|$)"
+  # S09 #31f (#790-794 expected-vs-measured frame): `PFCPL` only pins
+  # `cs & 3 == 3`, so the handler also emits `PFFRAME ok=1 cs=0x1b ec=0x15`
+  # comparing the *measured* pushed CS + error code against the *expected*
+  # `iretq` constants (USER_CODE_SEL 0x1B, PF_CPL3_FETCH_CODE 0x15).
+  # Value gate (not value-free): literal space after `ok=1` stops `ok=10`
+  # false-passing, mid-line `cs` uses `[ \t]` (single same-line blank;
+  # `(\s|$)` would match `\n` and false-pass a newline-split pair), the
+  # exact measured selector/code are pinned, and `(\s|$)` terminates `ec`.
+  $pfframePat = "PFFRAME ok=1 [^\r\n]*cs=0x1b[ \t][^\r\n]*ec=0x15(\s|$)"
   # S09 slice2bt TRYSTORE rok hard-require (#30, REVIEW #765 R1 + #767:
   # three green rok=1 boots slice2bq+br+bs): the bounded #PF-catch must prove
   # walk==CPU (low=0 high=1) with the historic code (hcode=0x3 = P+W present
@@ -444,15 +453,16 @@ if ($serialText -and $serialText.Contains($marker)) {
    $hasPf = [regex]::IsMatch($serialText, $pfPat)
    $hasPfcpl = [regex]::IsMatch($serialText, $pfcplPat)
    $hasPfus = [regex]::IsMatch($serialText, $pfusPat)
+   $hasPfframe = [regex]::IsMatch($serialText, $pfframePat)
    $hasTrystore = [regex]::IsMatch($serialText, $trystorePat)
    $hasTrystoreNmi = [regex]::IsMatch($serialText, $trystoreNmiPat)
    $hasUstack = [regex]::IsMatch($serialText, $ustackPat)
   $hasTr = [regex]::IsMatch($serialText, $trPat)
   $noTrFail = -not $serialText.Contains($trFail)
   $hasExc = $serialText.Contains($exc)
-   if ($hasBootinfo -and $hasMemmap -and $hasNotrunc -and $hasMapsize -and $hasDescsize -and $budgetOk -and $hasFb -and $hasGop -and $hasEbs -and $hasKernel -and $hasFramealloc -and $hasPaging -and $hasPerm -and $hasGuard -and $hasUser -and $hasPermaudit -and $hasPermauditW -and $hasPermauditUN -and $hasPermaudit2 -and $hasPermaudit2W -and $hasPermaudit2UN -and $hasRmbz -and $hasThread -and $hasThreadRun -and $hasThreadCs -and $hasThreadSave -and $hasThreadPong -and $hasThreadPongRun -and $hasSchedSwitch -and $hasSwitchLat -and $hasSchedExit -and $hasSchedJoin -and $hasSchedStat -and $hasSchedFair -and $hasSchedTrace -and $hasSchedTraceX -and $hasSchedTick -and $hasTick -and $hasSti -and $hasIrqstack -and $hasThreadJump -and $hasThreadJumpRun -and    $hasThreadJumpRefusal -and $noRefusalFail -and $chainOrderOk -and $hasChainCursor -and    $hasPf -and $hasPfus -and $hasPfcpl -and $hasTrystore -and $hasTrystoreNmi -and $hasUstack -and $hasTr -and $noTrFail -and $hasExc) {
+   if ($hasBootinfo -and $hasMemmap -and $hasNotrunc -and $hasMapsize -and $hasDescsize -and $budgetOk -and $hasFb -and $hasGop -and $hasEbs -and $hasKernel -and $hasFramealloc -and $hasPaging -and $hasPerm -and $hasGuard -and $hasUser -and $hasPermaudit -and $hasPermauditW -and $hasPermauditUN -and $hasPermaudit2 -and $hasPermaudit2W -and $hasPermaudit2UN -and $hasRmbz -and $hasThread -and $hasThreadRun -and $hasThreadCs -and $hasThreadSave -and $hasThreadPong -and $hasThreadPongRun -and $hasSchedSwitch -and $hasSwitchLat -and $hasSchedExit -and $hasSchedJoin -and $hasSchedStat -and $hasSchedFair -and $hasSchedTrace -and $hasSchedTraceX -and $hasSchedTick -and $hasTick -and $hasSti -and $hasIrqstack -and $hasThreadJump -and $hasThreadJumpRun -and    $hasThreadJumpRefusal -and $noRefusalFail -and $chainOrderOk -and $hasChainCursor -and    $hasPf -and $hasPfus -and $hasPfcpl -and $hasPfframe -and $hasTrystore -and $hasTrystoreNmi -and $hasUstack -and $hasTr -and $noTrFail -and $hasExc) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + USTACK ok=1 label=valid + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + USTACK ok=1 label=valid + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -497,6 +507,7 @@ if ($serialText -and $serialText.Contains($marker)) {
       "PF ok=1 vector=14-shape present=$hasPf, " +
       "PFUS ok=1 us=0 w=0 p=0-shape present=$hasPfus, " +
       "PFCPL ok=1 us=1 cpl=3-shape present=$hasPfcpl, " +
+      "PFFRAME ok=1 cs=0x1b ec=0x15-shape present=$hasPfframe, " +
       "TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1-shape present=$hasTrystore, " +
       "TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1-shape present=$hasTrystoreNmi, " +
       "USTACK ok=1 label=valid-shape present=$hasUstack, " +

@@ -24,6 +24,9 @@
   PFUS (S09 #31 slice2 forced-CPL0 probe, REVIEW #824, reinstates slice2b
   alongside PFCPL): ok=1 us=0 w=0 p=0 passes; us=1 / w=1 / p=1 / ok=0 fail
   (fail-closed value gate); ok=10 fails; missing p fails; newline-split fails.
+  PFFRAME (S09 #31f #790-794 expected-vs-measured frame): ok=1 cs=0x1b
+  ec=0x15 passes; wrong measured cs / wrong ec / ok=0 fail (fail-closed
+  value gate); ok=10 fails; missing ec fails; newline-split fails.
   TRYSTORE (S09 slice2bt rok hard-require, #30 REVIEW #767: three green
   rok=1 boots slice2bq+br+bs): low=0 high=1 lcode=0x0 hcode=0x3 rok=1
   passes; low=1 / high=0 / wrong-hcode / rok=0 fail (fail-closed value
@@ -57,6 +60,7 @@ $u = Get-Pat "userPat"
 $r = Get-Pat "rmbzPat"
 $f = Get-Pat "pfcplPat"
 $z = Get-Pat "pfusPat"
+$pfr = Get-Pat "pfframePat"
 $y = Get-Pat "trystorePat"
 $yn = Get-Pat "trystoreNmiPat"
 $t = Get-Pat "trPat"
@@ -126,6 +130,16 @@ if (($f -notlike '*PFCPL ok=1 *') -or (-not $f.Contains('us=1')) -or (-not $f.Co
 # newline-split pairs fail.
 if (($z -notlike '*PFUS ok=1 *') -or (-not $z.Contains('us=0[ \t]')) -or (-not $z.Contains('w=0[ \t]')) -or (-not $z.Contains('[^\r\n]*p=0')) -or ($z -notlike '*p=0(\s|$)*')) {
   Write-Output "GATE TEST FAIL (PFUS pattern missing ok=1/us/w/p tightening: $z)"
+  exit 1
+}
+# S09 #31f (#790-794 expected-vs-measured frame): pattern must carry the
+# literal space after `ok=1` (boundary), mid-line `cs=0x1b[ \t]` pin (single
+# same-line blank: `(\s|$)` would match `\n` and false-pass a split pair),
+# same-line `[^\r\n]*ec=0x15` with an `ec=0x15(\s|$)` value pin so a wrong
+# measured selector (cs != 0x1b) / wrong error code (ec != 0x15) / ok=0 /
+# ok=10 / missing-ec / newline-split pairs fail.
+if (($pfr -notlike '*PFFRAME ok=1 *') -or (-not $pfr.Contains('cs=0x1b[ \t]')) -or (-not $pfr.Contains('[^\r\n]*ec=0x15')) -or ($pfr -notlike '*ec=0x15(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (PFFRAME pattern missing ok=1/cs/ec tightening: $pfr)"
   exit 1
 }
 # S09 slice2bt TRYSTORE rok hard-require (#30, REVIEW #767: three green
@@ -234,6 +248,13 @@ $cases = @(
   @("Z-ten", $z, "PFUS ok=10 us=0 w=0 p=0`n", $false, "ok=10 fails"),
   @("Z-nop", $z, "PFUS ok=1 us=0 w=0`n", $false, "missing p fails"),
   @("Z-split", $z, "PFUS ok=1 us=0 w=0`n p=0`n", $false, "newline-split fails"),
+  @("Q-good", $pfr, "PFFRAME ok=1 cs=0x1b ec=0x15`n", $true, "ok=1 cs=0x1b ec=0x15 passes"),
+  @("Q-cs1f", $pfr, "PFFRAME ok=1 cs=0x1f ec=0x15`n", $false, "wrong measured cs fails"),
+  @("Q-ec14", $pfr, "PFFRAME ok=1 cs=0x1b ec=0x14`n", $false, "wrong measured ec fails"),
+  @("Q-ok0", $pfr, "PFFRAME ok=0 cs=0x1b ec=0x15`n", $false, "ok=0 fails fail-closed"),
+  @("Q-ten", $pfr, "PFFRAME ok=10 cs=0x1b ec=0x15`n", $false, "ok=10 fails"),
+  @("Q-noec", $pfr, "PFFRAME ok=1 cs=0x1b`n", $false, "missing ec fails"),
+  @("Q-split", $pfr, "PFFRAME ok=1 cs=0x1b`n ec=0x15`n", $false, "newline-split fails"),
   @("Y-good", $y, "TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1`n", $true, "low/high/code/rok passes"),
   @("Y-low1", $y, "TRYSTORE low=1 high=1 lcode=0x0 hcode=0x3 rok=1`n", $false, "low=1 fails fail-closed"),
   @("Y-high0", $y, "TRYSTORE low=0 high=0 lcode=0x0 hcode=0x3 rok=1`n", $false, "high=0 fails fail-closed"),
@@ -284,5 +305,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (90/90)"
+Write-Output "GATE TEST PASS (97/97)"
 exit 0

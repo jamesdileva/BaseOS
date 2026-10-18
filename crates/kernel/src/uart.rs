@@ -381,6 +381,51 @@ pub(crate) fn write_pfcpl_line(ok: bool, us: bool, cpl: u64) {
     let _ = emit_pfcpl_line(&mut out, ok, us, cpl);
 }
 
+/// Pure PFFRAME line formatter shared by the guest CPL3 `#PF` handler and
+/// host tests (S09 #31f, #790-794 expected-vs-measured frame: `PFCPL` pins
+/// `cs & 3 == 3`, never the measured pushed selector identity or the measured
+/// error code against the expected fetch-fault value).
+///
+/// Emits `PFFRAME ok=<0|1> cs=<0x...> ec=<0x...>\n` through a byte callback
+/// (`core`-only, no port I/O), so host tests pin the literal field order,
+/// names, and hex shape while [`write_pfframe_line`] reuses this exact body
+/// for its COM1-direct write. `cs` is the measured pushed code selector
+/// (`cs_raw as u16`) and `ec` the measured CPU-pushed `#PF` error code; `ok`
+/// is the caller-computed [`crate::pf_cpl3_frame_verdict`] fail-closed
+/// verdict (expected `USER_CODE_SEL` + `PF_CPL3_FETCH_CODE`).
+/// `no_std`-clean; the guest passes a `com1_write_byte` closure (infallible).
+pub(crate) fn emit_pfframe_line<E>(
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+    ok: bool,
+    cs: u16,
+    ec: u64,
+) -> Result<(), E> {
+    use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
+    write_str(emit, "PFFRAME ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " cs=")?;
+    write_u64_hex(emit, u64::from(cs))?;
+    write_str(emit, " ec=")?;
+    write_u64_hex(emit, ec)?;
+    write_str(emit, "\n")
+}
+
+/// Emit `PFFRAME ok=<0|1> cs=<0x...> ec=<0x...>\n` directly on COM1
+/// (S09 #31f expected-vs-measured CPL3 frame: `ok` is 1 only when the live
+/// measured `cs`/`ec` equal the expected `iretq` constants — any other
+/// selector or error code prints `ok=0` fail-closed).
+///
+/// Safe wrapper: only calls [`com1_write_byte`] via [`emit_pfframe_line`].
+/// Requires COM1 initialized; single-threaded exception context owns
+/// the UART exclusively.
+pub(crate) fn write_pfframe_line(ok: bool, cs: u16, ec: u64) {
+    let mut out = |b: u8| {
+        com1_write_byte(b);
+        Ok::<(), core::convert::Infallible>(())
+    };
+    let _ = emit_pfframe_line(&mut out, ok, cs, ec);
+}
+
 /// Pure TR line formatter shared by the guest writer and host tests
 /// (S09 slice2k, #30 remainder: `ltr` survival alone never proved `TR`
 /// holds `TSS_SEL` — boot-identical bytes only).
@@ -526,6 +571,21 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    fn run_pfframe(ok: bool, cs: u16, ec: u64) -> String {
+        let mut out = Vec::new();
+        emit_pfframe_line::<core::convert::Infallible>(
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+            ok,
+            cs,
+            ec,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     fn run_sti(ok: bool, ticks: u64, work: u64, spins: u64, batch: u64, target: u64) -> String {
         let mut out = Vec::new();
         emit_sti_line::<core::convert::Infallible>(
@@ -618,6 +678,30 @@ mod tests {
         let (us_i, cpl_i) = (line.find(" us=").unwrap(), line.find(" cpl=").unwrap());
         assert!(us_i < cpl_i);
         assert!(line.starts_with("PFCPL ok="));
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn pfframe_line_pins_exact_field_order_and_fail_closed_shape() {
+        // S09 #31f (#790-794): host backstop for the expected-vs-measured
+        // CPL3 frame e2e shape. The guest handler shares this body, so a
+        // format drift fails here. `ok=1` with the expected 0x1b/0x15.
+        assert_eq!(
+            run_pfframe(true, 0x1B, 0x15),
+            "PFFRAME ok=1 cs=0x1b ec=0x15\n"
+        );
+        assert_eq!(
+            run_pfframe(false, 0x1F, 0x15),
+            "PFFRAME ok=0 cs=0x1f ec=0x15\n"
+        );
+        assert_eq!(
+            run_pfframe(false, 0x1B, 0x14),
+            "PFFRAME ok=0 cs=0x1b ec=0x14\n"
+        );
+        let line = run_pfframe(true, 0x1B, 0x15);
+        let (cs_i, ec_i) = (line.find(" cs=").unwrap(), line.find(" ec=").unwrap());
+        assert!(cs_i < ec_i);
+        assert!(line.starts_with("PFFRAME ok="));
         assert!(line.ends_with('\n'));
     }
 

@@ -5823,7 +5823,50 @@ Format per entry (per `implementation-guide.md` §31):
   warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 90/90;
   `boot-uefi.ps1` UEFI BOOT PASS exit 0, serial carries `USTACK ok=1
   label=valid` (assert did not fire -- WP is genuinely set on entry).
-- **Final:** REVIEW #850 finding 1 closed. REVIEW #850 finding 2 (NMI/MCE
+ - **Final:** REVIEW #850 finding 1 closed. REVIEW #850 finding 2 (NMI/MCE
   scope) already covered by board #34/#35. #33/#37 remain done; #42
   (kernel-owned page tables + new CR3) still the scheduled long-term fix that
   retires the whole WP window.
+
+## S09 #31f -- CPL3 live-#PF expected-vs-measured frame (#790-794, board #38)
+
+- **Decision:** Close the last `PFCPL` frame-identity gap: alongside
+  `PFCPL ok=1 us=1 cpl=3` (which only proves `cs & 3 == 3`), the live CPL3
+  `#PF` handler now also emits `PFFRAME ok=<0|1> cs=<0x..> ec=<0x..>`,
+  computing `ok` with a new pure `pf_cpl3_frame_verdict(cs_raw, code)` that
+  returns true only when the *measured* pushed selector equals `USER_CODE_SEL`
+  (`0x1B`) AND the *measured* CPU-pushed error code equals the new
+  `PF_CPL3_FETCH_CODE` (`0x15` = P=1,W/R=0,U/S=1,RSVD=0,I/D=1; Intel SDM
+  Vol 3 Fig 6-8). The gate `pfframePat` hard-requires the exact literals
+  `cs=0x1b` and `ec=0x15`.
+- **Why:** #790-794 tracked that the CPL3 entry proof compared only the
+  faulting privilege *level*. A frame whose pushed CS was `0x1F`/`0x23`
+  (CPL3 but the wrong selector) or whose error code was `0x14`/`0x0` would
+  still print `PFCPL ok=1` -- a silent pass on the exact expected-vs-measured
+  frame identity. The fix compares the expected `iretq` constants directly
+  against the live measured values, fail-closed (`ok=0`) otherwise.
+- **Alternatives:** (a) extend `pf_cpl_verdict` to also compare the selector
+  -- rejected (it is shared with the `PFCPL` line whose contract is
+  level-only, and would change that gate's meaning); (b) fold the expected
+  values into the gate regex only -- rejected (the guest must print the
+  *measured* values for the gate to compare; a constant-print in the guest
+  would be untestable against a real frame). Kept a separate pure verdict +
+  separate line, shared by guest handler and host tests.
+- **Expected:** `cargo test --workspace` 320 passed (21 + 60 + 229 + 4 + 4 +
+  2), 1 ignored; `fmt --check` clean; host + UEFI clippy clean; gates 97/97
+  (+7 new Q-* cases); `boot-uefi.ps1` UEFI BOOT PASS with
+  `PFFRAME ok=1 cs=0x1b ec=0x15` hard-required.
+- **Measured (2026-10-17, Win11, @4fd382c + this tree):** `cargo test
+  --workspace` 320 passed (21 + 60 + 229 + 4 + 4 + 2), 1 ignored; `cargo fmt
+  --check` clean; `cargo clippy --workspace --exclude baseos-boot-uefi
+  --all-targets -- -D warnings` clean (host); `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean;
+  `test-boot-uefi-gates.ps1` GATE TEST PASS 97/97 (Q-good/Q-cs1f/Q-ec14/
+  Q-ok0/Q-ten/Q-noec/Q-split all OK); `boot-uefi.ps1` UEFI BOOT PASS, serial
+  carries `PFFRAME ok=1 cs=0x1b ec=0x15` -- the live measured frame matches
+  the expected `iretq` constants. Guest `bootx64.efi` 217088 bytes.
+- **Final:** #790-794 frame identity closed for the live CPL3 path: the
+  measured pushed CS and error code now equal the expected `0x1B`/`0x15`
+  and the gate is fail-closed on any other frame. Board #38 done. The
+  deref-ownership call-site boundary (#39, `(false, Some)` path) remains the
+  next S09 slice.

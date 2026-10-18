@@ -44,7 +44,7 @@ pub mod uart;
 /// `cpu::` directly.
 #[cfg(test)]
 pub(crate) use cpu::IdtEntry;
-use uart::{write_exc_line, write_pf_line, write_pfcpl_line, write_pfus_line};
+use uart::{write_exc_line, write_pf_line, write_pfcpl_line, write_pfframe_line, write_pfus_line};
 #[cfg(not(test))]
 use uart::{write_tick_line, write_tr_line};
 
@@ -165,6 +165,13 @@ pub const VECTOR_PF: usize = 14;
 /// non-canonical hole (`0x0000800000000000`), above the framebuffer
 /// (`0x80000000`) and low RAM — host-tested below.
 pub const PF_PROBE_ADDR: u64 = 0x0000_5000_0000_0000;
+/// Expected CPL3 `#PF` instruction-fetch error code (S09 #31f, #790-794
+/// expected-vs-measured frame): P=1, W/R=0, U/S=1, RSVD=0, I/D=1 (Intel SDM
+/// Vol 3 Fig 6-8) — a ring-3 *fetch* of a present supervisor page, exactly
+/// the shape the slice2cg `iretq`-to-CPL3 entry produces. Decimal 21,
+/// hex `0x15`. Pinned host-side so the live measured frame (stub-captured
+/// error code + pushed CS) can be compared against this expected value.
+pub const PF_CPL3_FETCH_CODE: u64 = 0b1_0101;
 /// Number of architecturally-defined exception vectors (0..=31) the IDT
 /// covers; hardware IRQs (32+) stay masked (`cli`) this slice.
 const EXCEPTION_VECTORS: usize = 32;
@@ -305,6 +312,28 @@ pub fn pf_cpl_verdict(vector: u64, code: u64, cs: u16) -> (bool, bool, u64) {
     (ok, us, cpl)
 }
 
+/// Expected-vs-measured CPL3 `#PF` frame verdict (S09 #31f, #790-794).
+///
+/// [`pf_cpl_verdict`] only checks `cs & 3 == 3` (the faulting *privilege
+/// level*), so a live frame whose pushed CS was `0x1F`/`0x23` (CPL3 but the
+/// wrong selector) or whose error code was `0x14`/`0x0` would still print
+/// `PFCPL ok=1`. This closes that gap on the measured frame: returns
+/// `(ok, cs, ec)` where `cs` is the measured pushed selector (`cs_raw as
+/// u16`) and `ec` the measured CPU-pushed error code, and `ok` is true only
+/// when `cs == USER_CODE_SEL` (the expected `iretq` code selector,
+/// `0x1B`) AND `ec == PF_CPL3_FETCH_CODE` (`0x15`). Any other measured
+/// frame prints `ok=0` fail-closed instead of a silent pass — the expected
+/// constants are compared directly against the live measured values.
+///
+/// Pure / `core`-only so host tests and the guest `#PF` handler share the
+/// exact rule.
+#[must_use]
+pub fn pf_cpl3_frame_verdict(cs_raw: u64, code: u64) -> (bool, u16, u64) {
+    let cs = cs_raw as u16;
+    let ok = cs == USER_CODE_SEL && code == PF_CPL3_FETCH_CODE;
+    (ok, cs, code)
+}
+
 /// Fail-closed forced-CPL0-probe verdict (S09 #31 slice1, REVIEW #803
 /// residual 1: the live guest always takes the CPL3/`PFCPL` arm, so the
 /// CPL0/`PFUS` arm has no live proof; [`pf_us_verdict`] pins code + `CR2`
@@ -403,6 +432,14 @@ pub extern "C" fn exception_handler_pf_rust(vector: u64, code: u64, cr2: u64, cs
         // `EXC ok=1` (this arm never returns).
         let (ok, us, cpl) = pf_cpl_verdict(vector, code, cs);
         write_pfcpl_line(ok, us, cpl);
+        // S09 #31f (#790-794 expected-vs-measured frame): print the measured
+        // pushed CS + error code and hard-gate them against the expected
+        // `iretq` constants (`USER_CODE_SEL` 0x1B, `PF_CPL3_FETCH_CODE`
+        // 0x15). `pf_cpl_verdict` above only proves `cs & 3 == 3`, so this is
+        // the load-bearing frame-identity check (wrong selector / wrong code
+        // prints `PFFRAME ok=0`).
+        let (frame_ok, frame_cs, frame_ec) = pf_cpl3_frame_verdict(cs_raw, code);
+        write_pfframe_line(frame_ok, frame_cs, frame_ec);
         unsafe {
             core::arch::asm!("xor eax, eax", "xor edx, edx", "div eax", options(nostack),);
             loop {
@@ -1133,6 +1170,40 @@ mod tests {
     }
 
     #[test]
+    fn pf_cpl3_frame_verdict_pins_expected_selector_and_code() {
+        // S09 #31f (#790-794 expected-vs-measured frame): the live CPL3
+        // `#PF` must have measured pushed CS == USER_CODE_SEL (0x1B) and
+        // measured error code == PF_CPL3_FETCH_CODE (0x15). `pf_cpl_verdict`
+        // only proves `cs & 3 == 3`, so a wrong-but-CPL3 selector or a wrong
+        // error code would otherwise pass silently.
+        assert_eq!(PF_CPL3_FETCH_CODE, 0x15);
+        assert_eq!(pf_cpl3_frame_verdict(0x1B, 0x15), (true, 0x1B, 0x15));
+        // Measured-phase expected constants are independent-load-bearing:
+        // a drifted expected code fails here.
+        assert_eq!(USER_CODE_SEL, 0x1B);
+        // CPL3 but the wrong selector (0x1F data-ish / 0x23): refuses.
+        assert_eq!(pf_cpl3_frame_verdict(0x1F, 0x15), (false, 0x1F, 0x15));
+        assert_eq!(pf_cpl3_frame_verdict(0x23, 0x15), (false, 0x23, 0x15));
+        // Right selector but the wrong measured code (0x14 no-I/D, 0x0
+        // not-present read): refuses.
+        assert_eq!(pf_cpl3_frame_verdict(0x1B, 0x14), (false, 0x1B, 0x14));
+        assert_eq!(pf_cpl3_frame_verdict(0x1B, 0x0), (false, 0x1B, 0x0));
+        // High bits above the 16-bit selector are masked (the CPU pushes a
+        // 64-bit slot; only the low selector is defined), matching the
+        // `cs_raw as u16` contract the stub relies on.
+        assert_eq!(
+            pf_cpl3_frame_verdict(0xFFFF_FFFF_FFFF_FFFB, 0x15),
+            (false, 0xFFFB, 0x15)
+        );
+        // Mutant-kill pin: a regressed verdict returning constant
+        // `(true, 0x1B, 0x15)` MUST fail the refuse arms above, so the
+        // suite carries discriminating power on the measured frame.
+        let live_accept = (true, 0x1B, 0x15);
+        assert_ne!(pf_cpl3_frame_verdict(0x1F, 0x15), live_accept);
+        assert_ne!(pf_cpl3_frame_verdict(0x1B, 0x14), live_accept);
+    }
+
+    #[test]
     fn pf_cpl0_probe_verdict_pins_vector_us_addr_cpl_shape() {
         // S09 #31 slice1 (REVIEW #803 residual 1): the forced-CPL0-probe
         // boot must deliver vector 14 + U/S=0 + supervisor read-not-present
@@ -1289,6 +1360,7 @@ mod tests {
         let pf: fn(bool, u64, u64, u64) = uart::write_pf_line;
         let pfus: fn(bool, bool, bool, bool) = uart::write_pfus_line;
         let pfcpl: fn(bool, bool, u64) = uart::write_pfcpl_line;
+        let pfframe: fn(bool, u16, u64) = uart::write_pfframe_line;
         let tr: fn(bool, u16) = uart::write_tr_line;
         let tick: fn(bool, u64) = uart::write_tick_line;
         let sti: fn(bool, u64, u64, u64, u64, u64) = uart::write_sti_line;
@@ -1296,7 +1368,7 @@ mod tests {
         let dec: fn(u64) = uart::write_dec_u64;
         let hex: fn(u64) = uart::write_hex_u64;
         let _ = (
-            init, write_byte, exc, pf, pfus, pfcpl, tr, tick, sti, irqstack, dec, hex,
+            init, write_byte, exc, pf, pfus, pfcpl, pfframe, tr, tick, sti, irqstack, dec, hex,
         );
     }
 
@@ -1315,6 +1387,7 @@ mod tests {
             "com1_write_byte",
             "write_exc_line",
             "write_pf_line",
+            "write_pfframe_line",
             "write_tick_line",
             "write_sti_line",
             "write_irqstack_line",
