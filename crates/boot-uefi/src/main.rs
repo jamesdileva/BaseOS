@@ -761,6 +761,19 @@ fn encode_pd_table_entry(pt_phys: u64, leaf_pte: u64) -> Option<u64> {
 /// REVIEW #847 finding: the window must span the rollback store too, or the
 /// #30/#31 fail-open returns on the failure path. The caller holds `cli` for
 /// the whole call (single CPU), so no other context observes `WP=0`.
+///
+/// Second non-maskable TOCTOU window (S09 #34/#31b, REVIEW #852 note):
+/// together with the scratch-IDT window in [`try_store_probe`], this
+/// `CR0.WP`-off window is the non-maskable window named by #34. `cli` masks
+/// maskable IRQs but NOT NMI (vector 2) or machine-check (vector 18); an
+/// NMI/MCE landing here runs the *firmware* IDT handler with `WP=0`, so a
+/// firmware store into an otherwise read-only page would succeed for the
+/// window's duration. This is **accepted risk**, not a silent gap: the window
+/// is bounded to this RAII scope (swap + re-walk + rollback stores,
+/// host-pinned by `wp_guard_spans_swap_and_rollback_stores`), the boot is
+/// single-CPU with IRQs masked, and the firmware hand-off has already run
+/// `ExitBootServices`. The structural fix that retires the read-only firmware
+/// PT dependency is board #42 (kernel-owned page tables + new CR3).
 struct WpOffGuard {
     saved_cr0: u64,
 }
@@ -1627,7 +1640,9 @@ fn trystore_scratch_init(table: &mut [[u64; 2]; 32], lo: u64, hi: u64) {
 /// landing inside the two-store window triple-faults loudly (fail-loud,
 /// never a silent wrong `low/high` verdict and never a stale firmware
 /// handler). The window is two single-qword stores; no mitigation beyond
-/// fail-loud is claimed.
+/// fail-loud is claimed. Named by #34 (S09 #31b) as the fail-loud
+/// non-maskable window; its bound (install `lidt` -> two stores -> restore
+/// `lidt`) is host-pinned by `nmi_mce_toctou_windows_are_named_and_bounded`.
 #[cfg(not(test))]
 static mut TRYSTORE_IDT: [[u64; 2]; 32] = [[0, 0]; 32];
 
@@ -6533,6 +6548,20 @@ mod tests {
                 > else_call,
             "the (false, Some) arm must not appear at the live call site"
         );
+        // REVIEW #857 non-blocking nit: the count==1 + after-else checks
+        // alone would also pass if a future edit REMOVED the pure-resolver
+        // test's `(false, Some(` and added a live one later in the file.
+        // Scope the single occurrence to the `mod tests` region so it can
+        // only be the deliberate unit test, never production code.
+        // NOTE: needle via concat so this test's own source cannot self-match.
+        assert!(
+            SRC.find(false_some)
+                .expect("count check guarantees presence")
+                > SRC
+                    .find(concat!("mod ", "tests {"))
+                    .expect("test module present"),
+            "the (false, Some) arm must sit inside the test module"
+        );
     }
 
     #[test]
@@ -7107,6 +7136,61 @@ mod tests {
         assert!(
             assert_pos < clear_pos,
             "the WP invariant assert must precede the clearing store"
+        );
+    }
+
+    #[test]
+    fn nmi_mce_toctou_windows_are_named_and_bounded() {
+        // S09 #34/#31b (REVIEW #852 note): close the NMI/MCE TOCTOU audit by
+        // NAMING both non-maskable exposure windows and pinning the
+        // scratch-IDT window's bound. `cli` + the `pushfq` IF-gate mask
+        // maskable IRQs but not NMI (vector 2) or MCE (vector 18), so the
+        // accepted-risk contract is two windows:
+        //   (A) scratch-IDT window: both slots non-present -> an in-window
+        //       NMI/MCE triple-faults loudly (shape pinned by
+        //       `trystore_scratch_idt_fields_only_vector14_nmi_mce_fail_loud`,
+        //       live readback by the `TRYSTORE-NMI` line); its bound is the
+        //       `lidt` install -> the two probe stores -> the `lidt` restore.
+        //   (B) the CR0.WP-off window: `WpOffGuard` (RAII) spans the swap +
+        //       re-walk + rollback stores; an in-window NMI/MCE runs the
+        //       firmware handler with WP=0 (accepted risk; board #42 is the
+        //       structural fix).
+        // Host cannot execute either privileged window, so pin (A)'s bounds
+        // and (B)'s naming + RAII restore source-side. NOTE: needles via
+        // concat so this test's own source cannot self-match them through
+        // `include_str!`; the named-doc phrase below must not appear
+        // contiguously in this test body.
+        const SRC: &str = include_str!("main.rs");
+        let install = SRC
+            .find(concat!(
+                "in(reg) &",
+                "ours, options(readonly, nostack, preserves_flags));"
+            ))
+            .expect("scratch-IDT install (`lidt &ours`) must exist");
+        let store_low = SRC
+            .find(concat!("in(\"rdi\") ", "low_slot, in(\"rax\") PATTERN"))
+            .expect("low probe store must exist");
+        let store_high = SRC
+            .find(concat!("in(\"rdi\") ", "high_slot, in(\"rax\") PATTERN"))
+            .expect("high probe store must exist");
+        let restore = SRC
+            .find(concat!(
+                "in(reg) &",
+                "saved, options(readonly, nostack, preserves_flags));"
+            ))
+            .expect("firmware-IDT restore (`lidt &saved`) must exist");
+        assert!(
+            install < store_low && store_low < store_high && store_high < restore,
+            "the scratch-IDT window must bound exactly the two probe stores"
+        );
+        // (B) the CR0.WP-off window must be named and RAII-restored.
+        assert!(
+            SRC.contains(concat!("the non-maskable window ", "named by #34")),
+            "the CR0.WP-off window must be named in the WpOffGuard doc"
+        );
+        assert!(
+            SRC.contains(concat!("impl Drop for ", "WpOffGuard")),
+            "the CR0.WP-off window must restore CR0 via RAII"
         );
     }
 

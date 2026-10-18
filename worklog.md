@@ -5918,3 +5918,49 @@ Format per entry (per `implementation-guide.md` §31):
   under `if idtr_ok`, and the defense-in-depth arm is reachable only from the
   deliberate unit test. Remaining S09: #34 NMI/MCE TOCTOU, #35 true injection,
   #36 RMBZ, #42 kernel-owned PTs + new CR3 (long-term fix).
+
+## S09 #31b -- close the NMI/MCE TOCTOU window (board #34)
+
+- **Decision:** Close #34 as **explicit accepted-risk, host-pinned**: (a) NAME
+  both non-maskable exposure windows in-source -- the scratch-IDT window in
+  `try_store_probe` (`TRYSTORE_IDT`, both NMI/MCE slots non-present, bounded
+  `lidt` install -> two probe stores -> `lidt` restore, fail-loud triple-fault
+  in-window) and the `CR0.WP`-off window (`WpOffGuard`, RAII restore, bounded
+  swap + re-walk + rollback stores); (b) add host test
+  `nmi_mce_toctou_windows_are_named_and_bounded` (`#[cfg(test)]`) pinning the
+  scratch-IDT window's byte-order bound (`install < store_low < store_high <
+  restore` via `concat!` needles), the #34 naming phrase in the `WpOffGuard`
+  doc, and that `WpOffGuard` restores `CR0` via `impl Drop`. Also applies the
+  REVIEW #857 non-blocking nit: the #39 pin now additionally asserts the single
+  `(false, Some(` occurrence sits *after* `mod tests {` (scoped to the test
+  module, not production). No guest/serial/gate/ps1 change.
+- **Why:** REVIEW #852 note asked #34 to NAME the `CR0.WP`-off window, not just
+  the scratch-IDT one; `cli` + the `pushfq` IF-gate mask maskable IRQs but not
+  NMI (vector 2) / MCE (vector 18). Closing as a *silent gap* would be wrong;
+  closing as named accepted-risk (bounded, single-CPU, post-`EBS`, structural
+  fix = board #42 kernel-owned page tables + new CR3) is honest and cheap. The
+  host cannot execute either privileged window, so naming + window-bound +
+  RAII-restore are pinned source-side -- same class as the #39 / #31g source
+  pins.
+- **Alternatives:** (a) gate NMI/MCE delivery for real -- rejected for #34
+  (needs guest-side handling, that is #35 true injection, a separate slice);
+  (b) leave the window undocumented -- rejected (REVIEW #852 explicitly owed
+  naming); (c) move the scratch-IDT docs only -- rejected (must name BOTH
+  windows per #34 title).
+- **Expected:** `cargo test --workspace` 322 passed (21 + 62 + 229 + 4 + 4 +
+  2), 1 ignored; `fmt --check` clean; host + UEFI clippy clean; gates 97/97
+  (unchanged -- no gate edit); `boot-uefi.ps1` UEFI BOOT PASS with the #38
+  serial unchanged (guest byte-identical: doc comments + `cfg(test)` only).
+- **Measured (2026-10-17, Win11):** `cargo test --workspace` 322 passed
+  (21 + 62 + 229 + 4 + 4 + 2), 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy --all-targets` clean (host default-members);
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi` clean;
+  `test-boot-uefi-gates.ps1` GATE TEST PASS 97/97; `boot-uefi.ps1` UEFI BOOT
+  PASS exit 0, serial carries `PFFRAME ok=1 cs=0x1b ec=0x15` +
+  `TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1` + `EXC ok=1 vector=0` (no regression).
+  Guest `bootx64.efi` 217088 bytes (unchanged).
+- **Final:** #34 CLOSED as named accepted-risk: both non-maskable windows are
+  now named in-source, the scratch-IDT window's bound and the `CR0.WP`-off
+  window's RAII restore are host-pinned, and the residual risk is explicitly
+  attributed to board #42. Remaining S09: #35 true NMI/MCE live injection,
+  #36 RMBZ reserved-class audit, #42 kernel-owned PTs + new CR3.
