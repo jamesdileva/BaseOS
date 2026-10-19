@@ -1455,6 +1455,115 @@ fn write_trystore_nmi_line<E>(
     write_str(emit, "\n")
 }
 
+/// Live-NMI injection helpers (S09 #31c/#35). Compiled only for the host test
+/// build and the `nmi-inject` guest build, so the normal guest build carries
+/// neither the constants nor the pure helpers (no dead-code warnings).
+#[cfg(any(test, feature = "nmi-inject"))]
+mod nmi {
+    use super::{write_str, write_u64_dec};
+
+    /// IA32_APIC_BASE MSR number (S09 #31c/#35, REVIEW #862 mitigation 2). Bits
+    /// 12-35 hold the LAPIC MMIO base, bit 11 `AE` the global apic enable, and
+    /// bit 10 `EXTD` the x2APIC mode (which moves the ICR to MSR 0x830).
+    pub(super) const IA32_APIC_BASE_MSR: u32 = 0x1B;
+    /// `IA32_APIC_BASE`[35:12] base-address mask (the 4 KiB-aligned LAPIC page).
+    pub(super) const APIC_BASE_ADDR_MASK: u64 = 0x0000_000F_FFFF_F000;
+    /// `IA32_APIC_BASE.AE` (bit 11): local APIC global enable.
+    pub(super) const APIC_BASE_AE_BIT: u64 = 1 << 11;
+    /// `IA32_APIC_BASE.EXTD` (bit 10): x2APIC enable (MSR ICR at 0x830).
+    pub(super) const APIC_BASE_EXTD_BIT: u64 = 1 << 10;
+    /// xAPIC ICR low-dword offset (`0x300`) within the LAPIC MMIO page.
+    pub(super) const APIC_ICR_LOW_OFFSET: u64 = 0x300;
+    /// xAPIC ICR delivery-mode field [10:8] value for NMI (`APIC_DM_NMI`).
+    pub(super) const APIC_ICR_DM_NMI: u32 = 0b100 << 8;
+    /// xAPIC ICR destination-shorthand field [19:18] value for "self".
+    pub(super) const APIC_ICR_DEST_SELF: u32 = 0b01 << 18;
+
+    /// Live LAPIC MMIO page base from a raw `IA32_APIC_BASE` value: mask off
+    /// the `AE`/`EXTD`/reserved low bits. Pure; host tests pin the mask.
+    pub(super) fn apic_base_addr(apic_base: u64) -> u64 {
+        apic_base & APIC_BASE_ADDR_MASK
+    }
+
+    /// xAPIC preflight for the live self-IPI NMI (S09 #31c/#35, REVIEW #862
+    /// mitigation 2): `true` only when the CPU reports an APIC
+    /// (`CPUID.1:EDX[9]`; the review's `ECX[21]` is the x2APIC-capability bit,
+    /// so the actual APIC-presence bit is checked here), the live
+    /// `IA32_APIC_BASE` has `AE=1` AND `EXTD=0`
+    /// (xAPIC mode — ICR at MMIO `0x300`, not the x2APIC MSR `0x830`), and the
+    /// LAPIC MMIO page is present in the live page tables. Any other
+    /// combination fails closed: the guest parks without arming, so a setup
+    /// fault (bad mode, unmapped MMIO) can never masquerade as an NMI proof.
+    pub(super) fn apic_preflight_ok(
+        cpuid_apic: bool,
+        ae: bool,
+        extd: bool,
+        page_present: bool,
+    ) -> bool {
+        cpuid_apic && ae && !extd && page_present
+    }
+
+    /// xAPIC ICR-low value for a self-directed NMI IPI (S09 #31c/#35):
+    /// delivery mode NMI (`[10:8]=100`) with destination shorthand self
+    /// (`[19:18]=01`). Writing this to `LAPIC base + 0x300` asks the local
+    /// APIC to raise an NMI on this CPU; `cli` cannot mask it, so it reaches
+    /// vector 2 of whatever IDT is installed — here the all-non-present
+    /// scratch table (triple fault).
+    pub(super) fn apic_nmi_self_ipi_icr() -> u32 {
+        APIC_ICR_DM_NMI | APIC_ICR_DEST_SELF
+    }
+
+    /// Zero every slot of the NMI-injection scratch IDT (S09 #31c/#35): unlike
+    /// [`super::trystore_scratch_init`], NO slot is made present. Vector 2
+    /// (NMI) is thus non-present, so a live NMI takes the `#GP(13)` -> `#DF(8)`
+    /// -> triple-fault chain with every gate missing — the fail-loud proof
+    /// that the NMI landed. Shared by the guest probe and host tests.
+    pub(super) fn nmi_scratch_init(table: &mut [[u64; 2]; 32]) {
+        let mut i = 0usize;
+        while i < 32 {
+            table[i] = [0, 0];
+            i += 1;
+        }
+    }
+
+    /// Emit the preflight diagnostic `NMI-PREFLIGHT ok=<0|1> apic=<0|1>
+    /// ae=<0|1> extd=<0|1> map=<0|1>`. `ok` is 1 only when
+    /// [`apic_preflight_ok`] holds; the raw fields ride along so an `ok=0`
+    /// boot pinpoints the failing gate.
+    pub(super) fn write_nmi_preflight_line<E>(
+        ok: bool,
+        cpuid_apic: bool,
+        ae: bool,
+        extd: bool,
+        page_present: bool,
+        emit: &mut impl FnMut(u8) -> Result<(), E>,
+    ) -> Result<(), E> {
+        write_str(emit, "NMI-PREFLIGHT ok=")?;
+        write_u64_dec(emit, u64::from(ok))?;
+        write_str(emit, " apic=")?;
+        write_u64_dec(emit, u64::from(cpuid_apic))?;
+        write_str(emit, " ae=")?;
+        write_u64_dec(emit, u64::from(ae))?;
+        write_str(emit, " extd=")?;
+        write_u64_dec(emit, u64::from(extd))?;
+        write_str(emit, " map=")?;
+        write_u64_dec(emit, u64::from(page_present))?;
+        write_str(emit, "\n")
+    }
+
+    /// Emit the armed marker `NMI-ARMED ok=1` immediately after the
+    /// all-non-present scratch IDT is installed (S09 #31c/#35, REVIEW #862
+    /// mitigation 4): the host oracle requires this marker AND the absence of
+    /// any completion marker AND a `v=02` first-exception in the `-d int`
+    /// trace, so a spurious triple fault that never injected an NMI cannot
+    /// pass.
+    pub(super) fn write_nmi_armed_line<E>(
+        emit: &mut impl FnMut(u8) -> Result<(), E>,
+    ) -> Result<(), E> {
+        write_str(emit, "NMI-ARMED ok=1\n")
+    }
+}
+
 /// BootInfo alloc-order correlation snapshot (S09 slice2bp, #30, REVIEW #757
 /// step 2 + REVIEW #759): ties the probe frame class to the firmware map on
 /// the SAME boot, killing the cross-boot variance hypothesis (slice2bk
@@ -1897,6 +2006,118 @@ unsafe fn try_store_probe(info: &BootInfo) -> TryStore {
             mce_present,
             idtr_ok,
         }
+    }
+}
+
+/// All-non-present scratch IDT for the dedicated NMI-injection mode (S09
+/// #31c/#35). Separate from [`TRYSTORE_IDT`] (which installs a present
+/// vector-14 gate) so the two windows can never be confused. Only compiled
+/// into the `nmi-inject` guest build.
+#[cfg(all(not(test), feature = "nmi-inject"))]
+static mut NMI_SCRATCH_IDT: [[u64; 2]; 32] = [[0, 0]; 32];
+
+/// `CPUID.1:EDX[9]` (local APIC present) read for the NMI preflight.
+/// Guest-only; the `nmi-inject` guest build is the sole caller, so it is
+/// cfg'd to that build to avoid dead code on host tests.
+///
+/// NOTE: REVIEW #862 mitigation 2 cited `CPUID.1:ECX[21]`, but that bit is
+/// x2APIC *capability*; the APIC-presence bit is `EDX[9]`. We check the
+/// actual APIC bit and separately require `IA32_APIC_BASE.EXTD=0` (xAPIC
+/// mode) so the ICR really lives at MMIO `base + 0x300`.
+///
+/// # Safety
+/// Ring-0 `cpuid`, always available on x86-64. Uses the `core::arch` wrapper
+/// (raw inline asm cannot name `ebx`, which LLVM reserves).
+#[cfg(all(not(test), feature = "nmi-inject"))]
+unsafe fn cpuid_apic_supported() -> bool {
+    core::arch::x86_64::__cpuid(1).edx & (1 << 9) != 0
+}
+
+/// Raw `IA32_APIC_BASE` (`0x1B`) read for the NMI preflight. Guest-only
+/// `rdmsr` (`#GP` at CPL<0); cfg'd to the `nmi-inject` guest build.
+///
+/// # Safety
+/// Ring-0 `rdmsr`; the guest runs at CPL0 post-EBS.
+#[cfg(all(not(test), feature = "nmi-inject"))]
+unsafe fn rdmsr_ia32_apic_base() -> u64 {
+    use crate::nmi::IA32_APIC_BASE_MSR;
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") IA32_APIC_BASE_MSR,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack, preserves_flags),
+    );
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Dedicated live-NMI fail-loud probe (S09 #31c/#35, REVIEW #862). Compiled
+/// only into the `nmi-inject` guest (`--features nmi-inject`), so the normal
+/// boot guest is byte-identical.
+///
+/// Order (REVIEW #862 mitigations 1-4):
+/// 1. APIC preflight (`CPUID.1:EDX[9]`, `IA32_APIC_BASE.AE=1` `EXTD=0`, live
+///    MMIO page present) emitted as `NMI-PREFLIGHT`; a failed preflight parks
+///    *without* arming, so the host gate fails (no `NMI-ARMED`) rather than
+///    accepting a setup fault as an NMI.
+/// 2. Install the all-non-present scratch IDT and emit `NMI-ARMED ok=1`.
+/// 3. Write the self-directed NMI to the LAPIC ICR (`base + 0x300`).
+/// 4. `hlt`-spin WITHOUT touching the IDT, so the NMI must land while the
+///    scratch table is live. Vector 2 is non-present -> `#GP(13)` -> `#DF(8)`
+///    -> triple fault; `-no-reboot` turns that into a QEMU exit and the
+///    `-d int` trace starts the chain at `v=02`.
+///
+/// Declared `-> ()` (though it never returns: both ends `hlt`-loop) so the
+/// feature build still compiles the normal post-EBS path as cfg-dead code
+/// without an `unreachable_code` warning at the call site.
+///
+/// # Safety
+/// Post-EBS only, boot thread, `cli` in effect; owns `NMI_SCRATCH_IDT`,
+/// dereferences the live APIC MMIO page and the live page tables (identity
+/// mapped), COM1 touched only through the caller's `com1_emit`.
+#[cfg(all(not(test), feature = "nmi-inject"))]
+unsafe fn nmi_inject_probe(info: &BootInfo) {
+    use crate::nmi::*;
+    let cpuid_apic = cpuid_apic_supported();
+    let apic_base = rdmsr_ia32_apic_base();
+    let ae = apic_base & APIC_BASE_AE_BIT != 0;
+    let extd = apic_base & APIC_BASE_EXTD_BIT != 0;
+    let base = apic_base_addr(apic_base);
+    let cr3base = cr3_pml4_base(read_cr3());
+    let page_present = walk_full_leaf_flags(cr3base, base, |b| phys_to_table_ptr(info, b)).is_ok();
+    let pre_ok = apic_preflight_ok(cpuid_apic, ae, extd, page_present);
+    let _ = write_nmi_preflight_line::<Infallible>(
+        pre_ok,
+        cpuid_apic,
+        ae,
+        extd,
+        page_present,
+        &mut com1_emit,
+    );
+    if !pre_ok {
+        // Fail-closed: never arm on a bad preflight. The host gate requires
+        // the armed marker, so a parked guest fails loudly (timeout, no exit).
+        loop {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+    let idt = core::ptr::addr_of_mut!(NMI_SCRATCH_IDT);
+    nmi_scratch_init(&mut *idt);
+    let ours = TryStoreIdtr {
+        limit: (32u16 * 16 - 1),
+        base: idt as u64,
+    };
+    asm!("lidt [{0}]", in(reg) &ours, options(readonly, nostack, preserves_flags));
+    let _ = write_nmi_armed_line::<Infallible>(&mut com1_emit);
+    // COM1 is polled-mode (`uart_init`), so every byte above is already on the
+    // wire before the self-IPI below can triple-fault the guest.
+    let icr = (base + APIC_ICR_LOW_OFFSET) as *mut u32;
+    core::ptr::write_volatile(icr, apic_nmi_self_ipi_icr());
+    // Do NOT touch the IDT again: the NMI must land on the scratch table.
+    loop {
+        asm!("hlt", options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -4242,6 +4463,13 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // Agent-b REVIEW #289 nit: `cli` clears IF so `preserves_flags`
             // is false — `options(nomem, nostack)` only.
             core::arch::asm!("cli", options(nomem, nostack));
+            // S09 #31c/#35: dedicated live-NMI fail-loud mode. Compiled only
+            // into the `nmi-inject` feature build; on a green preflight it
+            // arms the all-non-present scratch IDT, self-IPIs an NMI, and
+            // triple-faults (QEMU exits under -no-reboot). Never returns, so
+            // the normal probes below do not run in this mode.
+            #[cfg(all(not(test), feature = "nmi-inject"))]
+            nmi_inject_probe(&info);
             kernel_entry::<Infallible>(&info, &mut emit).unwrap();
             // S03 #5: post-EBS, COM1-only frame-allocator stress proof
             // (`FRAMEALLOC ok=1` hard-required by boot-uefi.ps1) before
@@ -4446,6 +4674,7 @@ fn panic(_info: &PanicInfo) -> ! {
 
 #[cfg(test)]
 mod tests {
+    use super::nmi::*;
     use super::*;
 
     #[test]
@@ -6762,6 +6991,118 @@ mod tests {
             }
             assert_eq!(*entry, [0, 0], "slot {idx} must stay non-present");
         }
+    }
+
+    #[test]
+    fn nmi_scratch_init_leaves_every_slot_non_present() {
+        // S09 #31c/#35: the NMI-mode initializer differs from the try-store
+        // one — it installs NO present gate, so vector 2 (NMI) is itself
+        // non-present and the NMI routes #GP(13) -> #DF(8) -> triple fault.
+        const PRESENT_BIT: u64 = 1 << 47;
+        let mut table = [[u64::MAX; 2]; 32];
+        nmi_scratch_init(&mut table);
+        for (idx, entry) in table.iter().enumerate() {
+            assert_eq!(*entry, [0, 0], "slot {idx} must be zeroed");
+            assert_eq!(entry[0] & PRESENT_BIT, 0, "slot {idx} must be non-present");
+        }
+        // Explicitly the NMI vector, the README-visible claim.
+        assert_eq!(table[2], [0, 0]);
+    }
+
+    #[test]
+    fn apic_base_addr_masks_low_flags() {
+        // S09 #31c/#35: AE (bit 11) and EXTD (bit 10) must never leak into
+        // the MMIO base; the default QEMU LAPIC base stays 0xFEE00000. The
+        // mask keeps bits 12..=35 only.
+        assert_eq!(apic_base_addr(0xFEE0_0000), 0xFEE0_0000);
+        assert_eq!(apic_base_addr(0xFEE0_0000 | APIC_BASE_AE_BIT), 0xFEE0_0000);
+        assert_eq!(
+            apic_base_addr(0xFEE0_0000 | APIC_BASE_AE_BIT | APIC_BASE_EXTD_BIT),
+            0xFEE0_0000
+        );
+        assert_eq!(apic_base_addr(u64::MAX), APIC_BASE_ADDR_MASK);
+        assert_eq!(APIC_BASE_ADDR_MASK, 0x0000_000F_FFFF_F000);
+        assert_eq!(IA32_APIC_BASE_MSR, 0x1B);
+    }
+
+    #[test]
+    fn apic_preflight_requires_xapic_enabled_mapped() {
+        // S09 #31c/#35, REVIEW #862 mitigation 2: every gate must hold. Any
+        // single miss (no APIC, AE=0, x2APIC EXTD=1, MMIO unmapped) fails
+        // closed so a setup fault cannot masquerade as an NMI proof.
+        assert!(apic_preflight_ok(true, true, false, true));
+        assert!(!apic_preflight_ok(false, true, false, true));
+        assert!(!apic_preflight_ok(true, false, false, true));
+        assert!(!apic_preflight_ok(true, true, true, true));
+        assert!(!apic_preflight_ok(true, true, false, false));
+    }
+
+    #[test]
+    fn apic_nmi_self_ipi_icr_pins_exact_bits() {
+        // S09 #31c/#35: delivery mode NMI ([10:8]=0b100 = 0x400) with the
+        // destination shorthand self ([19:18]=0b01 = 0x4_0000) => 0x4_0400.
+        // QEMU's apic_deliver() reads exactly these fields from ICR low and
+        // raises CPU_INTERRUPT_NMI, which vectors through slot 2.
+        assert_eq!(apic_nmi_self_ipi_icr(), 0x0004_0400);
+        assert_eq!(apic_nmi_self_ipi_icr() & 0xff, 0);
+        assert_eq!(APIC_ICR_LOW_OFFSET, 0x300);
+        assert_eq!((apic_nmi_self_ipi_icr() >> 8) & 0b111, 0b100);
+        assert_eq!((apic_nmi_self_ipi_icr() >> 18) & 0b11, 0b01);
+    }
+
+    #[test]
+    fn nmi_preflight_line_pins_exact_shape() {
+        // S09 #31c/#35: host backstop for the preflight line. The guest
+        // writer shares this body, and the QEMU gate hard-requires the green
+        // shape, so a format drift fails here AND e2e.
+        let mut out = Vec::new();
+        write_nmi_preflight_line::<core::convert::Infallible>(
+            true,
+            true,
+            true,
+            false,
+            true,
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "NMI-PREFLIGHT ok=1 apic=1 ae=1 extd=0 map=1\n"
+        );
+        // Fail-closed shape: a bad preflight prints ok=0 with the raw fields.
+        let mut out = Vec::new();
+        write_nmi_preflight_line::<core::convert::Infallible>(
+            false,
+            true,
+            false,
+            false,
+            true,
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "NMI-PREFLIGHT ok=0 apic=1 ae=0 extd=0 map=1\n"
+        );
+    }
+
+    #[test]
+    fn nmi_armed_line_pins_exact_shape() {
+        // S09 #31c/#35, REVIEW #862 mitigation 4: the host oracle requires
+        // this exact marker on the wire before the fault.
+        let mut out = Vec::new();
+        write_nmi_armed_line::<core::convert::Infallible>(&mut |b| {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "NMI-ARMED ok=1\n");
     }
 
     #[test]

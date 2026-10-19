@@ -5964,3 +5964,51 @@ Format per entry (per `implementation-guide.md` §31):
   window's RAII restore are host-pinned, and the residual risk is explicitly
   attributed to board #42. Remaining S09: #35 true NMI/MCE live injection,
   #36 RMBZ reserved-class audit, #42 kernel-owned PTs + new CR3.
+
+## S09 #31c -- true NMI/MCE live injection fail-loud proof (board #35)
+
+- **Decision:** Add a dedicated `nmi-inject` Cargo feature and
+  `tools/qemu/nmi-inject.ps1` QEMU mode that builds only the injection guest
+  (the normal guest is untouched) and proves a real NMI end-to-end: APIC
+  preflight -> install an all-non-present scratch IDT -> xAPIC self-IPI NMI
+  (ICR delivery-mode NMI + destination-shorthand self) -> `hlt`-spin ->
+  vector 2 non-present -> `#GP(13)` -> `#DF(8)` -> triple fault/reset under
+  `-no-reboot`. Host-side pure helpers + tests pin the APIC-base mask,
+  preflight gates, ICR bits, scratch-IDT zeroing, and exact marker shapes.
+  The gate oracle requires (serial) `NMI-PREFLIGHT ok=1 apic=1 ae=1 extd=0
+  map=1` + `NMI-ARMED ok=1` + no completion/survival marker, and (`-d int`)
+  the terminal chain `v=02 -> v=0d -> v=08 -> reset`; QEMU exit status is
+  never the signal.
+- **Why:** task #35 / REVIEW #862. The old three assertions (armed + no
+  completion + exited) could not distinguish a genuine NMI from a spurious
+  triple fault. The `-d int` terminal-chain discriminator makes the proof
+  falsifiable; the preflight fails closed (parks, never arms) on any setup
+  fault; the guest `hlt`s without touching the IDT so the scratch table stays
+  live; exit status is ignored (mitigation 4).
+- **Correction (bit number):** REVIEW #862 mitigation 2 cited
+  `CPUID.1:ECX[21]` as APIC presence; that bit is x2APIC *capability*. The
+  APIC-presence bit is `CPUID.1:EDX[9]`. The preflight checks EDX[9] and still
+  requires `IA32_APIC_BASE.EXTD=0` (xAPIC mode), so the intent -- a real,
+  enabled xAPIC at MMIO `base+0x300` -- is preserved. QEMU's default `qemu64`
+  reports EDX[9]=1; the mode pins `-cpu qemu64,+apic` for clarity/stability.
+- **Alternatives:** (a) host-only pin -- rejected, #35 is explicitly live;
+  (b) rely on the QEMU exit code -- rejected per mitigation 4; (c) live MCE
+  injection -- no practical QEMU path, so MCE stays the named accepted-risk
+  from #34 (flagged to agent-b).
+- **Expected:** `cargo test --workspace` 328 passed (21 + 68 + 229 + 4 + 4 +
+  2), 1 ignored; `cargo fmt --all -- --check` clean; host `cargo clippy
+  --all-targets` clean; UEFI clippy clean with and without the feature;
+  `test-boot-uefi-gates.ps1` 97/97; `boot-uefi.ps1` UEFI BOOT PASS (normal
+  guest unchanged); `nmi-inject.ps1` NMI INJECT PASS; `nmi-inject.ps1
+  -TraceSelfTest` 7/7.
+- **Measured (2026-10-18, Win11):** `cargo test --workspace` 328 passed
+  (21 + 68 + 229 + 4 + 4 + 2), 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy --all-targets` clean; `cargo clippy -p baseos-boot-uefi
+  --target x86_64-unknown-uefi` clean both with and without `nmi-inject`;
+  `test-boot-uefi-gates.ps1` GATE TEST PASS 97/97; `boot-uefi.ps1` UEFI BOOT
+  PASS (guest `bootx64.efi` 217088 bytes); `nmi-inject.ps1` NMI INJECT PASS
+  (`PREFLIGHT=True ARMED=True NO-SURVIVED=True`, trace
+  `v=02 -> v=0d -> v=08 -> reset`); trace-oracle self-test 7/7.
+- **Final:** #35 CLOSED. Remaining S09: #36 RMBZ reserved-class audit, #42
+  kernel-owned PTs + new CR3. MCE live injection is not proven (no QEMU
+  path); MCE stays under #34's named accepted-risk.

@@ -8,6 +8,12 @@ license.workspace = true
 name = "bootx64"
 path = "src/main.rs"
 
+[features]
+# S09 #31c/#35: dedicated live-NMI fail-loud mode. Off by default so the
+# normal boot guest is byte-identical; tools/qemu/nmi-inject.ps1 builds with
+# this feature and boots the injection guest.
+nmi-inject = []
+
 [dependencies]
 baseos-serial-marker = { path = "../serial-marker" }
 baseos-boot-info = { path = "../boot-info" }
