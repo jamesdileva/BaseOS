@@ -27,6 +27,8 @@
 
 use baseos_boot_info::BootInfo;
 
+use crate::frame_alloc::FrameAllocator;
+
 /// Page shift for 4 KiB pages.
 pub const PAGE_SHIFT: u32 = 12;
 /// Page size in bytes.
@@ -985,6 +987,25 @@ pub struct OwnedFrame<'a> {
     pub table: &'a mut [u64; TABLE_ENTRIES],
 }
 
+/// Failure modes of [`KernelRoot::extend_alloc`] (S09 #42 slice3, board #43).
+///
+/// Distinct from [`WalkerError`] so an allocator/resolver refusal cannot be
+/// confused with a paging-walk refusal; the walker case preserves the
+/// underlying error for callers that want the fine-grained reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedExtendError {
+    /// The [`FrameAllocator`] could not hand out a PML4/PDPT/PD frame (map
+    /// exhausted). Any frames already allocated for this call were returned.
+    FrameAlloc,
+    /// The resolver could not map an allocated frame base to a writable
+    /// table buffer (guest: out-of-bounds `phys_to_table_ptr_mut`; host
+    /// test: unknown base). Any frames already allocated were returned.
+    UnmappableFrame,
+    /// The underlying firmware-copy / re-link failed ([`build_shadow_chain`]);
+    /// all three allocated frames were returned before this is produced.
+    Walk(WalkerError),
+}
+
 /// Build a kernel-owned shadow chain for one probe VA (S09 #42 slice 1).
 ///
 /// Private on purpose (S09 #42 slice 2, REVIEW #871 Risk 1): callers must go
@@ -1196,6 +1217,111 @@ impl KernelRoot {
         self.pml4_base = chain.pml4_base;
         self.chain = Some((chain.pdpt_base, chain.pd_base));
         Ok(chain)
+    }
+
+    /// Extend the root using three frames taken from `alloc` (S09 #42
+    /// slice3, board #43): the structural "handed out exactly once" fix for
+    /// the [`KernelRoot::extend`] aliasing residual.
+    ///
+    /// [`KernelRoot::extend`] takes caller-supplied output frames, so its
+    /// tripwire can only remember the *most recent* chain's PDPT/PD — a frame
+    /// from an older chain is no longer checked (REVIEW #878). This entry
+    /// closes that hole structurally: the three output frames come from the
+    /// [`FrameAllocator`], which hands each frame out at most once while it
+    /// stays allocated (a frame is re-issuable only after an explicit `free`).
+    /// On success the frames stay allocated — they are the live chain's
+    /// frames — so no later `extend_alloc` (or raw `alloc`) can ever receive
+    /// one of them again, regardless of how many chains deep the root is. No
+    /// growing tripwire history is needed.
+    ///
+    /// `resolve` maps an allocator-returned physical frame base to a writable
+    /// `[u64; 512]` table buffer (guest: [`phys_to_table_ptr_mut`]; tests: a
+    /// backing array). It is only called on the three fresh frames, whose
+    /// distinctness the allocator guarantees, so the `&mut` buffers never
+    /// alias.
+    ///
+    /// Fail closed: on [`OwnedExtendError::FrameAlloc`],
+    /// [`OwnedExtendError::UnmappableFrame`], or [`OwnedExtendError::Walk`]
+    /// every frame already allocated for this call is returned to `alloc`, and
+    /// the root (and its chain) is left exactly as it was — a failed extend
+    /// never leaks a frame or advances the root.
+    ///
+    /// Call after the successful `CR3` swap: the frames returned in the
+    /// [`ShadowChain`] are the ones to split/roll back.
+    ///
+    /// [`phys_to_table_ptr_mut`]: ../../boot_uefi/fn.phys_to_table_ptr_mut.html
+    pub fn extend_alloc<'a, F, G>(
+        &mut self,
+        probe_va: u64,
+        lookup: F,
+        alloc: &mut FrameAllocator,
+        mut resolve: G,
+    ) -> Result<ShadowChain, OwnedExtendError>
+    where
+        F: Fn(u64) -> Option<&'a [u64; 512]>,
+        G: FnMut(u64) -> Option<*mut [u64; TABLE_ENTRIES]>,
+    {
+        // Pull three frames. Each already-taken frame is returned before any
+        // failure return, so a partial allocation never leaks.
+        let Some(pml4_base) = alloc.alloc(1) else {
+            return Err(OwnedExtendError::FrameAlloc);
+        };
+        let Some(pdpt_base) = alloc.alloc(1) else {
+            let _ = alloc.free(pml4_base, 1);
+            return Err(OwnedExtendError::FrameAlloc);
+        };
+        let Some(pd_base) = alloc.alloc(1) else {
+            let _ = alloc.free(pml4_base, 1);
+            let _ = alloc.free(pdpt_base, 1);
+            return Err(OwnedExtendError::FrameAlloc);
+        };
+        let (Some(pml4_ptr), Some(pdpt_ptr), Some(pd_ptr)) =
+            (resolve(pml4_base), resolve(pdpt_base), resolve(pd_base))
+        else {
+            let _ = alloc.free(pml4_base, 1);
+            let _ = alloc.free(pdpt_base, 1);
+            let _ = alloc.free(pd_base, 1);
+            return Err(OwnedExtendError::UnmappableFrame);
+        };
+        // SAFETY: `resolve` contract — each base maps to a distinct, writable,
+        // 4 KiB-aligned `[u64; 512]` buffer that outlives this call. The
+        // allocator handed out three distinct frames, so the three `&mut` do
+        // not alias. Same debug tripwire as `extend` for defense-in-depth.
+        self.assert_not_live_chain_frame(pml4_base);
+        self.assert_not_live_chain_frame(pdpt_base);
+        self.assert_not_live_chain_frame(pd_base);
+        let built = build_shadow_chain(
+            self.pml4_base,
+            probe_va,
+            lookup,
+            OwnedFrame {
+                base: pml4_base,
+                table: unsafe { &mut *pml4_ptr },
+            },
+            OwnedFrame {
+                base: pdpt_base,
+                table: unsafe { &mut *pdpt_ptr },
+            },
+            OwnedFrame {
+                base: pd_base,
+                table: unsafe { &mut *pd_ptr },
+            },
+        );
+        match built {
+            Ok(chain) => {
+                // Frames stay allocated: they are now the live chain's frames.
+                self.pml4_base = chain.pml4_base;
+                self.chain = Some((chain.pdpt_base, chain.pd_base));
+                Ok(chain)
+            }
+            Err(e) => {
+                // Fail closed: return the frames; root/chain untouched.
+                let _ = alloc.free(pml4_base, 1);
+                let _ = alloc.free(pdpt_base, 1);
+                let _ = alloc.free(pd_base, 1);
+                Err(OwnedExtendError::Walk(e))
+            }
+        }
     }
 
     /// Tripwire helper for [`KernelRoot::extend`] (REVIEW #873 Finding 2).
@@ -3312,5 +3438,202 @@ mod tests {
                 table: &mut pd_b,
             },
         );
+    }
+
+    /// S09 #42 slice3 (board #43): `extend_alloc` pulls all six output frames
+    /// for two successive chains from one `FrameAllocator` and they are all
+    /// distinct — the allocator hands a frame out exactly once while it stays
+    /// live, so an older chain's frames can never be reissued as a newer
+    /// chain's output (the residual REVIEW #878 named). Both translations
+    /// still resolve through the final root.
+    #[test]
+    fn kernel_root_extend_alloc_hands_out_disjoint_frames() {
+        use baseos_boot_info::{MemoryKind, MemoryRegion};
+
+        let va_a: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        let va_b: u64 = (6 << 39) | (7 << 30) | (8 << 21) | 0x200;
+        assert!(is_canonical(va_a) && is_canonical(va_b));
+        let a2 = page_table_index(va_a, 2).unwrap() as usize;
+        let b2 = page_table_index(va_b, 2).unwrap() as usize;
+        let a3 = page_table_index(va_a, 3).unwrap() as usize;
+        let b3 = page_table_index(va_b, 3).unwrap() as usize;
+
+        // Firmware tables in low memory (kept out of the allocator's range).
+        let mut fw_pml4 = [0u64; TABLE_ENTRIES];
+        let mut fw_pdpt_a = [0u64; TABLE_ENTRIES];
+        let mut fw_pd_a = [0u64; TABLE_ENTRIES];
+        let mut fw_pdpt_b = [0u64; TABLE_ENTRIES];
+        let mut fw_pd_b = [0u64; TABLE_ENTRIES];
+        fw_pml4[page_table_index(va_a, 3).unwrap() as usize] =
+            encode_table_entry(0x2000, K_RW).unwrap();
+        fw_pml4[page_table_index(va_b, 3).unwrap() as usize] =
+            encode_table_entry(0x4000, K_RW).unwrap();
+        fw_pdpt_a[a2] = encode_table_entry(0x3000, K_RW).unwrap();
+        fw_pdpt_b[b2] = encode_table_entry(0x5000, K_RW).unwrap();
+        fw_pd_a[page_table_index(va_a, 1).unwrap() as usize] =
+            pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+        fw_pd_b[page_table_index(va_b, 1).unwrap() as usize] =
+            pte_encode(0x40_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+
+        // Allocator over 8 high frames; output frames land at ALLOC_START + n*PAGE.
+        const ALLOC_START: u64 = 0x10_0000;
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(MemoryRegion::new(ALLOC_START, 8, MemoryKind::Usable)));
+        let mut fa = FrameAllocator::from_boot_info(&boot);
+        assert_eq!(fa.free_pages(), 8);
+
+        // Pre-size backing buffers so the resolver never resizes mid-call.
+        let buffers: std::vec::Vec<Box<[u64; TABLE_ENTRIES]>> =
+            (0..8).map(|_| Box::new([0u64; TABLE_ENTRIES])).collect();
+        let idx_of = |base: u64| -> Option<usize> {
+            if base < ALLOC_START || (base - ALLOC_START) % PAGE_SIZE != 0 {
+                return None;
+            }
+            let i = ((base - ALLOC_START) / PAGE_SIZE) as usize;
+            (i < buffers.len()).then_some(i)
+        };
+        // Shared lookup reads firmware tables and (after A) A's owned frames.
+        // resolve writes only the three fresh frames; the disjoint indices make
+        // the shared immutable capture sound.
+        let lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&fw_pml4),
+                0x2000 => Some(&fw_pdpt_a),
+                0x3000 => Some(&fw_pd_a),
+                0x4000 => Some(&fw_pdpt_b),
+                0x5000 => Some(&fw_pd_b),
+                b => idx_of(b).map(|i| &*buffers[i]),
+            }
+        };
+        let resolve = |base: u64| -> Option<*mut [u64; TABLE_ENTRIES]> {
+            idx_of(base).map(|i| &*buffers[i] as *const [u64; TABLE_ENTRIES] as *mut _)
+        };
+
+        let mut root = KernelRoot::new(0x1000);
+        let chain_a = root
+            .extend_alloc(va_a, lookup, &mut fa, resolve)
+            .expect("chain A from allocator frames");
+        assert_eq!(fa.free_pages(), 5, "chain A consumed exactly 3 frames");
+        let chain_b = root
+            .extend_alloc(va_b, lookup, &mut fa, resolve)
+            .expect("chain B from allocator frames");
+        assert_eq!(fa.free_pages(), 2, "chain B consumed exactly 3 frames");
+        assert_eq!(root.root(), chain_b.pml4_base);
+
+        let frames = [
+            chain_a.pml4_base,
+            chain_a.pdpt_base,
+            chain_a.pd_base,
+            chain_b.pml4_base,
+            chain_b.pdpt_base,
+            chain_b.pd_base,
+        ];
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(frames[i], frames[j], "allocator frames must be disjoint");
+            }
+        }
+
+        // A's retarget survives through B's root; B's path is newly owned.
+        assert_eq!(
+            pte_decoded_phys(lookup(chain_b.pml4_base).unwrap()[a3]),
+            chain_a.pdpt_base
+        );
+        assert_eq!(
+            pte_decoded_phys(lookup(chain_b.pml4_base).unwrap()[b3]),
+            chain_b.pdpt_base
+        );
+
+        // Both translations resolve identically through the extended root.
+        assert_eq!(
+            walk_full(root.root(), va_a, lookup).unwrap(),
+            walk_full(0x1000, va_a, lookup).unwrap()
+        );
+        assert_eq!(
+            walk_full(root.root(), va_b, lookup).unwrap(),
+            walk_full(0x1000, va_b, lookup).unwrap()
+        );
+
+        // The allocator must never re-issue a live chain frame.
+        while let Some(base) = fa.alloc(1) {
+            assert!(
+                !frames.contains(&base),
+                "live chain frame re-issued: {base:#x}"
+            );
+        }
+    }
+
+    /// S09 #42 slice3 (board #43) fail-closed: every `extend_alloc` failure
+    /// returns the frames it took and leaves the root untouched — an allocator
+    /// refusal, an unmappable frame, and a walker refusal all restore the free
+    /// count exactly.
+    #[test]
+    fn kernel_root_extend_alloc_fails_closed_and_returns_frames() {
+        use baseos_boot_info::{MemoryKind, MemoryRegion};
+
+        let va_a: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        let mut fw_pml4 = [0u64; TABLE_ENTRIES];
+        let mut fw_pdpt = [0u64; TABLE_ENTRIES];
+        let mut fw_pd = [0u64; TABLE_ENTRIES];
+        fw_pml4[page_table_index(va_a, 3).unwrap() as usize] =
+            encode_table_entry(0x2000, K_RW).unwrap();
+        fw_pdpt[page_table_index(va_a, 2).unwrap() as usize] =
+            encode_table_entry(0x3000, K_RW).unwrap();
+        fw_pd[page_table_index(va_a, 1).unwrap() as usize] =
+            pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+        let lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&fw_pml4),
+                0x2000 => Some(&fw_pdpt),
+                0x3000 => Some(&fw_pd),
+                _ => None,
+            }
+        };
+
+        const ALLOC_START: u64 = 0x10_0000;
+
+        // (a) Too few frames: the third alloc fails; the first two are returned.
+        let mut boot2 = BootInfo::new();
+        assert!(boot2.push_region(MemoryRegion::new(ALLOC_START, 2, MemoryKind::Usable)));
+        let mut fa2 = FrameAllocator::from_boot_info(&boot2);
+        let mut root = KernelRoot::new(0x1000);
+        assert_eq!(
+            root.extend_alloc(va_a, lookup, &mut fa2, |_| None),
+            Err(OwnedExtendError::FrameAlloc)
+        );
+        assert_eq!(fa2.free_pages(), 2, "partial FrameAlloc frames returned");
+        assert_eq!(root.root(), 0x1000, "failed extend must not advance root");
+
+        // (b) Resolver cannot map a frame: all three allocated frames returned.
+        let mut boot8 = BootInfo::new();
+        assert!(boot8.push_region(MemoryRegion::new(ALLOC_START, 8, MemoryKind::Usable)));
+        let mut fa8 = FrameAllocator::from_boot_info(&boot8);
+        assert_eq!(
+            root.extend_alloc(va_a, lookup, &mut fa8, |_| None),
+            Err(OwnedExtendError::UnmappableFrame)
+        );
+        assert_eq!(fa8.free_pages(), 8, "unmappable frames returned");
+        assert_eq!(root.root(), 0x1000);
+
+        // (c) Walker refusal after a successful alloc/resolve: frames returned.
+        let mut buf0 = [0u64; TABLE_ENTRIES];
+        let mut buf1 = [0u64; TABLE_ENTRIES];
+        let mut buf2 = [0u64; TABLE_ENTRIES];
+        let mut n = 0u8;
+        let mut resolve_ok = |_: u64| -> Option<*mut [u64; TABLE_ENTRIES]> {
+            let p = match n {
+                0 => &mut buf0 as *mut [u64; TABLE_ENTRIES],
+                1 => &mut buf1 as *mut [u64; TABLE_ENTRIES],
+                _ => &mut buf2 as *mut [u64; TABLE_ENTRIES],
+            };
+            n += 1;
+            Some(p)
+        };
+        assert_eq!(
+            root.extend_alloc(va_a, |_| None, &mut fa8, resolve_ok),
+            Err(OwnedExtendError::Walk(WalkerError::MissingTable))
+        );
+        assert_eq!(fa8.free_pages(), 8, "walk-refused frames returned");
+        assert_eq!(root.root(), 0x1000);
     }
 }
