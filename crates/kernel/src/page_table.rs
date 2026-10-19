@@ -1002,15 +1002,19 @@ pub struct OwnedFrame<'a> {
 /// kernel-owned and writable — the structural fix for the `CR0.WP`-off
 /// window (board #42).
 ///
-/// The PML4, PDPT and PD are copied in full ([`clone_table`]), so the whole
-/// 1 GiB region covered by the copied PDPT and the whole 2 MiB region covered
-/// by the copied PD become kernel-owned, not just the probe VA.
+/// The PML4, PDPT and PD *frames* are copied in full ([`clone_table`]), so all
+/// [`TABLE_ENTRIES`] slots of each are kernel-owned. Only the probe VA's path
+/// is re-linked, though: the other PML4/PDPT entries in the copied frames are
+/// still firmware pointers, so entries covering the rest of the 1 GiB region
+/// remain firmware-backed until a later chain extends them (REVIEW #871 nit).
 ///
 /// # Composition (persistent kernel root)
 ///
-/// Chains compose by forward-chaining the root: pass the *current* kernel
-/// root as `cr3_base` — firmware `CR3` for the first chain, the previous
-/// chain's [`ShadowChain::pml4_base`] for every later one. Because the copy
+/// Chains compose by forward-chaining the root: the function copies from
+/// `cr3_base` — firmware `CR3` for the first chain, the previous chain's
+/// [`ShadowChain::pml4_base`] for every later one; [`KernelRoot::extend`]
+/// supplies that base for you so the rule cannot be broken by a caller.
+/// Because the copy
 /// is total, cloning a kernel-owned root preserves every earlier retarget, so
 /// each new chain accumulates ownership instead of reverting the prior one.
 /// Re-cloning the firmware root for each chain (rather than the live kernel
