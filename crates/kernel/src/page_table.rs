@@ -1001,6 +1001,18 @@ pub struct OwnedFrame<'a> {
 /// 1 GiB region covered by the copied PDPT and the whole 2 MiB region covered
 /// by the copied PD become kernel-owned, not just the probe VA.
 ///
+/// # Composition (persistent kernel root)
+///
+/// Chains compose by forward-chaining the root: pass the *current* kernel
+/// root as `cr3_base` — firmware `CR3` for the first chain, the previous
+/// chain's [`ShadowChain::pml4_base`] for every later one. Because the copy
+/// is total, cloning a kernel-owned root preserves every earlier retarget, so
+/// each new chain accumulates ownership instead of reverting the prior one.
+/// Re-cloning the firmware root for each chain (rather than the live kernel
+/// root) would silently drop earlier splits — the regression called out in
+/// REVIEW #868. The rule is therefore: keep exactly one kernel root and
+/// always extend it.
+///
 /// `lookup` maps a physical table base to the next `&[u64; 512]` exactly like
 /// [`walk_full`] (host: plain arrays; guest: its identity-mapped
 /// `phys_to_table_ptr`). On success the returned [`ShadowChain`] carries the
@@ -2829,6 +2841,144 @@ mod tests {
                 },
             ),
             Err(WalkerError::NotPresent)
+        );
+    }
+
+    #[test]
+    fn build_shadow_chain_composes_from_live_kernel_root() {
+        // S09 #42 (REVIEW #868 Q2): a second chain built from the *live kernel
+        // root* (the previous chain's PML4) must accumulate ownership and not
+        // revert the first chain the way re-cloning firmware CR3 would.
+        let va_a: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        let va_b: u64 = (6 << 39) | (7 << 30) | (8 << 21) | 0x200;
+        assert!(is_canonical(va_a) && is_canonical(va_b));
+        let a3 = page_table_index(va_a, 3).unwrap() as usize;
+        let a2 = page_table_index(va_a, 2).unwrap() as usize;
+        let a1 = page_table_index(va_a, 1).unwrap() as usize;
+        let b3 = page_table_index(va_b, 3).unwrap() as usize;
+        let b2 = page_table_index(va_b, 2).unwrap() as usize;
+        let b1 = page_table_index(va_b, 1).unwrap() as usize;
+        assert_ne!(a3, b3, "composition case uses distinct top-level slots");
+
+        // Firmware tables: two independent regions plus an untouched decoy.
+        let mut pml4_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_a_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_a_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_b_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_b_fw = [0u64; TABLE_ENTRIES];
+        pml4_fw[a3] = encode_table_entry(0x2000, K_RW).unwrap();
+        pml4_fw[b3] = encode_table_entry(0x4000, K_RW).unwrap();
+        pml4_fw[9] = encode_table_entry(0x6000, K_RW).unwrap();
+        pdpt_a_fw[a2] = encode_table_entry(0x3000, K_RW).unwrap();
+        pdpt_b_fw[b2] = encode_table_entry(0x5000, K_RW).unwrap();
+        pd_a_fw[a1] = pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+        pd_b_fw[b1] = pte_encode(0x40_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+
+        let lookup_fw = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_a_fw),
+                0x3000 => Some(&pd_a_fw),
+                0x4000 => Some(&pdpt_b_fw),
+                0x5000 => Some(&pd_b_fw),
+                _ => None,
+            }
+        };
+
+        // Chain A: firmware root -> owned region A.
+        let mut pml4_a = [0u64; TABLE_ENTRIES];
+        let mut pdpt_a = [0u64; TABLE_ENTRIES];
+        let mut pd_a = [0u64; TABLE_ENTRIES];
+        let chain_a = build_shadow_chain(
+            0x1000,
+            va_a,
+            lookup_fw,
+            OwnedFrame {
+                base: 0x8000,
+                table: &mut pml4_a,
+            },
+            OwnedFrame {
+                base: 0x9000,
+                table: &mut pdpt_a,
+            },
+            OwnedFrame {
+                base: 0xA000,
+                table: &mut pd_a,
+            },
+        )
+        .unwrap();
+        assert_eq!(pte_decoded_phys(pml4_a[a3]), 0x9000);
+        assert_eq!(pte_decoded_phys(pdpt_a[a2]), 0xA000);
+
+        // Chain B is built from A's root, not firmware: it must keep A's
+        // ownership and add B's.
+        let lookup_ab = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_a_fw),
+                0x3000 => Some(&pd_a_fw),
+                0x4000 => Some(&pdpt_b_fw),
+                0x5000 => Some(&pd_b_fw),
+                0x8000 => Some(&pml4_a),
+                0x9000 => Some(&pdpt_a),
+                0xA000 => Some(&pd_a),
+                _ => None,
+            }
+        };
+        let mut pml4_b = [0u64; TABLE_ENTRIES];
+        let mut pdpt_b = [0u64; TABLE_ENTRIES];
+        let mut pd_b = [0u64; TABLE_ENTRIES];
+        let chain_b = build_shadow_chain(
+            chain_a.pml4_base,
+            va_b,
+            lookup_ab,
+            OwnedFrame {
+                base: 0xB000,
+                table: &mut pml4_b,
+            },
+            OwnedFrame {
+                base: 0xC000,
+                table: &mut pdpt_b,
+            },
+            OwnedFrame {
+                base: 0xD000,
+                table: &mut pd_b,
+            },
+        )
+        .unwrap();
+
+        // A's top-level retarget survives verbatim (not reverted to firmware).
+        assert_eq!(pml4_b[a3], pml4_a[a3]);
+        assert_eq!(pte_decoded_phys(pml4_b[a3]), 0x9000);
+        assert_ne!(pte_decoded_phys(pml4_b[a3]), 0x2000);
+        // B's own path is newly owned.
+        assert_eq!(pte_decoded_phys(pml4_b[b3]), 0xC000);
+        assert_eq!(pte_decoded_phys(pdpt_b[b2]), 0xD000);
+
+        // Both regions resolve identically through B's root: A via its owned
+        // frames, B matching firmware. (lookup_all adds B's frames now that
+        // the output borrows have ended.)
+        let lookup_all = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0xB000 => Some(&pml4_b),
+                0xC000 => Some(&pdpt_b),
+                0xD000 => Some(&pd_b),
+                _ => lookup_ab(base),
+            }
+        };
+        assert_eq!(chain_b.pml4_base, 0xB000);
+        assert_eq!(
+            walk_full(0xB000, va_a, lookup_all).unwrap(),
+            walk_full(0x8000, va_a, lookup_all).unwrap()
+        );
+        assert_eq!(
+            walk_full(0xB000, va_b, lookup_all).unwrap(),
+            walk_full(0x1000, va_b, lookup_all).unwrap()
+        );
+        // A's translation is unchanged from firmware under the extended root.
+        assert_eq!(
+            walk_full(0xB000, va_a, lookup_all).unwrap(),
+            walk_full(0x1000, va_a, lookup_all).unwrap()
         );
     }
 }
