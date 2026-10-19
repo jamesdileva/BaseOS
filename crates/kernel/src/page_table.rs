@@ -1101,15 +1101,25 @@ where
 ///
 /// REVIEW #871 Risk 1: the "keep exactly one kernel root and always extend
 /// it" rule used to be doc-only. `KernelRoot` makes it a type invariant.
-/// [`KernelRoot::new`] seeds the root from the *firmware* `CR3` exactly once,
-/// and [`KernelRoot::extend`] is the only way to build a [`ShadowChain`]: it
+/// [`KernelRoot::extend`] is the only way to build a [`ShadowChain`]: it
 /// always builds on the current root, then advances the root to the new
 /// chain's PML4. There is no accessor that lets a caller set the root back to
-/// firmware, so the REVIEW #868 regression ("re-clone firmware, silently drop
-/// earlier splits") is unrepresentable rather than merely documented.
+/// firmware.
+///
+/// REVIEW #872/#873 Finding 1 closed the two holes that made the earlier
+/// "unrepresentable" wording overstated:
+/// - The struct is **not** `Copy`/`Clone`, so a live (already-extended) root
+///   cannot be duplicated and then re-extended from a stale base.
+/// - [`KernelRoot::new`] is `pub(crate)`, so firmware seeding is confined to
+///   bring-up inside this crate; an external caller cannot construct a second
+///   firmware-seeded root.
+///
+/// Within the crate the discipline stays "call `new` exactly once at
+/// bring-up"; the type removes the accidental public paths to the REVIEW #868
+/// regression ("re-clone firmware, silently drop earlier splits").
 ///
 /// Load [`KernelRoot::root`] as `CR3` after extending.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct KernelRoot {
     pml4_base: u64,
 }
@@ -1117,10 +1127,12 @@ pub struct KernelRoot {
 impl KernelRoot {
     /// Seed the one kernel root from the firmware (pre-EBS) `CR3` base.
     ///
-    /// Called once at bring-up. Alignment is validated when the root is used
-    /// by [`KernelRoot::extend`], not here.
+    /// `pub(crate)` on purpose (REVIEW #873 Finding 1): only bring-up inside
+    /// this crate may seed from firmware. Called once at bring-up; alignment
+    /// is validated when the root is used by [`KernelRoot::extend`], not here.
+    #[allow(dead_code)] // S09 #42 slice3: guest bring-up will seed via new()
     #[must_use]
-    pub const fn new(firmware_cr3_base: u64) -> Self {
+    pub(crate) const fn new(firmware_cr3_base: u64) -> Self {
         Self {
             pml4_base: firmware_cr3_base,
         }
@@ -1140,15 +1152,21 @@ impl KernelRoot {
     /// roll back. Errors are [`build_shadow_chain`]'s (fail closed; the caller
     /// owns and must discard the output frames on `Err`).
     ///
-    /// Aliasing tripwire (REVIEW #871 Risk 2): the prior root frame must stay
-    /// live and must not be reused as an output frame, or the copy would read
-    /// a source it is corrupting. `debug_assert` fails loudly on host/debug
-    /// builds; full allocator-owned frame discipline is owed before the guest
-    /// `CR3` swap.
+    /// Aliasing tripwire (REVIEW #871 Risk 2, scope narrowed by REVIEW #873
+    /// Finding 2): output frames must not alias a frame still reachable from
+    /// the live root, or the copy reads a source it is corrupting. The
+    /// `debug_assert` below covers the **current root frame**
+    /// (`self.pml4_base`) only. After a prior `extend`, the live root also
+    /// reaches that chain's PDPT/PD frames (the frames the previous `extend`
+    /// returned), which this assert does **not** guard — reusing one of those
+    /// as an output frame can corrupt the live chain without tripping it.
+    /// Full allocator-owned frame discipline (frames handed out exactly once,
+    /// never re-issued) is owed before the guest `CR3` swap; until then
+    /// callers must keep every live chain frame out of the output frames.
     ///
     /// # Panics
     ///
-    /// Debug builds panic if `pml4.base` aliases the current root frame.
+    /// Debug builds panic if `pml4.base` aliases the current root frame only.
     pub fn extend<'a, F>(
         &mut self,
         probe_va: u64,
