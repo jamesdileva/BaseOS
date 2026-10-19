@@ -897,6 +897,185 @@ pub const fn rmbz_audit_ok(walks_ok: usize, walks_total: usize, violations: usiz
     walks_ok == walks_total && walks_total > 0 && violations == 0
 }
 
+/// Entries per paging-structure table (one 4 KiB frame of 8-byte entries).
+pub const TABLE_ENTRIES: usize = 512;
+
+/// Kernel-owned shadow chain produced by [`build_shadow_chain`] (S09 #42
+/// slice 1).
+///
+/// The three tables on one probe VA's path — PML4, PDPT and PD — are copied
+/// into caller-supplied frames and re-linked, so the PD frame becomes
+/// kernel-owned and writable. The rest of the copied PML4 keeps its
+/// firmware pointers, so loading the returned `pml4_base` as `CR3` changes
+/// only the probe path's upper levels; every other translation is
+/// byte-identical to the firmware tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowChain {
+    /// Physical base of the copied (kernel-owned) PML4 frame.
+    pub pml4_base: u64,
+    /// Physical base of the copied (kernel-owned) PDPT frame.
+    pub pdpt_base: u64,
+    /// Physical base of the copied (kernel-owned) PD frame.
+    pub pd_base: u64,
+    /// Level-1 (PD) index of the probe VA in the copied PD.
+    pub pd_index: usize,
+    /// The probe VA's PD entry before any split: the original leaf PTE
+    /// (a 2 MiB `PS` leaf, a 4 KiB table pointer, or `0`). Preserved so the
+    /// caller can split or roll back without re-walking the firmware table.
+    pub pd_leaf_before: u64,
+}
+
+/// Verbatim copy of one paging-structure table (S09 #42 slice 1).
+///
+/// Copies [`TABLE_ENTRIES`] entries from `src` to `out` unchanged and returns
+/// the number of present entries (bit 0 set) for diagnostics. The copy is
+/// total (no entry is filtered), so every mapping, flag, and
+/// caching/global/accessed/dirty status bit plus `PS` survives — the
+/// kernel-owned frame is translation-identical to the source.
+#[must_use]
+pub fn clone_table(src: &[u64; TABLE_ENTRIES], out: &mut [u64; TABLE_ENTRIES]) -> usize {
+    let mut present = 0usize;
+    for (dst, &entry) in out.iter_mut().zip(src.iter()) {
+        *dst = entry;
+        if entry & 1 != 0 {
+            present += 1;
+        }
+    }
+    present
+}
+
+/// Retarget a present table-pointer entry to a new child frame (S09 #42
+/// slice 1).
+///
+/// Replaces the physical-address field (bits 12..=51) of `pte` with
+/// `new_child_phys` while preserving every non-address bit (`PRESENT`,
+/// `WRITABLE`, `USER`, `PWT`/`PCD`, `A`/`G`, `NX`, and the ignored low
+/// bits). Fail closed (`None`) when:
+/// - `pte` has `PRESENT` clear (a non-present entry is not a pointer),
+/// - `pte` has `PS` (bit 7) set (a large-page leaf, never a table pointer),
+/// - `new_child_phys` is not 4 KiB aligned, or carries address bits above
+///   [`PTE_ADDR_MASK`] (aligned-but-unrepresentable would truncate silently
+///   in an unchecked OR — mirrors the [`pte_encode_checked`] contract).
+#[must_use]
+pub fn retarget_table_entry(pte: u64, new_child_phys: u64) -> Option<u64> {
+    if pte & 1 == 0 {
+        return None;
+    }
+    if pte & PTE_PS_BIT != 0 {
+        return None;
+    }
+    if new_child_phys & PAGE_OFFSET_MASK != 0 {
+        return None;
+    }
+    if new_child_phys & !PTE_ADDR_MASK != 0 {
+        return None;
+    }
+    Some((pte & !PTE_ADDR_MASK) | (new_child_phys & PTE_ADDR_MASK))
+}
+
+/// A caller-owned output frame for [`build_shadow_chain`]: a 4 KiB table
+/// buffer plus the physical base it will be reachable at after the `CR3`
+/// swap.
+#[derive(Debug)]
+pub struct OwnedFrame<'a> {
+    /// Physical base of `table` (must be 4 KiB aligned; the guest passes a
+    /// frame from its allocator, host tests a synthetic base).
+    pub base: u64,
+    /// The table buffer to fill (copied verbatim from the firmware table).
+    pub table: &'a mut [u64; TABLE_ENTRIES],
+}
+
+/// Build a kernel-owned shadow chain for one probe VA (S09 #42 slice 1).
+///
+/// Copies the firmware PML4 (rooted at `cr3_base`), then the PDPT and PD on
+/// `probe_va`'s path, into the caller-supplied frames (`pml4` / `pdpt` /
+/// `pd`), and re-links the two upper pointers:
+/// `pml4.table[idx3] -> pdpt.base`, `pdpt.table[idx2] -> pd.base`. Loading
+/// the returned `pml4_base` as `CR3` therefore swaps only those two
+/// pointers; every other PML4/PDPT/PD entry still points at firmware frames,
+/// so all other translations are unchanged and the PD frame is now
+/// kernel-owned and writable — the structural fix for the `CR0.WP`-off
+/// window (board #42).
+///
+/// The PML4, PDPT and PD are copied in full ([`clone_table`]), so the whole
+/// 1 GiB region covered by the copied PDPT and the whole 2 MiB region covered
+/// by the copied PD become kernel-owned, not just the probe VA.
+///
+/// `lookup` maps a physical table base to the next `&[u64; 512]` exactly like
+/// [`walk_full`] (host: plain arrays; guest: its identity-mapped
+/// `phys_to_table_ptr`). On success the returned [`ShadowChain`] carries the
+/// output bases, the PD index, and the pre-split PD leaf.
+///
+/// Fail closed with no output-frame rollback contract (the caller owns the
+/// output frames and must discard them on `Err`): `MisalignedPhys`
+/// (misaligned `cr3_base` or any output base), `NonCanonical`
+/// (non-canonical `probe_va`), `MissingTable` (a lookup miss),
+/// `NotPresent` (a cleared-`PRESENT` or `PS` leaf on the path — a 1 GiB
+/// PDPT leaf has no PD to copy). `InvalidLevel` is unreachable (levels
+/// 3/2/1 are always valid).
+pub fn build_shadow_chain<'a, F>(
+    cr3_base: u64,
+    probe_va: u64,
+    lookup: F,
+    pml4: OwnedFrame<'_>,
+    pdpt: OwnedFrame<'_>,
+    pd: OwnedFrame<'_>,
+) -> Result<ShadowChain, WalkerError>
+where
+    F: Fn(u64) -> Option<&'a [u64; 512]>,
+{
+    if cr3_base & PAGE_OFFSET_MASK != 0
+        || pml4.base & PAGE_OFFSET_MASK != 0
+        || pdpt.base & PAGE_OFFSET_MASK != 0
+        || pd.base & PAGE_OFFSET_MASK != 0
+    {
+        return Err(WalkerError::MisalignedPhys);
+    }
+    if !is_canonical(probe_va) {
+        return Err(WalkerError::NonCanonical);
+    }
+    // Level 3 (PML4): copy the firmware root, then resolve its probe entry.
+    let src_pml4 = lookup(cr3_base).ok_or(WalkerError::MissingTable)?;
+    let _ = clone_table(src_pml4, pml4.table);
+    let idx3 = page_table_index(probe_va, 3).ok_or(WalkerError::InvalidLevel)? as usize;
+    let pml4_pte = pml4.table[idx3];
+    if pml4_pte & 1 == 0 {
+        return Err(WalkerError::NotPresent);
+    }
+    if pml4_pte & PTE_PS_BIT != 0 {
+        return Err(WalkerError::NotPresent);
+    }
+    // Level 2 (PDPT): copy the firmware child, resolve its probe entry.
+    let src_pdpt = lookup(pte_decoded_phys(pml4_pte)).ok_or(WalkerError::MissingTable)?;
+    let _ = clone_table(src_pdpt, pdpt.table);
+    let idx2 = page_table_index(probe_va, 2).ok_or(WalkerError::InvalidLevel)? as usize;
+    let pdpt_pte = pdpt.table[idx2];
+    if pdpt_pte & 1 == 0 {
+        return Err(WalkerError::NotPresent);
+    }
+    if pdpt_pte & PTE_PS_BIT != 0 {
+        // 1 GiB leaf: no PD table to copy (fail closed, split is out of scope).
+        return Err(WalkerError::NotPresent);
+    }
+    // Level 1 (PD): copy the firmware grandchild; preserve the leaf verbatim.
+    let src_pd = lookup(pte_decoded_phys(pdpt_pte)).ok_or(WalkerError::MissingTable)?;
+    let _ = clone_table(src_pd, pd.table);
+    let idx1 = page_table_index(probe_va, 1).ok_or(WalkerError::InvalidLevel)? as usize;
+    let pd_leaf_before = pd.table[idx1];
+    // Re-link the two upper pointers; every other entry stays firmware-backed.
+    pml4.table[idx3] =
+        retarget_table_entry(pml4_pte, pdpt.base).ok_or(WalkerError::MisalignedPhys)?;
+    pdpt.table[idx2] =
+        retarget_table_entry(pdpt_pte, pd.base).ok_or(WalkerError::MisalignedPhys)?;
+    Ok(ShadowChain {
+        pml4_base: pml4.base,
+        pdpt_base: pdpt.base,
+        pd_base: pd.base,
+        pd_index: idx1,
+        pd_leaf_before,
+    })
+}
+
 /// Synthetic permission-fault self-test for the guest `PERM` e2e line.
 ///
 /// Builds a fixed 5-entry [`PageTable`] (kernel RO at `0x1000`, kernel RW
@@ -2388,5 +2567,268 @@ mod tests {
         assert!(!rmbz_audit_ok(0, 2, 0));
         // Degenerate empty audit never reports ok.
         assert!(!rmbz_audit_ok(0, 0, 0));
+    }
+
+    #[test]
+    fn clone_table_copies_verbatim_and_counts_present() {
+        // S09 #42 slice 1: the copy is total — every status bit (A/D/G/PAT
+        // alias) and PS survives so the owned frame is translation-identical.
+        let mut src = [0u64; TABLE_ENTRIES];
+        src[0] = pte_encode(0xA000, K_RW);
+        src[7] = pte_encode(0xB000, K_RW) | (1 << 5) | (1 << 6) | (1 << 8);
+        src[511] = pte_encode(0xC000, K_RW) | PTE_PS_BIT;
+        let mut out = [0xDEAD_u64; TABLE_ENTRIES];
+        assert_eq!(clone_table(&src, &mut out), 3);
+        assert_eq!(out, src, "clone must be verbatim, status bits included");
+        // Empty source copies zeros and reports none present.
+        let empty = [0u64; TABLE_ENTRIES];
+        let mut out2 = [0xCAFE_u64; TABLE_ENTRIES];
+        assert_eq!(clone_table(&empty, &mut out2), 0);
+        assert!(out2.iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn retarget_table_entry_preserves_flags_and_fails_closed() {
+        // Present table pointer with W/U/PWT/A/NX status bits set.
+        let pte =
+            pte_encode(0x1234_5000, K_RW.union(PageFlags::USER)) | (1 << 4) | (1 << 5) | (1 << 63);
+        let out = retarget_table_entry(pte, 0x9A000).unwrap();
+        assert_eq!(pte_decoded_phys(out), 0x9A000);
+        // Every non-address bit (PRESENT/W/U/PWT/A/NX, ignored lows) survives.
+        assert_eq!(out & !PTE_ADDR_MASK, pte & !PTE_ADDR_MASK);
+        assert_eq!(out & 1, 1);
+        // Non-present entry is not a pointer.
+        assert_eq!(retarget_table_entry(pte & !1, 0x9A000), None);
+        // PS large-page leaves are never retargeted.
+        assert_eq!(retarget_table_entry(pte | PTE_PS_BIT, 0x9A000), None);
+        // Misaligned / above-PTE_ADDR_MASK child refuses (no silent truncate).
+        assert_eq!(retarget_table_entry(pte, 0x9A001), None);
+        assert_eq!(retarget_table_entry(pte, 1 << 52), None);
+    }
+
+    #[test]
+    fn build_shadow_chain_relinks_one_path_preserving_translation() {
+        let virt: u64 = 0x1234_5678_9000;
+        assert!(is_canonical(virt));
+        let mut pml4 = [0u64; TABLE_ENTRIES];
+        let mut pdpt = [0u64; TABLE_ENTRIES];
+        let mut pd = [0u64; TABLE_ENTRIES];
+        let i3 = page_table_index(virt, 3).unwrap() as usize;
+        let i2 = page_table_index(virt, 2).unwrap() as usize;
+        let i1 = page_table_index(virt, 1).unwrap() as usize;
+        pml4[i3] = encode_table_entry(0x2000, K_RW).unwrap();
+        pdpt[i2] = encode_table_entry(0x3000, K_RW).unwrap();
+        // 2 MiB PS leaf for the probe region (the USTACK case).
+        pd[i1] = pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+        // Decoys in each source table must survive into the copies.
+        pml4[5] = encode_table_entry(0x5000, K_RW).unwrap();
+        pdpt[9] = encode_table_entry(0x6000, K_RW).unwrap();
+
+        let lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4),
+                0x2000 => Some(&pdpt),
+                0x3000 => Some(&pd),
+                _ => None,
+            }
+        };
+
+        let mut new_pml4 = [0u64; TABLE_ENTRIES];
+        let mut new_pdpt = [0u64; TABLE_ENTRIES];
+        let mut new_pd = [0u64; TABLE_ENTRIES];
+        let chain = build_shadow_chain(
+            0x1000,
+            virt,
+            lookup,
+            OwnedFrame {
+                base: 0x8000,
+                table: &mut new_pml4,
+            },
+            OwnedFrame {
+                base: 0x9000,
+                table: &mut new_pdpt,
+            },
+            OwnedFrame {
+                base: 0xA000,
+                table: &mut new_pd,
+            },
+        )
+        .unwrap();
+        assert_eq!(chain.pml4_base, 0x8000);
+        assert_eq!(chain.pdpt_base, 0x9000);
+        assert_eq!(chain.pd_base, 0xA000);
+        assert_eq!(chain.pd_index, i1);
+        assert_eq!(chain.pd_leaf_before, pd[i1]);
+
+        // The probe path now resolves through the kernel-owned frames with
+        // identical flags (only the address field changed).
+        assert_eq!(pte_decoded_phys(new_pml4[i3]), 0x9000);
+        assert_eq!(pte_decoded_phys(new_pdpt[i2]), 0xA000);
+        assert_eq!(new_pml4[i3] & !PTE_ADDR_MASK, pml4[i3] & !PTE_ADDR_MASK);
+        assert_eq!(new_pdpt[i2] & !PTE_ADDR_MASK, pdpt[i2] & !PTE_ADDR_MASK);
+        // The PD leaf (2 MiB PS + USER) is preserved verbatim; decoys too.
+        assert_eq!(new_pd[i1], pd[i1]);
+        assert_eq!(new_pml4[5], pml4[5]);
+        assert_eq!(new_pdpt[9], pdpt[9]);
+
+        // Walking the shadow CR3 resolves the same physical address as firmware.
+        let shadow_lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x8000 => Some(&new_pml4),
+                0x9000 => Some(&new_pdpt),
+                0xA000 => Some(&new_pd),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            walk_full(0x8000, virt, shadow_lookup).unwrap(),
+            walk_full(0x1000, virt, lookup).unwrap()
+        );
+    }
+
+    #[test]
+    fn build_shadow_chain_fails_closed_on_bad_inputs() {
+        let virt: u64 = 0x1234_5678_9000;
+        let i3 = page_table_index(virt, 3).unwrap() as usize;
+        let i2 = page_table_index(virt, 2).unwrap() as usize;
+        let mut pml4 = [0u64; TABLE_ENTRIES];
+        let mut pdpt = [0u64; TABLE_ENTRIES];
+        let pd = [0u64; TABLE_ENTRIES];
+        pml4[i3] = encode_table_entry(0x2000, K_RW).unwrap();
+        pdpt[i2] = encode_table_entry(0x3000, K_RW).unwrap();
+        let lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4),
+                0x2000 => Some(&pdpt),
+                0x3000 => Some(&pd),
+                _ => None,
+            }
+        };
+        // Misaligned CR3 and misaligned output base both refuse first.
+        assert_eq!(
+            build_shadow_chain(
+                0x1001,
+                virt,
+                lookup,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+            ),
+            Err(WalkerError::MisalignedPhys)
+        );
+        // Non-canonical probe VA.
+        assert_eq!(
+            build_shadow_chain(
+                0x1000,
+                0x8000_0000_0000,
+                lookup,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+            ),
+            Err(WalkerError::NonCanonical)
+        );
+        // Missing PML4 (lookup miss).
+        let none_lookup = |_base: u64| -> Option<&[u64; TABLE_ENTRIES]> { None };
+        assert_eq!(
+            build_shadow_chain(
+                0x1000,
+                virt,
+                none_lookup,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+            ),
+            Err(WalkerError::MissingTable)
+        );
+        // Cleared-PRESENT probe entry in the PML4.
+        let mut pml4_bad = pml4;
+        pml4_bad[i3] &= !1;
+        let lookup_bad = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_bad),
+                0x2000 => Some(&pdpt),
+                0x3000 => Some(&pd),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            build_shadow_chain(
+                0x1000,
+                virt,
+                lookup_bad,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+            ),
+            Err(WalkerError::NotPresent)
+        );
+        // PS leaf at the PDPT (1 GiB): no PD to copy.
+        let mut pdpt_ps = pdpt;
+        pdpt_ps[i2] |= PTE_PS_BIT;
+        let lookup_ps = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4),
+                0x2000 => Some(&pdpt_ps),
+                0x3000 => Some(&pd),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            build_shadow_chain(
+                0x1000,
+                virt,
+                lookup_ps,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut [0u64; TABLE_ENTRIES]
+                },
+            ),
+            Err(WalkerError::NotPresent)
+        );
     }
 }

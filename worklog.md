@@ -6012,3 +6012,47 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #35 CLOSED. Remaining S09: #36 RMBZ reserved-class audit, #42
   kernel-owned PTs + new CR3. MCE live injection is not proven (no QEMU
   path); MCE stays under #34's named accepted-risk.
+
+## S09 #42 slice 1 -- kernel-owned shadow-chain primitives (board #42)
+
+- **Decision:** Start #42 with its host-testable, boot-neutral half: add
+  `clone_table`, `retarget_table_entry`, `OwnedFrame`, `ShadowChain`, and
+  `build_shadow_chain` to `page_table.rs`. `build_shadow_chain` copies the
+  firmware PML4 (full) plus the PDPT and PD on one probe VA's path into
+  caller-supplied frames and re-links only the two upper pointers
+  (`pml4[idx3] -> new pdpt`, `pdpt[idx2] -> new pd`), so the PD frame becomes
+  kernel-owned and writable. Loading the returned base as `CR3` swaps only
+  those two pointers; every other entry still points at firmware frames, so
+  all other translations are byte-identical. No guest wiring this slice.
+- **Why:** task #42 / agent-b REVIEW #866 next-priority recommendation. The
+  live PD-split swap (#37/#41) currently needs `CR0.WP=0` because the
+  firmware PD table is read-only; a kernel-owned PD frame retires that
+  dependency and the #34 accepted-risk window with it. Splitting #42 into a
+  pure builder first (host-provable) keeps the guest `CR3` swap a small,
+  reviewable wiring-only follow-up -- the same host-first pattern used by
+  S04 slice 13 and `split_2m_leaf_fill`.
+- **Alternatives:** (a) deep-copy all four levels now -- rejected (up to
+  2^30 tables, no static budget; not needed for #37, whose RO frame is the
+  PD); (b) wire the guest `CR3` swap in the same cycle -- rejected (one
+  committable segment per cycle; the swap touches the live boot path and
+  deserves its own verified slice); (c) clone only the single PD leaf --
+  rejected (the PD table frame must be wholly kernel-owned/writable).
+- **Expected:** `cargo test -p baseos-kernel` 233 passed (4 new: clone,
+  retarget, shadow-chain translate-preserving, shadow-chain fail-closed);
+  `cargo test -p baseos-boot-uefi` 68 passed; `cargo fmt --all -- --check`
+  clean; host `cargo clippy --all-targets -- -D warnings` clean; UEFI clippy
+  clean; `test-boot-uefi-gates.ps1` 97/97; `boot-uefi.ps1` UEFI BOOT PASS
+  with the guest byte-identical (217088 bytes, guest code untouched).
+- **Measured (2026-10-18, Win11):** `cargo test` 264 passed default-members
+  (21 + 233 + 4 + 4 + 2) and `cargo test -p baseos-boot-uefi` 68 passed, 1
+  ignored; the 4 new `page_table::tests` pass; `cargo fmt --all` applied
+  clean; host `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D
+  warnings` clean; `test-boot-uefi-gates.ps1` GATE TEST PASS 97/97;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest `bootx64.efi` 217088 bytes
+  (unchanged).
+- **Final:** #42 slice 1 committed (host-only primitives). Next #42 slice:
+  guest wiring -- alloc PML4/PDPT/PD frames, `build_shadow_chain` on the
+  stack VA, `mov cr3` to the shadow base, re-walk + `OWNEDPT ok=` e2e gate,
+  then retarget the #37 split swap off `CR0.WP=0`. #36 RMBZ audit still
+  queued.
