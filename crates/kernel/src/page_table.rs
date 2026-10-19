@@ -1122,6 +1122,12 @@ where
 #[derive(Debug, PartialEq, Eq)]
 pub struct KernelRoot {
     pml4_base: u64,
+    /// Current chain's (PDPT base, PD base), or `None` before any `extend`
+    /// (S09 #42 slice3, REVIEW #873 Finding 2 interim). Widens the aliasing
+    /// tripwire from the current root frame alone to *every* frame the most
+    /// recent `extend` returned, so reusing one of those as an output frame
+    /// panics instead of silently corrupting the live chain.
+    chain: Option<(u64, u64)>,
 }
 
 impl KernelRoot {
@@ -1135,6 +1141,7 @@ impl KernelRoot {
     pub(crate) const fn new(firmware_cr3_base: u64) -> Self {
         Self {
             pml4_base: firmware_cr3_base,
+            chain: None,
         }
     }
 
@@ -1152,21 +1159,25 @@ impl KernelRoot {
     /// roll back. Errors are [`build_shadow_chain`]'s (fail closed; the caller
     /// owns and must discard the output frames on `Err`).
     ///
-    /// Aliasing tripwire (REVIEW #871 Risk 2, scope narrowed by REVIEW #873
-    /// Finding 2): output frames must not alias a frame still reachable from
-    /// the live root, or the copy reads a source it is corrupting. The
-    /// `debug_assert` below covers the **current root frame**
-    /// (`self.pml4_base`) only. After a prior `extend`, the live root also
-    /// reaches that chain's PDPT/PD frames (the frames the previous `extend`
-    /// returned), which this assert does **not** guard — reusing one of those
-    /// as an output frame can corrupt the live chain without tripping it.
-    /// Full allocator-owned frame discipline (frames handed out exactly once,
-    /// never re-issued) is owed before the guest `CR3` swap; until then
-    /// callers must keep every live chain frame out of the output frames.
+    /// Aliasing tripwire (REVIEW #871 Risk 2; scope widened by REVIEW #873
+    /// Finding 2 interim fix): output frames must not alias a frame still
+    /// reachable from the live root, or the copy reads a source it is
+    /// corrupting. `extend` now asserts *every* output base differs from both
+    /// the current root frame (`self.pml4_base`) and the current chain's PDPT/PD
+    /// bases — i.e. every frame the previous `extend` returned. Reusing one of
+    /// those as an output frame panics instead of corrupting the live chain.
+    ///
+    /// Residual: chains *older than one* own frames no longer tracked here
+    /// (e.g. an `extend` two calls ago), because accumulating history needs an
+    /// allocator. Full allocator-owned frame discipline (frames handed out
+    /// exactly once, never re-issued) is owed before the guest `CR3` swap
+    /// (board #43); until then callers must keep every live chain frame out of
+    /// the output frames.
     ///
     /// # Panics
     ///
-    /// Debug builds panic if `pml4.base` aliases the current root frame only.
+    /// Debug builds panic if any output base aliases the current root frame or
+    /// the current chain's PDPT/PD frames.
     pub fn extend<'a, F>(
         &mut self,
         probe_va: u64,
@@ -1178,13 +1189,35 @@ impl KernelRoot {
     where
         F: Fn(u64) -> Option<&'a [u64; 512]>,
     {
-        debug_assert_ne!(
-            pml4.base, self.pml4_base,
-            "extend must not reuse the live root frame as an output frame"
-        );
+        self.assert_not_live_chain_frame(pml4.base);
+        self.assert_not_live_chain_frame(pdpt.base);
+        self.assert_not_live_chain_frame(pd.base);
         let chain = build_shadow_chain(self.pml4_base, probe_va, lookup, pml4, pdpt, pd)?;
         self.pml4_base = chain.pml4_base;
+        self.chain = Some((chain.pdpt_base, chain.pd_base));
         Ok(chain)
+    }
+
+    /// Tripwire helper for [`KernelRoot::extend`] (REVIEW #873 Finding 2).
+    ///
+    /// Panics in debug builds when `base` aliases the current root or the
+    /// current chain's PDPT/PD frame. Release builds compile the checks out
+    /// (`debug_assert`), matching the rest of the tripwire.
+    fn assert_not_live_chain_frame(&self, base: u64) {
+        debug_assert_ne!(
+            base, self.pml4_base,
+            "extend must not reuse the live root frame as an output frame"
+        );
+        if let Some((pdpt_base, pd_base)) = self.chain {
+            debug_assert_ne!(
+                base, pdpt_base,
+                "extend must not reuse the live chain PDPT frame as an output frame"
+            );
+            debug_assert_ne!(
+                base, pd_base,
+                "extend must not reuse the live chain PD frame as an output frame"
+            );
+        }
     }
 }
 
@@ -3192,5 +3225,92 @@ mod tests {
         // B's own path is newly owned.
         assert_eq!(pte_decoded_phys(pml4_b[b3]), 0xC000);
         assert_eq!(pte_decoded_phys(pdpt_b[b2]), 0xD000);
+    }
+
+    #[test]
+    #[should_panic(expected = "live chain PDPT frame")]
+    fn kernel_root_extend_tripwire_fires_on_live_chain_frame_reuse() {
+        // S09 #42 slice3 (REVIEW #873 Finding 2 interim): reusing a frame the
+        // immediately-previous extend returned as an output frame must trip the
+        // tripwire instead of silently corrupting the live chain.
+        let va_a: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        let va_b: u64 = (6 << 39) | (7 << 30) | (8 << 21) | 0x200;
+        let a3 = page_table_index(va_a, 3).unwrap() as usize;
+        let a2 = page_table_index(va_a, 2).unwrap() as usize;
+        let a1 = page_table_index(va_a, 1).unwrap() as usize;
+
+        let mut pml4_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_fw = [0u64; TABLE_ENTRIES];
+        pml4_fw[a3] = encode_table_entry(0x2000, K_RW).unwrap();
+        pdpt_fw[a2] = encode_table_entry(0x3000, K_RW).unwrap();
+        pd_fw[a1] = pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+
+        let mut root = KernelRoot::new(0x1000);
+
+        let mut pml4_a = [0u64; TABLE_ENTRIES];
+        let mut pdpt_a = [0u64; TABLE_ENTRIES];
+        let mut pd_a = [0u64; TABLE_ENTRIES];
+        let lookup_fw = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_fw),
+                0x3000 => Some(&pd_fw),
+                _ => None,
+            }
+        };
+        let chain_a = root
+            .extend(
+                va_a,
+                lookup_fw,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut pml4_a,
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut pdpt_a,
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut pd_a,
+                },
+            )
+            .unwrap();
+        assert_eq!(root.root(), 0x8000);
+        assert_eq!(chain_a.pdpt_base, 0x9000);
+
+        // Second extend reuses chain A's PDPT frame (0x9000) as an output; the
+        // tripwire must fire before any table is written.
+        let mut pml4_b = [0u64; TABLE_ENTRIES];
+        let mut pdpt_b = [0u64; TABLE_ENTRIES];
+        let mut pd_b = [0u64; TABLE_ENTRIES];
+        let lookup_ab = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_fw),
+                0x3000 => Some(&pd_fw),
+                0x8000 => Some(&pml4_a),
+                0x9000 => Some(&pdpt_a),
+                0xA000 => Some(&pd_a),
+                _ => None,
+            }
+        };
+        let _ = root.extend(
+            va_b,
+            lookup_ab,
+            OwnedFrame {
+                base: 0xB000,
+                table: &mut pml4_b,
+            },
+            OwnedFrame {
+                base: 0x9000,
+                table: &mut pdpt_b,
+            },
+            OwnedFrame {
+                base: 0xD000,
+                table: &mut pd_b,
+            },
+        );
     }
 }
