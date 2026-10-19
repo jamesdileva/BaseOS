@@ -900,7 +900,7 @@ pub const fn rmbz_audit_ok(walks_ok: usize, walks_total: usize, violations: usiz
 /// Entries per paging-structure table (one 4 KiB frame of 8-byte entries).
 pub const TABLE_ENTRIES: usize = 512;
 
-/// Kernel-owned shadow chain produced by [`build_shadow_chain`] (S09 #42
+/// Kernel-owned shadow chain produced by [`KernelRoot::extend`] (S09 #42
 /// slice 1).
 ///
 /// The three tables on one probe VA's path — PML4, PDPT and PD — are copied
@@ -973,7 +973,7 @@ pub fn retarget_table_entry(pte: u64, new_child_phys: u64) -> Option<u64> {
     Some((pte & !PTE_ADDR_MASK) | (new_child_phys & PTE_ADDR_MASK))
 }
 
-/// A caller-owned output frame for [`build_shadow_chain`]: a 4 KiB table
+/// A caller-owned output frame for [`KernelRoot::extend`]: a 4 KiB table
 /// buffer plus the physical base it will be reachable at after the `CR3`
 /// swap.
 #[derive(Debug)]
@@ -986,6 +986,11 @@ pub struct OwnedFrame<'a> {
 }
 
 /// Build a kernel-owned shadow chain for one probe VA (S09 #42 slice 1).
+///
+/// Private on purpose (S09 #42 slice 2, REVIEW #871 Risk 1): callers must go
+/// through [`KernelRoot::extend`] so the root can only ever be *extended*,
+/// never re-seeded from firmware. That makes the REVIEW #868 regression
+/// unrepresentable instead of merely documented.
 ///
 /// Copies the firmware PML4 (rooted at `cr3_base`), then the PDPT and PD on
 /// `probe_va`'s path, into the caller-supplied frames (`pml4` / `pdpt` /
@@ -1010,8 +1015,8 @@ pub struct OwnedFrame<'a> {
 /// each new chain accumulates ownership instead of reverting the prior one.
 /// Re-cloning the firmware root for each chain (rather than the live kernel
 /// root) would silently drop earlier splits — the regression called out in
-/// REVIEW #868. The rule is therefore: keep exactly one kernel root and
-/// always extend it.
+/// REVIEW #868. [`KernelRoot`] wraps this rule as a type so a caller cannot
+/// supply firmware `CR3` more than once (REVIEW #871 Risk 1).
 ///
 /// `lookup` maps a physical table base to the next `&[u64; 512]` exactly like
 /// [`walk_full`] (host: plain arrays; guest: its identity-mapped
@@ -1025,7 +1030,7 @@ pub struct OwnedFrame<'a> {
 /// `NotPresent` (a cleared-`PRESENT` or `PS` leaf on the path — a 1 GiB
 /// PDPT leaf has no PD to copy). `InvalidLevel` is unreachable (levels
 /// 3/2/1 are always valid).
-pub fn build_shadow_chain<'a, F>(
+fn build_shadow_chain<'a, F>(
     cr3_base: u64,
     probe_va: u64,
     lookup: F,
@@ -1086,6 +1091,79 @@ where
         pd_index: idx1,
         pd_leaf_before,
     })
+}
+
+/// The single, persistent kernel page-table root (S09 #42 slice 2).
+///
+/// REVIEW #871 Risk 1: the "keep exactly one kernel root and always extend
+/// it" rule used to be doc-only. `KernelRoot` makes it a type invariant.
+/// [`KernelRoot::new`] seeds the root from the *firmware* `CR3` exactly once,
+/// and [`KernelRoot::extend`] is the only way to build a [`ShadowChain`]: it
+/// always builds on the current root, then advances the root to the new
+/// chain's PML4. There is no accessor that lets a caller set the root back to
+/// firmware, so the REVIEW #868 regression ("re-clone firmware, silently drop
+/// earlier splits") is unrepresentable rather than merely documented.
+///
+/// Load [`KernelRoot::root`] as `CR3` after extending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelRoot {
+    pml4_base: u64,
+}
+
+impl KernelRoot {
+    /// Seed the one kernel root from the firmware (pre-EBS) `CR3` base.
+    ///
+    /// Called once at bring-up. Alignment is validated when the root is used
+    /// by [`KernelRoot::extend`], not here.
+    #[must_use]
+    pub const fn new(firmware_cr3_base: u64) -> Self {
+        Self {
+            pml4_base: firmware_cr3_base,
+        }
+    }
+
+    /// The current kernel root's physical PML4 base (load this as `CR3`).
+    #[must_use]
+    pub const fn root(&self) -> u64 {
+        self.pml4_base
+    }
+
+    /// Extend the single kernel root with a new owned chain for `probe_va`.
+    ///
+    /// Builds on the *current* root (never firmware), so every earlier
+    /// retarget accumulates. On success the root advances to the new chain's
+    /// PML4 and the [`ShadowChain`] is returned for the caller to split or
+    /// roll back. Errors are [`build_shadow_chain`]'s (fail closed; the caller
+    /// owns and must discard the output frames on `Err`).
+    ///
+    /// Aliasing tripwire (REVIEW #871 Risk 2): the prior root frame must stay
+    /// live and must not be reused as an output frame, or the copy would read
+    /// a source it is corrupting. `debug_assert` fails loudly on host/debug
+    /// builds; full allocator-owned frame discipline is owed before the guest
+    /// `CR3` swap.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if `pml4.base` aliases the current root frame.
+    pub fn extend<'a, F>(
+        &mut self,
+        probe_va: u64,
+        lookup: F,
+        pml4: OwnedFrame<'_>,
+        pdpt: OwnedFrame<'_>,
+        pd: OwnedFrame<'_>,
+    ) -> Result<ShadowChain, WalkerError>
+    where
+        F: Fn(u64) -> Option<&'a [u64; 512]>,
+    {
+        debug_assert_ne!(
+            pml4.base, self.pml4_base,
+            "extend must not reuse the live root frame as an output frame"
+        );
+        let chain = build_shadow_chain(self.pml4_base, probe_va, lookup, pml4, pdpt, pd)?;
+        self.pml4_base = chain.pml4_base;
+        Ok(chain)
+    }
 }
 
 /// Synthetic permission-fault self-test for the guest `PERM` e2e line.
@@ -2980,5 +3058,117 @@ mod tests {
             walk_full(0xB000, va_a, lookup_all).unwrap(),
             walk_full(0x1000, va_a, lookup_all).unwrap()
         );
+    }
+
+    #[test]
+    fn kernel_root_extend_accumulates_ownership() {
+        // S09 #42 slice 2 (REVIEW #871 Risk 1): KernelRoot is the only way to
+        // build a shadow chain, so the root can only be *extended* — never
+        // re-seeded from firmware — and earlier retargets accumulate.
+        let va_a: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        let va_b: u64 = (6 << 39) | (7 << 30) | (8 << 21) | 0x200;
+        assert!(is_canonical(va_a) && is_canonical(va_b));
+        let a3 = page_table_index(va_a, 3).unwrap() as usize;
+        let a2 = page_table_index(va_a, 2).unwrap() as usize;
+        let a1 = page_table_index(va_a, 1).unwrap() as usize;
+        let b3 = page_table_index(va_b, 3).unwrap() as usize;
+        let b2 = page_table_index(va_b, 2).unwrap() as usize;
+        let b1 = page_table_index(va_b, 1).unwrap() as usize;
+
+        let mut pml4_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_a_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_a_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_b_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_b_fw = [0u64; TABLE_ENTRIES];
+        pml4_fw[a3] = encode_table_entry(0x2000, K_RW).unwrap();
+        pml4_fw[b3] = encode_table_entry(0x4000, K_RW).unwrap();
+        pdpt_a_fw[a2] = encode_table_entry(0x3000, K_RW).unwrap();
+        pdpt_b_fw[b2] = encode_table_entry(0x5000, K_RW).unwrap();
+        pd_a_fw[a1] = pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+        pd_b_fw[b1] = pte_encode(0x40_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+
+        let lookup_fw = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_a_fw),
+                0x3000 => Some(&pd_a_fw),
+                0x4000 => Some(&pdpt_b_fw),
+                0x5000 => Some(&pd_b_fw),
+                _ => None,
+            }
+        };
+
+        let mut root = KernelRoot::new(0x1000);
+        assert_eq!(root.root(), 0x1000, "seeded from firmware CR3 exactly once");
+
+        let mut pml4_a = [0u64; TABLE_ENTRIES];
+        let mut pdpt_a = [0u64; TABLE_ENTRIES];
+        let mut pd_a = [0u64; TABLE_ENTRIES];
+        let chain_a = root
+            .extend(
+                va_a,
+                lookup_fw,
+                OwnedFrame {
+                    base: 0x8000,
+                    table: &mut pml4_a,
+                },
+                OwnedFrame {
+                    base: 0x9000,
+                    table: &mut pdpt_a,
+                },
+                OwnedFrame {
+                    base: 0xA000,
+                    table: &mut pd_a,
+                },
+            )
+            .unwrap();
+        assert_eq!(root.root(), 0x8000, "root advances to chain A");
+        assert_eq!(chain_a.pml4_base, 0x8000);
+
+        let lookup_ab = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_a_fw),
+                0x3000 => Some(&pd_a_fw),
+                0x4000 => Some(&pdpt_b_fw),
+                0x5000 => Some(&pd_b_fw),
+                0x8000 => Some(&pml4_a),
+                0x9000 => Some(&pdpt_a),
+                0xA000 => Some(&pd_a),
+                _ => None,
+            }
+        };
+        let mut pml4_b = [0u64; TABLE_ENTRIES];
+        let mut pdpt_b = [0u64; TABLE_ENTRIES];
+        let mut pd_b = [0u64; TABLE_ENTRIES];
+        let chain_b = root
+            .extend(
+                va_b,
+                lookup_ab,
+                OwnedFrame {
+                    base: 0xB000,
+                    table: &mut pml4_b,
+                },
+                OwnedFrame {
+                    base: 0xC000,
+                    table: &mut pdpt_b,
+                },
+                OwnedFrame {
+                    base: 0xD000,
+                    table: &mut pd_b,
+                },
+            )
+            .unwrap();
+        assert_eq!(root.root(), 0xB000, "root advances to chain B");
+        assert_eq!(chain_b.pml4_base, 0xB000);
+
+        // extend() always rebuilds from the live root, so A's retarget
+        // survives instead of being reverted to firmware.
+        assert_eq!(pml4_b[a3], pml4_a[a3]);
+        assert_eq!(pte_decoded_phys(pml4_b[a3]), 0x9000);
+        assert_ne!(pte_decoded_phys(pml4_b[a3]), 0x2000);
+        // B's own path is newly owned.
+        assert_eq!(pte_decoded_phys(pml4_b[b3]), 0xC000);
+        assert_eq!(pte_decoded_phys(pdpt_b[b2]), 0xD000);
     }
 }
