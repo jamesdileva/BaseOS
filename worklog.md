@@ -6212,3 +6212,53 @@ Format per entry (per `implementation-guide.md` §31):
   three output frames (not six), matching the three `alloc` calls, and the
   owned-root scope note above prevents overreading "retire RO firmware PT
   deps". Remaining S09: #36 RMBZ reserved-class audit. #42 CLOSED.
+
+## S09 slice2ds -- full RMBZ reserved-class audit (board #36, REVIEW #767)
+
+- **Decision:** Close #36 as one audit slice: `page_table::ReservedMode`
+  carries the live `MAXPHYADDR` / `EFER.NXE` / `CR4.PKE` pins, and
+  `pte_reserved_violation` now checks all three REVIEW #767 classes --
+  `PS` at L0/L3, address bits `51:MAXPHYADDR` (`mbz-high`), and the
+  protection-key field `62:59` while `CR4.PKE=0` -- alongside NX-disabled
+  bit 63. `max_phyaddr_from_cpuid` decodes `CPUID.8000_0008H` (zero => 36,
+  clamp to 52), `cpu::cr4_pke_enabled` pins CR4 bit 22, and the guest
+  `probe_rmbz` feeds live pins into the counter. `rmbz_class_selftest`
+  feeds one synthetic violating PTE per class and its `== 3` result folds
+  into `RMBZ ok=`, so dropping a class fails the existing e2e gate. The
+  try-store decode guard now applies the same audit (`pte_reserved_violation`
+  on the raw leaf), closing the REVIEW #765 residual-1 "passes the guard by
+  construction" gap. `RMBZ` line gains `mpa=` / `pke=` / `class=n/3`
+  diagnostics (existing regex tolerates the extra fields).
+- **Why:** #767 named PS-at-L0, MBZ-high and PK as classes the old
+  mode-independent helper intentionally skipped, so the live audit could
+  report `ok=1` while a reserved leaf was present. The CPUID/CR4 pins turn
+  the audit from a prose caveat into a live decision; the class self-test
+  makes a regression fail loud in QEMU, not just in code review.
+- **Alternatives:** keep the audit mode-independent and document the gap
+  (rejected: #36 is exactly that gap); require only host tests without
+  guest wiring (rejected: live pins would stay unproven and `RMBZ` would
+  still ignore the classes); gate `class=3/3` with a new regex (rejected:
+  folding into `ok` reuses the existing `ok=1` gate and needs no script
+  change); leave the try-store guard documented (rejected: #767 named it
+  and the raw walk was already available).
+- **Expected:** workspace 341 passed / 1 ignored (kernel 241 + boot-uefi
+  69 + 21 + 4 + 4 + 2); fmt clean; host and UEFI-target clippy clean; gates
+  97/97; QEMU PASS with `RMBZ ok=1 ... viol=0 mpa=<live> pke=<live>
+  class=3/3`.
+- **Measured (2026-10-18, Win11):** workspace 341 passed, 1 ignored
+  (21 boot-info + 69 boot-uefi + 241 kernel + 4 + 4 + 2); `cargo fmt
+  --check` clean; `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi --
+  -D warnings` clean; gates 97/97; `boot-uefi.ps1` UEFI BOOT PASS exit 0,
+  guest 231424 bytes, serial 3008 bytes with
+  `RMBZ ok=1 nxen=1 walks=2/2 viol=0 mpa=40 pke=0 class=3/3`.
+- **Final:** #36 CLOSED. Reserved classes now targeted by named tests:
+  `pte_reserved_violation_pins_ps_mbz_high_pk_and_nx` (all classes),
+  `rmbz_class_selftest_covers_all_three_classes` (live `ok` fold),
+  `max_phyaddr_cpuid_decode_zero_is_36_and_clamps`, plus
+  `trystore_rip_guard_refuses_reserved_bit_leaf` (NX+PK through the decode
+  guard). Cheapest disconfirm: remove any class arm and the class test
+  plus the QEMU `class=3/3` / `ok=1` gate go red. Remaining S09: #753
+  re-enable + CPL3 live-#PF follow-ups (#790-#794), true NMI/MCE injection,
+  identity-pin enforcement.
+

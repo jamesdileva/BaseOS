@@ -36,8 +36,8 @@
 
 use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
 use baseos_kernel::cpu::{
-    cr3_pml4_base, cr4_la57_enabled, efer_nxe_enabled, read_cr3, read_cr4, read_efer, write_cr3,
-    IrqGuard,
+    cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
+    read_efer, write_cr3, IrqGuard,
 };
 #[cfg(not(test))]
 use baseos_kernel::cpu::{
@@ -51,10 +51,11 @@ use baseos_kernel::frame_alloc::FrameAllocator;
 use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 use baseos_kernel::page_table::{
-    guard_selftest, page_table_index, perm_selftest, rmbz_audit_ok, rmbz_count_violations,
+    guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
+    pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
     split_2m_leaf_fill, table_base_in_boot_map, user_isolation_selftest, walk_full,
-    walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, WalkerError, PAGE_OFFSET_MASK,
-    PTE_ADDR_MASK, PTE_PS_BIT,
+    walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, ReservedMode, WalkerError,
+    PAGE_OFFSET_MASK, PTE_ADDR_MASK, PTE_PS_BIT, RMBZ_CLASS_COUNT,
 };
 use baseos_kernel::sched::{Scheduler, QUANTUM_TICKS};
 use baseos_kernel::thread::check_jump_entry;
@@ -991,23 +992,30 @@ unsafe fn probe_live_flags_for(info: &BootInfo, probe_virt: u64) -> (bool, u64, 
 }
 
 /// Emit the one-line `RMBZ` diagnostic after the `PERMAUDIT2` line:
-/// `RMBZ ok=<0|1> nxen=<0|1> walks=<ok>/<total> viol=<n>` — live
-/// reserved/MBZ audit (#139 note 1): `ok` is 1 only when every probe walk
-/// succeeded (walk failures are reported via `walks`, never a silent
-/// zero); `nxen` is the live `EFER.NXE` pin; `viol` counts leaves where
+/// `RMBZ ok=<0|1> nxen=<0|1> walks=<ok>/<total> viol=<n> mpa=<n>
+/// pke=<0|1> class=<n>/3` — live reserved/MBZ audit (#139 note 1,
+/// S09 #31d / #36): `ok` is 1 only when every probe walk succeeded (walk
+/// failures are reported via `walks`, never a silent zero), `viol == 0`,
+/// and the three reserved classes' boot-time self-test fired; `nxen` is the
+/// live `EFER.NXE` pin; `mpa` is the live CPUID `MAXPHYADDR`; `pke` is the
+/// live `CR4.PKE`; `class` counts the PS-at-L0 / MBZ-high / PK self-test
+/// classes. `viol` counts leaves where
 /// [`pte_reserved_violation`](baseos_kernel::page_table::pte_reserved_violation)
-/// fires (PS at level 3/0, NX-bit while `NXE=0`).
-/// Reporting-only this slice (no policy gate): the first job is to
+/// fires.
 /// Fail-closed since slice 36 (viol-enforcement policy): `ok` is driven
 /// by [`rmbz_audit_ok`](baseos_kernel::page_table::rmbz_audit_ok), so any
 /// `viol > 0` forces `ok=0`. Hard-required by `boot-uefi.ps1`
 /// (`RMBZ ok=1` with same-line `viol=0`, mirroring the GUARD gate).
+#[allow(clippy::too_many_arguments)]
 fn write_rmbz_line<E>(
     ok: bool,
     nx_enabled: bool,
     walks_ok: usize,
     walks_total: usize,
     violations: usize,
+    max_phyaddr: u8,
+    pk_enabled: bool,
+    classes: usize,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     write_str(emit, "RMBZ ok=")?;
@@ -1020,27 +1028,59 @@ fn write_rmbz_line<E>(
     write_u64_dec(emit, walks_total as u64)?;
     write_str(emit, " viol=")?;
     write_u64_dec(emit, violations as u64)?;
+    write_str(emit, " mpa=")?;
+    write_u64_dec(emit, u64::from(max_phyaddr))?;
+    write_str(emit, " pke=")?;
+    write_u64_dec(emit, u64::from(pk_enabled))?;
+    write_str(emit, " class=")?;
+    write_u64_dec(emit, classes as u64)?;
+    write_str(emit, "/")?;
+    write_u64_dec(emit, RMBZ_CLASS_COUNT as u64)?;
     write_str(emit, "\n")
 }
 
+/// Live `CPUID.8000_0008H EAX[7:0]` (`MAXPHYADDR`), 36-bit architectural
+/// fallback when the extended leaf is absent. Ring-0 `cpuid` is always
+/// available on x86-64.
+fn cpuid_max_phyaddr() -> u8 {
+    const EXT_MAX: u32 = 0x8000_0000;
+    const EXT_ADDR: u32 = 0x8000_0008;
+    // `cpuid` is unconditionally available at CPL0 on x86-64.
+    let max_leaf = core::arch::x86_64::__cpuid(EXT_MAX).eax;
+    if max_leaf < EXT_ADDR {
+        return max_phyaddr_from_cpuid(0);
+    }
+    // Same contract; leaf is within the reported extended maximum.
+    let eax = core::arch::x86_64::__cpuid(EXT_ADDR).eax;
+    max_phyaddr_from_cpuid(eax)
+}
+
 /// Probe live reserved/MBZ violations post-`ExitBootServices`: read the
-/// live `EFER.NXE` pin, walk both audit probes (framebuffer base when GOP
-/// filled it, else low `0x1000`, plus low-RAM `0x1000` — deduplicated when
-/// equal) through [`walk_full_leaf_raw`] with the identity-map lookup,
-/// and count [`rmbz_count_violations`](baseos_kernel::page_table::rmbz_count_violations)
+/// live `MAXPHYADDR` / `EFER.NXE` / `CR4.PKE` mode pins, walk both audit
+/// probes (framebuffer base when GOP filled it, else low `0x1000`, plus
+/// low-RAM `0x1000` — deduplicated when equal) through
+/// [`walk_full_leaf_raw`] with the identity-map lookup, and count
+/// [`rmbz_count_violations`](baseos_kernel::page_table::rmbz_count_violations)
 /// over the successfully walked leaves.
 ///
-/// Returns `(ok, nx_enabled, walks_ok, walks_total, violations)`: `ok` is
-/// [`rmbz_audit_ok`] (walks complete AND `viol == 0`); walk failures
-/// contribute no leaf (the counter rule), so a failed walk lowers `ok`
-/// via `walks` instead of masking `viol` to 0, and any violation lowers
-/// `ok` fail-closed. Never panics.
+/// Returns `(ok, nx_enabled, walks_ok, walks_total, violations, max_phyaddr,
+/// pk_enabled, classes)`: `ok` is [`rmbz_audit_ok`] (walks complete AND
+/// `viol == 0`) AND the [`rmbz_class_selftest`] covers all three reserved
+/// classes; walk failures contribute no leaf (the counter rule), so a failed
+/// walk lowers `ok` via `walks` instead of masking `viol` to 0, and any
+/// violation lowers `ok` fail-closed. Never panics.
 ///
 /// # Safety
-/// Post-EBS only, on the boot thread: reads `CR3`/`EFER` and dereferences
-/// firmware page tables through [`phys_to_table_ptr`] (identity-mapped).
-unsafe fn probe_rmbz(info: &BootInfo) -> (bool, bool, usize, usize, usize) {
-    let nx_enabled = efer_nxe_enabled(read_efer());
+/// Post-EBS only, on the boot thread: reads `CR3`/`EFER`/`CR4`/CPUID and
+/// dereferences firmware page tables through [`phys_to_table_ptr`]
+/// (identity-mapped).
+#[allow(clippy::type_complexity)]
+unsafe fn probe_rmbz(info: &BootInfo) -> (bool, bool, usize, usize, usize, u8, bool, usize) {
+    let mode = ReservedMode::new(
+        cpuid_max_phyaddr(),
+        efer_nxe_enabled(read_efer()),
+        cr4_pke_enabled(read_cr4()),
+    );
     let fb_probe = info.framebuffer_opt().map(|fb| fb.base).unwrap_or(0x1000);
     let probes: [u64; 2] = [fb_probe, 0x1000];
     let total = if fb_probe == 0x1000 { 1 } else { 2 };
@@ -1059,13 +1099,17 @@ unsafe fn probe_rmbz(info: &BootInfo) -> (bool, bool, usize, usize, usize) {
         }
         i += 1;
     }
-    let violations = rmbz_count_violations(&leaves[..leaf_count], nx_enabled);
+    let violations = rmbz_count_violations(&leaves[..leaf_count], mode);
+    let classes = rmbz_class_selftest();
     (
-        rmbz_audit_ok(ok_count, total, violations),
-        nx_enabled,
+        rmbz_audit_ok(ok_count, total, violations) && classes == RMBZ_CLASS_COUNT,
+        mode.nx_enabled,
         ok_count,
         total,
         violations,
+        mode.max_phyaddr,
+        mode.pk_enabled,
+        classes,
     )
 }
 
@@ -1639,13 +1683,13 @@ fn trystore_rip_ok(bytes: [u8; 3]) -> bool {
 /// two pages. Live fault RIPs are kernel `.text`, far from the wrap, so
 /// this only affects a corrupted `r12`.
 ///
-/// Necessary-not-sufficient (REVIEW #765 residual 1, pinned by
-/// `trystore_rip_guard_passes_reserved_bit_leaf`): the walker checks
-/// canonical + `PRESENT` (+ table presence), NOT reserved-bit / PK
-/// violations — a present-but-reserved code leaf passes this guard and
-/// would still `#PF` on the volatile read. Unlikely for live code pages
-/// (`NXE=1`), so the guard stays as-is; the gap is documented, not closed.
-fn trystore_rip_walk_ok<'a, F>(pml4_base: u64, rip: u64, lookup: F) -> bool
+/// Reserved-class closure (S09 #31d / #36, closes the REVIEW #765 residual
+/// 1 gap): the guard now walks the raw leaf and applies
+/// [`pte_reserved_violation`] with the live `mode` pins, so a
+/// present-but-reserved / PK-dirty code leaf fails to `rok=0` instead of
+/// passing the guard and then `#PF`ing on the volatile read. `mode` carries
+/// the live MAXPHYADDR / NXE / PKE pins.
+fn trystore_rip_walk_ok<'a, F>(pml4_base: u64, rip: u64, mode: ReservedMode, lookup: F) -> bool
 where
     F: Fn(u64) -> Option<&'a [u64; 512]> + Copy,
 {
@@ -1655,8 +1699,16 @@ where
     let Some(tail) = rip.checked_add(2) else {
         return false;
     };
-    walk_full_leaf_flags(pml4_base, rip, lookup).is_ok()
-        && walk_full_leaf_flags(pml4_base, tail, lookup).is_ok()
+    let Ok((_phys, raw, level)) = walk_full_leaf_raw(pml4_base, rip, lookup) else {
+        return false;
+    };
+    if pte_reserved_violation(raw, level, mode) {
+        return false;
+    }
+    let Ok((_phys, raw, level)) = walk_full_leaf_raw(pml4_base, tail, lookup) else {
+        return false;
+    };
+    !pte_reserved_violation(raw, level, mode)
 }
 
 /// Pure IDT gate encoder for the try-store catch stub: present DPL0
@@ -1816,6 +1868,11 @@ unsafe fn try_store_probe(info: &BootInfo, alloc: &mut FrameAllocator) -> TrySto
         // A surprise not-present on either VA fails closed here (frame freed,
         // sentinels) instead of triple-faulting outside the catcher.
         let cr3base = cr3_pml4_base(read_cr3());
+        let mode = ReservedMode::new(
+            cpuid_max_phyaddr(),
+            efer_nxe_enabled(read_efer()),
+            cr4_pke_enabled(read_cr4()),
+        );
         let low_present =
             walk_full_leaf_flags(cr3base, frame, |base| phys_to_table_ptr(info, base)).is_ok();
         let high_present =
@@ -1916,7 +1973,7 @@ unsafe fn try_store_probe(info: &BootInfo, alloc: &mut FrameAllocator) -> TrySto
         // corrupted `r12` must fail to `rok=0`, never `#PF` outside the
         // catcher). `cr3base`/`info` are the pre-window live values.
         let low_decode_ok = if low_fault {
-            if !trystore_rip_walk_ok(cr3base, low_rip, |base| phys_to_table_ptr(info, base)) {
+            if !trystore_rip_walk_ok(cr3base, low_rip, mode, |base| phys_to_table_ptr(info, base)) {
                 false
             } else if let (Some(b1_rip), Some(b2_rip)) =
                 (low_rip.checked_add(1), low_rip.checked_add(2))
@@ -1934,8 +1991,9 @@ unsafe fn try_store_probe(info: &BootInfo, alloc: &mut FrameAllocator) -> TrySto
             low_rip == 0
         };
         let high_decode_ok = if high_fault
-            && trystore_rip_walk_ok(cr3base, high_rip, |base| phys_to_table_ptr(info, base))
-        {
+            && trystore_rip_walk_ok(cr3base, high_rip, mode, |base| {
+                phys_to_table_ptr(info, base)
+            }) {
             if let (Some(b1_rip), Some(b2_rip)) = (high_rip.checked_add(1), high_rip.checked_add(2))
             {
                 let b0 = core::ptr::read_volatile(high_rip as *const u8);
@@ -4703,14 +4761,25 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // S04 slice 34 (#139 note 1): live reserved/MBZ audit over the
             // same two probes via the raw-leaf walker with the live
             // EFER.NXE pin — fail-closed since slice 36 (viol > 0 => ok=0).
-            let (rmbz_ok, rmbz_nxen, rmbz_walks_ok, rmbz_walks_total, rmbz_viol) =
-                probe_rmbz(&info);
+            let (
+                rmbz_ok,
+                rmbz_nxen,
+                rmbz_walks_ok,
+                rmbz_walks_total,
+                rmbz_viol,
+                rmbz_mpa,
+                rmbz_pke,
+                rmbz_class,
+            ) = probe_rmbz(&info);
             write_rmbz_line::<Infallible>(
                 rmbz_ok,
                 rmbz_nxen,
                 rmbz_walks_ok,
                 rmbz_walks_total,
                 rmbz_viol,
+                rmbz_mpa,
+                rmbz_pke,
+                rmbz_class,
                 &mut emit,
             )
             .unwrap();
@@ -5282,31 +5351,51 @@ mod tests {
         assert!(line.contains(" w=1"));
     }
 
-    /// S04 slice 34 (#139 note 1): `RMBZ` line shape — ok carries
-    /// walks/total plus the live NXE pin and violation count; failure
-    /// carries walks shortfall (never a silent viol=0 mask), and the e2e
-    /// hard-require substring (`RMBZ ok=1`) is byte-identical.
+    /// S04 slice 34 (#139 note 1) + S09 #31d / #36: `RMBZ` line shape —
+    /// ok carries walks/total, the live NXE/MAXPHYADDR/PKE pins, violation
+    /// count and the three-class self-test; failure carries walks shortfall
+    /// (never a silent viol=0 mask), and the e2e hard-require substring
+    /// (`RMBZ ok=1`) is byte-identical.
     #[test]
     fn write_rmbz_line_embeds_nxen_walks_viol() {
         let mut text = Vec::new();
-        write_rmbz_line::<core::convert::Infallible>(true, true, 2, 2, 0, &mut |b| {
+        write_rmbz_line::<core::convert::Infallible>(true, true, 2, 2, 0, 36, false, 3, &mut |b| {
             text.push(b);
             Ok(())
         })
         .unwrap();
         let line = core::str::from_utf8(&text).unwrap();
-        assert_eq!(line, "RMBZ ok=1 nxen=1 walks=2/2 viol=0\n");
+        assert_eq!(
+            line,
+            "RMBZ ok=1 nxen=1 walks=2/2 viol=0 mpa=36 pke=0 class=3/3\n"
+        );
         assert!(line.contains("RMBZ ok=1"));
         assert!(line.contains(" viol=0"));
+        assert!(line.contains(" mpa=36"));
+        assert!(line.contains(" pke=0"));
+        assert!(line.contains(" class=3/3"));
 
         let mut text = Vec::new();
-        write_rmbz_line::<core::convert::Infallible>(false, false, 1, 2, 1, &mut |b| {
-            text.push(b);
-            Ok(())
-        })
+        write_rmbz_line::<core::convert::Infallible>(
+            false,
+            false,
+            1,
+            2,
+            1,
+            52,
+            true,
+            2,
+            &mut |b| {
+                text.push(b);
+                Ok(())
+            },
+        )
         .unwrap();
         let line = core::str::from_utf8(&text).unwrap();
-        assert_eq!(line, "RMBZ ok=0 nxen=0 walks=1/2 viol=1\n");
+        assert_eq!(
+            line,
+            "RMBZ ok=0 nxen=0 walks=1/2 viol=1 mpa=52 pke=1 class=2/3\n"
+        );
     }
 
     /// agent-b #5 nit, GOP half: structural GOP failures (null protocol,
@@ -7003,19 +7092,50 @@ mod tests {
         // Mapped nonzero RIP (whole 3-byte window inside page 0) passes.
         // Note VA page 0 is mapped here, but RIP 0 still refuses (null
         // check runs before the walk — address 0 is never read).
-        assert!(trystore_rip_walk_ok(0x1000, 0x100, &lookup));
-        assert!(trystore_rip_walk_ok(0x1000, 0xFFD, &lookup));
+        assert!(trystore_rip_walk_ok(
+            0x1000,
+            0x100,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
+        assert!(trystore_rip_walk_ok(
+            0x1000,
+            0xFFD,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
         // Null RIP refuses even though page 0 is mapped (no read of addr 0).
-        assert!(!trystore_rip_walk_ok(0x1000, 0x0, |_| None));
-        assert!(!trystore_rip_walk_ok(0x1000, 0, &lookup));
+        assert!(!trystore_rip_walk_ok(
+            0x1000,
+            0x0,
+            ReservedMode::PERMISSIVE,
+            |_| None
+        ));
+        assert!(!trystore_rip_walk_ok(
+            0x1000,
+            0,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
         // Unmapped VA refuses (lookup miss / cleared PRESENT at PML4[1]).
-        assert!(!trystore_rip_walk_ok(0x1000, 0x4000_0000, &lookup));
+        assert!(!trystore_rip_walk_ok(
+            0x1000,
+            0x4000_0000,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
         // Page-boundary straddle refuses: 0xFFF + 2 lands in unmapped page 1.
-        assert!(!trystore_rip_walk_ok(0x1000, 0xFFF, &lookup));
+        assert!(!trystore_rip_walk_ok(
+            0x1000,
+            0xFFF,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
         // Non-canonical VA refuses.
         assert!(!trystore_rip_walk_ok(
             0x1000,
             0x0000_8000_0000_0000,
+            ReservedMode::PERMISSIVE,
             &lookup
         ));
     }
@@ -7051,32 +7171,36 @@ mod tests {
             }
         };
         // Whole window inside the top page passes (no wrap).
-        assert!(trystore_rip_walk_ok(0x1000, 0xffff_ffff_ffff_fffd, &lookup));
+        assert!(trystore_rip_walk_ok(
+            0x1000,
+            0xffff_ffff_ffff_fffd,
+            ReservedMode::PERMISSIVE,
+            &lookup
+        ));
         // Wrap past u64::MAX refuses even though the saturated tail
         // (same top page) is mapped — the guest would read page 0.
         assert!(!trystore_rip_walk_ok(
             0x1000,
             0xffff_ffff_ffff_fffe,
+            ReservedMode::PERMISSIVE,
             &lookup
         ));
         assert!(!trystore_rip_walk_ok(
             0x1000,
             0xffff_ffff_ffff_ffff,
+            ReservedMode::PERMISSIVE,
             &lookup
         ));
     }
 
     #[test]
-    fn trystore_rip_guard_passes_reserved_bit_leaf() {
-        // S09 slice2bs (#30, REVIEW #765 residual 1): the decode guard is
-        // necessary-not-sufficient. A PRESENT leaf carrying a reserved-bit
-        // violation (here `NO_EXEC` with `NXE=0`) still passes
-        // `trystore_rip_walk_ok` — the walker checks canonical + PRESENT +
-        // table presence only — while the CPU would `#PF` (RSVD) on the
-        // volatile read. Live code pages run with `NXE=1`, so this stays a
-        // documented gap, not a blocker.
+    fn trystore_rip_guard_refuses_reserved_bit_leaf() {
+        // S09 #31d / #36 (closes REVIEW #765 residual 1): the decode guard
+        // now applies the reserved audit with live mode pins. A PRESENT leaf
+        // carrying `NO_EXEC` with `NXE=0` (or PK bits with `PKE=0`) fails to
+        // `rok=0` instead of passing the guard and then `#PF`ing (RSVD) on
+        // the volatile read.
         use baseos_kernel::page_table::pte_encode;
-        use baseos_kernel::page_table::pte_reserved_violation;
         use baseos_kernel::page_table::walk_full_leaf_raw;
         use baseos_kernel::page_table::PageFlags;
         let flags = PageFlags::PRESENT
@@ -7089,7 +7213,8 @@ mod tests {
         pml4[0] = pte_encode(0x2000, flags);
         pdpt[0] = pte_encode(0x3000, flags);
         pd[0] = pte_encode(0x4000, flags);
-        pt[0] = pte_encode(0x5000, flags);
+        // Plant both reserved-class bits: NX (63) and PK bit 59.
+        pt[0] = pte_encode(0x5000, flags) | (1 << 59);
         let lookup = |base: u64| -> Option<&[u64; 512]> {
             match base {
                 0x1000 => Some(unsafe { &*(&pml4 as *const [u64; 512]) }),
@@ -7099,13 +7224,23 @@ mod tests {
                 _ => None,
             }
         };
-        // Guard passes: leaf is present and canonical.
-        assert!(trystore_rip_walk_ok(0x1000, 0x100, lookup));
-        // Same leaf is a reserved violation exactly when NXE=0.
+        // Permissive mode passes: leaf is present and canonical.
+        assert!(trystore_rip_walk_ok(
+            0x1000,
+            0x100,
+            ReservedMode::PERMISSIVE,
+            lookup
+        ));
         let (_phys, raw, level) = walk_full_leaf_raw(0x1000, 0x100, lookup).unwrap();
         assert_eq!(level, 0);
-        assert!(pte_reserved_violation(raw, level, false));
-        assert!(!pte_reserved_violation(raw, level, true));
+        // NX class: violation exactly when NXE=0, guard refuses.
+        let nx_off = ReservedMode::new(52, false, true);
+        assert!(pte_reserved_violation(raw, level, nx_off));
+        assert!(!trystore_rip_walk_ok(0x1000, 0x100, nx_off, lookup));
+        // PK class: violation exactly when PKE=0, guard refuses.
+        let pke_off = ReservedMode::new(52, true, false);
+        assert!(pte_reserved_violation(raw, level, pke_off));
+        assert!(!trystore_rip_walk_ok(0x1000, 0x100, pke_off, lookup));
     }
 
     #[test]

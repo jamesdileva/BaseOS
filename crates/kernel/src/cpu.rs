@@ -418,8 +418,9 @@ pub(crate) const fn user_entry_fully_valid(
 /// remainder, REVIEW #660 risk 3): `nxe_enabled` is the live
 /// `EFER.NXE` bit (`efer_nxe_enabled(read_efer())` in the future stub).
 /// When enabled, same as [`user_stack_perms_valid`] (PRESENT+USER+WRITABLE+
-/// NO_EXEC). When disabled, bit 63 is MBZ (`pte_reserved_violation` with
-/// `nx_enabled=false`), so a NO_EXEC PTE is a reserved violation and must
+/// NO_EXEC). When disabled, bit 63 is MBZ (the RMBZ
+/// [`pte_reserved_violation`](super::page_table::pte_reserved_violation)
+/// audit with `nx_enabled=false`), so a NO_EXEC PTE is a reserved violation and must
 /// refuse — the gate demands PRESENT+USER+WRITABLE with NO_EXEC *clear*
 /// (degraded accept: HW cannot enforce NX; the future stub must still
 /// refuse CPL3 entry when NXE=0 — see [`user_entry_fully_valid_pages`]
@@ -1482,6 +1483,19 @@ pub const CR4_LA57_BIT: u64 = 1 << 12;
 #[must_use]
 pub const fn cr4_la57_enabled(cr4: u64) -> bool {
     cr4 & CR4_LA57_BIT != 0
+}
+
+/// `PKE` (protection-key enable) bit in `CR4` (bit 22).
+pub const CR4_PKE_BIT: u64 = 1 << 22;
+
+/// True when `CR4.PKE` is set in a raw `CR4` value read via `mov {}, cr4`.
+///
+/// Pure / `const`-compatible so host tests and the guest share the exact
+/// decode rule (S09 #31d / #36: with PKE clear the PTE protection-key field
+/// 62:59 is MBZ for the RMBZ reserved-class audit).
+#[must_use]
+pub const fn cr4_pke_enabled(cr4: u64) -> bool {
+    cr4 & CR4_PKE_BIT != 0
 }
 
 /// Read the live `CR4` on the boot CPU (S09 slice2bl, #30).
@@ -3309,6 +3323,16 @@ mod tests {
         assert!(cr4_la57_enabled(u64::MAX));
         assert!(!cr4_la57_enabled(0));
         assert!(!cr4_la57_enabled(!CR4_LA57_BIT));
+    }
+
+    #[test]
+    fn cr4_pke_decode_pins_bit22() {
+        // S09 #31d / #36: the RMBZ PK class is MBZ while CR4.PKE=0.
+        assert_eq!(CR4_PKE_BIT, 1 << 22);
+        assert!(cr4_pke_enabled(CR4_PKE_BIT));
+        assert!(cr4_pke_enabled(u64::MAX));
+        assert!(!cr4_pke_enabled(0));
+        assert!(!cr4_pke_enabled(!CR4_PKE_BIT));
     }
 
     #[test]

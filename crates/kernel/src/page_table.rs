@@ -452,21 +452,59 @@ pub const fn cr3_decode(cr3: u64) -> u64 {
     cr3 & PTE_ADDR_MASK
 }
 
-/// Mode-independent reserved/MBZ audit for one raw PTE (#139 note 1, slice 31).
+/// Mode pins for the full reserved/MBZ audit (S09 #31d / #36, #139 note 1).
 ///
-/// Returns true when `pte` carries a reserved bit that faults independent of
-/// `MAXPHYADDR`/PK/PAT mode pins: `PS` (bit 7) at PML4 (level 3) or PT
-/// (level 0), or `NO_EXEC` (bit 63) while `nx_enabled` is false (EFER.NXE=0
-/// makes bit 63 MBZ). `level > 3` counts as a violation (no such paging
-/// level). A cleared-`PRESENT` entry never counts: hardware ignores reserved
-/// bits on not-present entries.
+/// `max_phyaddr` is the CPUID-reported physical-address width (address bits
+/// at or above it are MBZ); `nx_enabled` is `EFER.NXE` (bit 63 is MBZ while
+/// clear); `pk_enabled` is `CR4.PKE` (the protection-key field 62:59 is MBZ
+/// while clear, matching the documented PK reserved class per REVIEW #767).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedMode {
+    /// CPUID `MAXPHYADDR` in bits (e.g. 36/39/52).
+    pub max_phyaddr: u8,
+    /// `EFER.NXE`.
+    pub nx_enabled: bool,
+    /// `CR4.PKE`.
+    pub pk_enabled: bool,
+}
+
+impl ReservedMode {
+    /// Build a mode from live pins.
+    #[must_use]
+    pub const fn new(max_phyaddr: u8, nx_enabled: bool, pk_enabled: bool) -> Self {
+        Self {
+            max_phyaddr,
+            nx_enabled,
+            pk_enabled,
+        }
+    }
+
+    /// No reserved check can fire (used by host fixtures that exercise
+    /// address/permission behaviour only): all 52 address bits allowed,
+    /// NX and PK enabled.
+    pub const PERMISSIVE: Self = Self::new(52, true, true);
+}
+
+/// Protection-key field (bits 62:59) in a leaf PTE.
+pub const PTE_PK_MASK: u64 = 0xF << 59;
+/// Widest physical-address field the 4-level PTE format can carry.
+pub const MAX_PHYADDR_LIMIT: u8 = 52;
+
+/// Full reserved/MBZ audit for one raw PTE (S09 #31d, #139 note 1).
 ///
-/// Out of scope (still need CPUID `MAXPHYADDR` + CR4/EFER mode pins before
-/// the guest can enforce them): address-size bits above the physical limit,
-/// protection-key bits, large-page PAT/MBZ combos, `CR3` low-12 controls.
-/// The guest `RMBZ` line (future slice) will call this per leaf walked.
+/// Returns true when `pte` carries a reserved bit that faults:
+/// `PS` (bit 7) at PML4 (level 3) or PT (level 0); `NO_EXEC` (bit 63) while
+/// `mode.nx_enabled` is false (EFER.NXE=0 makes bit 63 MBZ); any physical
+/// address bit at or above `mode.max_phyaddr` (bits 51:MAXPHYADDR are MBZ);
+/// or any protection-key bit (62:59) while `mode.pk_enabled` is false.
+/// `level > 3` counts as a violation (no such paging level). A
+/// cleared-`PRESENT` entry never counts: hardware ignores reserved bits on
+/// not-present entries.
+///
+/// Out of scope: `CR3` low-12 controls and large-page PAT/MBZ combos (walk
+/// structures already reject `PS` at 3/0; PAT is a valid large-page bit).
 #[must_use]
-pub const fn pte_reserved_violation(pte: u64, level: u8, nx_enabled: bool) -> bool {
+pub const fn pte_reserved_violation(pte: u64, level: u8, mode: ReservedMode) -> bool {
     if level > 3 {
         return true;
     }
@@ -476,10 +514,36 @@ pub const fn pte_reserved_violation(pte: u64, level: u8, nx_enabled: bool) -> bo
     if pte & PTE_PS_BIT != 0 && (level == 3 || level == 0) {
         return true;
     }
-    if !nx_enabled && pte & (1 << 63) != 0 {
+    if !mode.nx_enabled && pte & (1 << 63) != 0 {
         return true;
     }
+    if !mode.pk_enabled && pte & PTE_PK_MASK != 0 {
+        return true;
+    }
+    if mode.max_phyaddr < MAX_PHYADDR_LIMIT {
+        let allowed = (1u64 << mode.max_phyaddr) - 1;
+        if pte & PTE_ADDR_MASK & !allowed != 0 {
+            return true;
+        }
+    }
     false
+}
+
+/// Decode CPUID `8000_0008H` `EAX[7:0]` into `MAXPHYADDR`.
+///
+/// The architectural encoding is 36 bits when the field reads zero; values
+/// above the 4-level PTE field clamp to [`MAX_PHYADDR_LIMIT`] so the audit
+/// never ignores address bits the hardware can represent.
+#[must_use]
+pub const fn max_phyaddr_from_cpuid(eax: u32) -> u8 {
+    let bits = (eax & 0xff) as u8;
+    if bits == 0 {
+        36
+    } else if bits > MAX_PHYADDR_LIMIT {
+        MAX_PHYADDR_LIMIT
+    } else {
+        bits
+    }
 }
 
 /// True when `virt` is canonical: bits 48..=63 sign-extend bit 47
@@ -865,23 +929,40 @@ pub const fn efer_nxe_enabled(efer: u64) -> bool {
 /// (#139 note 1, guest `RMBZ` audit shape).
 ///
 /// `leaves` holds one `(raw_pte, level)` per successfully walked probe
-/// (see [`walk_full_leaf_raw`]); `nx_enabled` is the live `EFER.NXE` pin.
-/// Returns the number of entries where [`pte_reserved_violation`] is true.
-/// Pure / `const`-compatible so host tests and the guest share the exact
-/// counting rule; walk failures contribute no leaf (the guest reports the
-/// walk `ok` separately, never a silent zero).
+/// (see [`walk_full_leaf_raw`]); `mode` carries the live `MAXPHYADDR`,
+/// `EFER.NXE` and `CR4.PKE` pins. Returns the number of entries where
+/// [`pte_reserved_violation`] is true. Pure / `const`-compatible so host
+/// tests and the guest share the exact counting rule; walk failures
+/// contribute no leaf (the guest reports the walk `ok` separately, never a
+/// silent zero).
 #[must_use]
-pub const fn rmbz_count_violations(leaves: &[(u64, u8)], nx_enabled: bool) -> usize {
+pub const fn rmbz_count_violations(leaves: &[(u64, u8)], mode: ReservedMode) -> usize {
     let mut n = 0usize;
     let mut i = 0usize;
     while i < leaves.len() {
         let (pte, level) = leaves[i];
-        if pte_reserved_violation(pte, level, nx_enabled) {
+        if pte_reserved_violation(pte, level, mode) {
             n += 1;
         }
         i += 1;
     }
     n
+}
+
+/// Number of reserved classes the RMBZ audit claims to cover.
+pub const RMBZ_CLASS_COUNT: usize = 3;
+
+/// Boot-time self-test of the three reserved classes (#36): feed one
+/// synthetic violating PTE per class through [`pte_reserved_violation`] and
+/// return how many fire. The guest folds `== RMBZ_CLASS_COUNT` into
+/// `RMBZ ok=`, so a regression that drops PS-at-L0, MBZ-high or PK detection
+/// fails the live `RMBZ ok=1` gate instead of passing silently.
+#[must_use]
+pub const fn rmbz_class_selftest() -> usize {
+    let ps = pte_reserved_violation(1 | PTE_PS_BIT, 0, ReservedMode::new(52, true, true)) as usize;
+    let high = pte_reserved_violation(1 | (1 << 51), 0, ReservedMode::new(36, true, true)) as usize;
+    let pk = pte_reserved_violation(1 | (1 << 59), 0, ReservedMode::new(52, true, false)) as usize;
+    ps + high + pk
 }
 
 /// Fail-closed `RMBZ` audit verdict (S04 slice 36 viol-enforcement policy).
@@ -2653,28 +2734,59 @@ mod tests {
     }
 
     #[test]
-    fn pte_reserved_violation_pins_ps_and_nx_disabled() {
-        // #139 note 1 (slice 31): mode-independent subset only.
+    fn pte_reserved_violation_pins_ps_mbz_high_pk_and_nx() {
+        // S09 #31d (#36): full reserved-class audit. Each class gets a
+        // positive and a negative case so dropping any one turns this red.
         let present_rw = pte_encode(0xA000, K_RW);
+        let nx_on = ReservedMode::new(52, true, true);
+        let nx_off = ReservedMode::new(52, false, true);
         let present_nx = present_rw | (1 << 63);
-        // 4 KiB leaf, NX enabled: NX bit is legal.
-        assert!(!pte_reserved_violation(present_nx, 0, true));
-        // Same entry with NX disabled (EFER.NXE=0): bit 63 is MBZ.
-        assert!(pte_reserved_violation(present_nx, 0, false));
-        // NX clear is fine either way.
-        assert!(!pte_reserved_violation(present_rw, 0, false));
-        assert!(!pte_reserved_violation(present_rw, 1, true));
-        // PS at PML4 (3) / PT (0) is reserved; at PDPT (2) / PD (1) a leaf.
+        // NX class: bit 63 legal with NXE=1, MBZ with NXE=0.
+        assert!(!pte_reserved_violation(present_nx, 0, nx_on));
+        assert!(pte_reserved_violation(present_nx, 0, nx_off));
+        assert!(!pte_reserved_violation(present_rw, 0, nx_off));
+        assert!(!pte_reserved_violation(present_rw, 1, nx_on));
+        // PS-at-L0/L3 class; valid leaves at L1/L2 stay clean.
         let ps = present_rw | PTE_PS_BIT;
-        assert!(pte_reserved_violation(ps, 3, true));
-        assert!(pte_reserved_violation(ps, 0, true));
-        assert!(!pte_reserved_violation(ps, 2, true));
-        assert!(!pte_reserved_violation(ps, 1, true));
+        assert!(pte_reserved_violation(ps, 3, nx_on));
+        assert!(pte_reserved_violation(ps, 0, nx_on));
+        assert!(!pte_reserved_violation(ps, 2, nx_on));
+        assert!(!pte_reserved_violation(ps, 1, nx_on));
+        // MBZ-high class: bits 51:MAXPHYADDR are reserved.
+        let max36 = ReservedMode::new(36, true, true);
+        assert!(!pte_reserved_violation(present_rw, 0, max36));
+        assert!(pte_reserved_violation(present_rw | (1 << 36), 0, max36));
+        assert!(pte_reserved_violation(present_rw | (1 << 51), 0, max36));
+        assert!(!pte_reserved_violation(present_rw | (1 << 51), 0, nx_on));
+        // PK class: bits 62:59 are MBZ while CR4.PKE=0.
+        let pke_off = ReservedMode::new(52, true, false);
+        assert!(!pte_reserved_violation(present_rw | (1 << 59), 0, nx_on));
+        assert!(pte_reserved_violation(present_rw | (1 << 59), 0, pke_off));
+        assert!(pte_reserved_violation(present_rw | (1 << 62), 0, pke_off));
+        assert!(!pte_reserved_violation(present_rw | (1 << 62), 0, nx_on));
         // Not-present entries never count (reserved bits ignored).
-        assert!(!pte_reserved_violation(ps & !1, 3, false));
-        assert!(!pte_reserved_violation(present_nx & !1, 0, false));
+        assert!(!pte_reserved_violation(ps & !1, 3, nx_off));
+        assert!(!pte_reserved_violation(present_nx & !1, 0, nx_off));
         // No such paging level counts as a violation.
-        assert!(pte_reserved_violation(present_rw, 4, true));
+        assert!(pte_reserved_violation(present_rw, 4, nx_on));
+    }
+
+    #[test]
+    fn rmbz_class_selftest_covers_all_three_classes() {
+        // #36: the live `RMBZ ok=` gate folds this in, so a dropped class
+        // (PS-at-L0 / MBZ-high / PK) fails e2e instead of passing silently.
+        assert_eq!(RMBZ_CLASS_COUNT, 3);
+        assert_eq!(rmbz_class_selftest(), RMBZ_CLASS_COUNT);
+    }
+
+    #[test]
+    fn max_phyaddr_cpuid_decode_zero_is_36_and_clamps() {
+        assert_eq!(max_phyaddr_from_cpuid(0), 36);
+        assert_eq!(max_phyaddr_from_cpuid(36), 36);
+        assert_eq!(max_phyaddr_from_cpuid(39), 39);
+        assert_eq!(max_phyaddr_from_cpuid(52), 52);
+        assert_eq!(max_phyaddr_from_cpuid(60), MAX_PHYADDR_LIMIT);
+        assert_eq!(max_phyaddr_from_cpuid(0xffff_ff00), 36);
     }
 
     #[test]
@@ -2721,8 +2833,14 @@ mod tests {
         assert_eq!(phys_raw, phys_flags);
         assert_eq!(flags, pte_decoded_flags(raw));
         // NX-enabled: legal leaf, zero violations; NX-disabled: one.
-        assert_eq!(rmbz_count_violations(&[(raw, level)], true), 0);
-        assert_eq!(rmbz_count_violations(&[(raw, level)], false), 1);
+        assert_eq!(
+            rmbz_count_violations(&[(raw, level)], ReservedMode::new(52, true, true)),
+            0
+        );
+        assert_eq!(
+            rmbz_count_violations(&[(raw, level)], ReservedMode::new(52, false, true)),
+            1
+        );
         // Large-page leaf reports its level (2) with the same phys.
         let virt_1g: u64 = 0x4000_1234;
         let mut pml4_1g = [0u64; 512];
@@ -2741,10 +2859,16 @@ mod tests {
         let (phys_1g, raw_1g, level_1g) = walk_full_leaf_raw(0x1000, virt_1g, lookup_1g).unwrap();
         assert_eq!(level_1g, 2);
         assert_eq!(phys_1g, walk_full(0x1000, virt_1g, lookup_1g).unwrap());
-        assert_eq!(rmbz_count_violations(&[(raw_1g, level_1g)], true), 0);
+        assert_eq!(
+            rmbz_count_violations(&[(raw_1g, level_1g)], ReservedMode::new(52, true, true)),
+            0
+        );
         // Two-leaf audit: clean + NX-disabled-violating = 1.
         assert_eq!(
-            rmbz_count_violations(&[(raw_1g, level_1g), (raw, level)], false),
+            rmbz_count_violations(
+                &[(raw_1g, level_1g), (raw, level)],
+                ReservedMode::new(52, false, true)
+            ),
             1
         );
         // Level-1 2M PS leaf reports level 1 with matching phys/flags.
@@ -2771,7 +2895,10 @@ mod tests {
         assert_eq!(phys_2m, walk_full(0x1000, virt_2m, lookup_2m).unwrap());
         let (_, flags_2m) = walk_full_leaf_flags(0x1000, virt_2m, lookup_2m).unwrap();
         assert_eq!(flags_2m, pte_decoded_flags(raw_2m));
-        assert_eq!(rmbz_count_violations(&[(raw_2m, level_2m)], true), 0);
+        assert_eq!(
+            rmbz_count_violations(&[(raw_2m, level_2m)], ReservedMode::new(52, true, true)),
+            0
+        );
         // Reserved PS at PML4 (3) / PT (0) fails closed on both walkers.
         let mut pml4_ps = [0u64; 512];
         pml4_ps[page_table_index(virt, 3).unwrap() as usize] =
@@ -2820,8 +2947,14 @@ mod tests {
             Err(WalkerError::NotPresent)
         );
         // Not-present raw entries never count toward the violation total.
-        assert_eq!(rmbz_count_violations(&[(raw & !1, level)], false), 0);
-        assert_eq!(rmbz_count_violations(&[], true), 0);
+        assert_eq!(
+            rmbz_count_violations(&[(raw & !1, level)], ReservedMode::new(52, false, true)),
+            0
+        );
+        assert_eq!(
+            rmbz_count_violations(&[], ReservedMode::new(52, true, true)),
+            0
+        );
         // Walk failure parity: unmapped virt fails on both walkers.
         assert!(walk_full_leaf_raw(0x1000, 0x9999_0000, lookup).is_err());
         assert!(walk_full_leaf_flags(0x1000, 0x9999_0000, lookup).is_err());
