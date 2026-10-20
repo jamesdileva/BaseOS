@@ -29,6 +29,7 @@ pub mod cpu;
 pub mod frame_alloc;
 pub mod latency;
 pub mod page_table;
+pub mod process;
 pub mod sched;
 pub mod sync;
 pub mod thread;

@@ -6265,3 +6265,40 @@ Format per entry (per `implementation-guide.md` §31):
   commit (d3b8e35, 1065d17, f815071, f6e5e09). Next cutover is S10
   (Processes and IPC) per `sprint-roadmap.md`.
 
+
+## S10 slice1 -- process abstraction skeleton (board #48, REVIEW #896)
+
+- **Decision:** Start S10 with a host-only, data-only process contract
+  (`kernel::process`) and no guest wiring. `Process` carries a non-null pid,
+  `Ready`/`Running`/`Terminated` state, and a fixed-capacity `HandleTable`
+  of `Resource` descriptors (`Frame { base, pages }` / `PageTable { root }`).
+  `ProcessTable` is a bounded 16-slot spawn/terminate table; termination
+  clears only that process's handles and returns the released count. Resource
+  constructors validate allocator-output shape (null, zero pages, unaligned,
+  overflow) but never touch firmware page tables, reusing the S09 #42
+  allocator-owned discipline.
+- **Why:** The roadmap cutover (`sprint-roadmap.md`, S10) needs a process
+  model before threads/handles/IPC/lifecycle can be layered on. Pinning the
+  fail-closed contract on the host first keeps bad pids, illegal transitions,
+  and degenerate resource descriptors from becoming live kernel faults, and
+  matches the project's smallest-end-to-end-slice rule.
+- **Alternatives:** Wire spawn into the guest immediately (rejected: no
+  scheduler/address-space integration yet, would grow the slice); allocate
+  the handle table on the kernel heap (rejected: no allocator contract in the
+  process layer, and fixed capacity is enough for the skeleton); reuse
+  `Thread` as the process record (rejected: threads and processes must stay
+  separately testable and a process owns resources); skip resource
+  validation and trust callers (rejected: S05 pub-widen / fail-open lesson).
+- **Expected:** workspace host 351 passed / 1 ignored (kernel 251 + boot-uefi
+  69 + boot-info 21 + 4 + 4 + 2); fmt clean; host and UEFI-target clippy
+  clean; guest binary builds unchanged (no live path touched).
+- **Measured (2026-10-19, Win11):** kernel 251 passed / 1 ignored (10 new
+  `process::tests`), boot-uefi 69 passed, workspace host 351 passed / 1
+  ignored; `cargo fmt --all -- --check` clean; `cargo clippy --all-targets
+  -- -D warnings` clean; `cargo clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -- -D warnings` clean; guest UEFI build finished.
+- **Final:** #48 CLOSED as the process skeleton. Cheapest disconfirm is
+  `two_processes_are_isolated_across_spawn_and_terminate`: spawn pids 1/2,
+  give each a frame, terminate 1, and the survivor's handle count/frames are
+  unchanged. Remaining S10: live spawn/terminate wiring, handle/address-space
+  ownership, IPC, and resource-cleanup proof (roadmap verification verbs).
