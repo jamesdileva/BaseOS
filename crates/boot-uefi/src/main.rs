@@ -7355,8 +7355,9 @@ mod tests {
     #[test]
     fn threaded_allocator_keeps_live_phase_frames_disjoint() {
         // S09 #42 slice3c (board #45): the guest relies on ONE allocator
-        // across phases. Model the real order (4 stack frames, 3 owned-root
-        // chain frames, 1 try-store probe frame) and pin that no later
+        // across phases. Model the real successful path: 4 stack frames +
+        // 3 owned-root chain frames + 1 split PT stay live, while the
+        // try-store probe allocates AND frees its frame. Pin that no later
         // phase receives a frame an earlier phase still owns. The contrast
         // below shows exactly the hazard the old per-phase re-derivation
         // had: a fresh `from_boot_info` view forgets every live allocation
@@ -7369,7 +7370,9 @@ mod tests {
         let pml4 = alloc.alloc(1).expect("root PML4");
         let pdpt = alloc.alloc(1).expect("root PDPT");
         let pd = alloc.alloc(1).expect("root PD");
+        let split_pt = alloc.alloc(1).expect("split PT");
         let probe = alloc.alloc(1).expect("try-store frame");
+        alloc.free(probe, 1).expect("try-store frame returns");
         let frames = [
             stack,
             stack + 0x1000,
@@ -7378,7 +7381,7 @@ mod tests {
             pml4,
             pdpt,
             pd,
-            probe,
+            split_pt,
         ];
         for i in 0..frames.len() {
             for j in (i + 1)..frames.len() {
@@ -7389,6 +7392,10 @@ mod tests {
             }
         }
         assert_eq!(alloc.free_pages(), 8);
+        assert!(
+            !frames.contains(&probe),
+            "try-store frame must be returned, not counted live"
+        );
         // Pre-#45 wiring: each phase built its own allocator, so the
         // try-store phase could be handed the live root PML4 again.
         let mut re_derived = FrameAllocator::from_boot_info(&boot);

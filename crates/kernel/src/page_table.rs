@@ -3489,7 +3489,7 @@ mod tests {
         let buffers: std::vec::Vec<Box<[u64; TABLE_ENTRIES]>> =
             (0..8).map(|_| Box::new([0u64; TABLE_ENTRIES])).collect();
         let idx_of = |base: u64| -> Option<usize> {
-            if base < ALLOC_START || (base - ALLOC_START) % PAGE_SIZE != 0 {
+            if base < ALLOC_START || !(base - ALLOC_START).is_multiple_of(PAGE_SIZE) {
                 return None;
             }
             let i = ((base - ALLOC_START) / PAGE_SIZE) as usize;

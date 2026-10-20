@@ -6056,3 +6056,151 @@ Format per entry (per `implementation-guide.md` §31):
   stack VA, `mov cr3` to the shadow base, re-walk + `OWNEDPT ok=` e2e gate,
   then retarget the #37 split swap off `CR0.WP=0`. #36 RMBZ audit still
   queued.
+
+## S09 #42 slice 2 -- KernelRoot persistent-root contract (board #42, REVIEW #868/#871/#873)
+
+- **Decision:** Turn the slice-1 builder into a persistent-root model. (a)
+  `da81492` adds the composition contract + test (REVIEW #868 Q2): a
+  `KernelRoot` is seeded once from the firmware `CR3` base and each
+  `extend` composes on the *previous* root, so ownership accumulates instead
+  of silently re-seeding. (b) `7db30f3` adds `KernelRoot` itself: `extend`
+  returns `ShadowChain` + owned frames, advances `root()`, and a
+  `debug_assert` tripwire rejects an output base aliasing the current root
+  frame (REVIEW #871 R1). (c) `f32c080` corrects the ownership-scope docs
+  (REVIEW #871). (d) `8357d1c` closes REVIEW #873: drop `Copy`/`Clone` so a
+  live root cannot be duplicated and re-extended from a stale base, and make
+  `new` `pub(crate)` so firmware seeding is confined to bring-up. The
+  alias tripwire is documented as covering the current root frame only, not
+  every frame reachable from the live root.
+- **Why:** The host-only builder proved one chain in isolation; the guest
+  needs a root that stays live across multiple extends (stack mount, owned
+  root, split PT). Without a persistent type, the cheapest bug is
+  re-deriving a fresh firmware view per phase and re-issuing a frame that is
+  still live. REVIEW #871 asked for one-root enforcement; REVIEW #873 found
+  the remaining re-seed holes that `Copy`/`Clone` + a public `new` left open.
+- **Alternatives:** (a) keep free functions and pass the current root
+  explicitly -- rejected (the stale-base footgun stays available); (b)
+  keep `Copy`/`Clone` and rely on tests -- rejected (the failure is silent
+  memory corruption, and an API that permits it will eventually hit it);
+  (c) broaden the alias tripwire to all reachable frames -- deferred to
+  slice 3, since only allocator-owned frame discipline can guarantee it
+  without an unbounded history (documented rather than overclaimed).
+- **Expected:** `cargo test -p baseos-kernel --lib` 235 pass after the fix,
+  including the composition, accumulate-ownership, and tripwire tests;
+  `cargo clippy -D warnings` and `cargo fmt --all -- --check` clean.
+- **Measured (2026-10-18, Win11):** 235 kernel lib tests pass after
+  `8357d1c` (236 after the slice-3 tripwire commit); clippy `-D warnings`
+  clean; fmt clean. No guest wiring in this slice, so the UEFI image was
+  untouched.
+- **Final:** Persistent `KernelRoot` contract landed; `Copy`/`Clone`/public
+  `new` re-seed holes closed. Residual (chains older than the current one)
+  explicitly gated to slice 3 allocator-owned frames. Next: `extend_alloc`.
+
+## S09 #42 slice 3 -- allocator-owned extend hands frames out exactly once (board #43)
+
+- **Decision:** Add `KernelRoot::extend_alloc` (`27f1204`): it pulls all six
+  output frames (PML4/PDPT/PD for the chain plus the three resolve frames)
+  from the caller's `FrameAllocator` through a caller-supplied `alloc`
+  closure, so no frame can be re-issued by a later phase. On any failure
+  (resolver miss, walk refusal, allocator exhaustion) every frame allocated
+  so far is returned and `root()` is left unchanged. `ca4b075` is the
+  interim REVIEW #873 Finding 2 fix: `KernelRoot` tracks the current
+  chain's PDPT/PD bases and the tripwire now panics on reuse of *any*
+  current-chain frame, not just the root frame.
+- **Why:** Slice 2's caller-supplied output frames still let a caller pass a
+  frame it already owned; the tripwire could only remember the most recent
+  chain. The durable fix is to make the allocator the single source of
+  frame identity -- the same discipline board #43 names -- so every output
+  base is provably fresh and failure paths cannot leak frames.
+- **Alternatives:** (a) grow tripwire history to every chain ever built --
+  rejected (unbounded state for a debug check); (b) allocate frames before
+  resolving and keep them on failure -- rejected (leaks on the fail-closed
+  path, which is exactly the path #37/#41 hardened); (c) keep
+  `build_shadow_chain` caller-supplied and audit call sites -- rejected
+  (the API keeps the hazard).
+- **Expected:** `cargo test -p baseos-kernel --lib` 236 pass, including
+  disjoint-frame and fail-closed-returns-frames tests; clippy `-D warnings`
+  and fmt clean.
+- **Measured (2026-10-18, Win11):** 236 kernel lib tests pass; allocator
+  free count drops exactly 3 per successful extend (8 -> 5 -> 2 in the two-
+  chain test) and returns to its starting value on every refusal; clippy
+  `-D warnings` clean; fmt clean.
+- **Final:** `extend_alloc` landed; current-chain frame reuse now panics,
+  and partial/failed extends return their frames. Next: wire the guest to
+  build/load the owned root and drop the WP-off split window.
+
+## S09 #42 slice 3b -- allocator-owned root as CR3, retire CR0.WP window (board #44)
+
+- **Decision:** Wire the guest (`4b888f4`). `install_owned_root` reads the
+  firmware `CR3` base once, seeds a `KernelRoot`, calls `extend_alloc` for
+  the user-stack probe path, loads `root()` via `write_cr3`, and re-walks
+  the probe VA through the new root before using it. Emit the one-line
+  `OWNEDPT ok=<0|1> stage=<n> fw=... cr3=... pml4=... pdpt=... pd=...`
+  gate; `boot-uefi.ps1` hard-requires `OWNEDPT ok=1`. The split target is
+  now the allocator-owned PD, so the PD-split store runs with `CR0.WP=1`
+  and the #37 `CR0.WP=0` window is retired (the `WpOffGuard` path remains
+  for the firmware-root fallback only). Any refusal leaves the firmware
+  `CR3` loaded and fails closed (`stage=1/5`).
+- **Why:** `OWNEDPT ok=1` is the live proof that the kernel owns the root
+  it runs on; without it every split still mutated a read-only firmware PD
+  under a WP-off window (the #34 accepted risk). Loading the owned root
+  before the split removes both the RO dependency and the window.
+- **Alternatives:** (a) keep the WP-off window and use the owned root only
+  as a diagnostic -- rejected (does not retire the risk); (b) deep-copy all
+  levels of firmware tables -- rejected (unbounded table budget, not needed
+  for the split path); (c) swap `CR3` without a post-swap re-walk -- rejected
+  (a bad relink would only surface as a later fault, not a gate).
+- **Expected:** host `owned_root_replaces_wp_off_window` passes;
+  `cargo test -p baseos-kernel --lib` 238, `cargo test -p baseos-boot-uefi`
+  69; clippy clean on both targets; gates 97/97; QEMU `OWNEDPT ok=1
+  cr3=0x4000 pd=0x6000 re=1` with `UMAP pt=0x7000`.
+- **Measured (2026-10-18, Win11):** kernel 238 + boot-uefi 69 host tests
+  pass; `cargo fmt --all -- --check` clean; UEFI-target clippy `-D warnings`
+  clean; `test-boot-uefi-gates.ps1` 97/97; `boot-uefi.ps1` UEFI BOOT PASS
+  with `OWNEDPT ok=1 stage=0 cr3=0x4000 pml4=0x4000 pdpt=0x5000 pd=0x6000
+  re=1` and `UMAP pt=0x7000`; the split store no longer runs under
+  `CR0.WP=0`.
+- **Final:** Kernel-owned root is live and gates the boot; WP-off split
+  window retired on the owned path. Residual: the guest still derived a
+  fresh `FrameAllocator` per phase, so a later phase could re-issue a frame
+  the stack mount still owned. Next: slice 3c threading.
+
+## S09 #42 slice 3c -- one FrameAllocator across post-EBS phases (board #45)
+
+- **Decision:** `3f11787` constructs exactly one `FrameAllocator` in
+  `efi_main` after ExitBootServices and threads `&mut alloc` to every
+  frame-retaining phase (`install_user_stack_mapping_diag` for the 4 stack
+  frames, `install_owned_root` for the 3 root-chain frames + 1 split PT,
+  `try_store_probe`) and `&alloc` to the read-only `alloc_order_snapshot`.
+  The per-phase `FrameAllocator::from_boot_info` re-derivation is deleted;
+  `ALLOCOR free=` now reports the live boot-thread view rather than a fresh
+  firmware view. A host source-pin test asserts exactly one
+  `FrameAllocator::from_boot_info(&info)` and the threaded call shapes.
+- **Why:** REVIEW #882 finding 1 and the slice-3 model: separate allocator
+  views forget live allocations and can hand the same physical frame to two
+  phases (the stack/root/probe collision class). One allocator makes frame
+  identity a single monotonic source of truth, which is what
+  `extend_alloc`'s disjointness proof assumes.
+- **Alternatives:** (a) keep per-phase views and pass a used-frame set --
+  rejected (duplicates the allocator's own state and can drift); (b) a
+  global/static allocator -- rejected (this is a single-threaded boot
+  phase; `&mut` conveys the exclusivity without unsafe statics); (c) thread
+  by value -- rejected (moves would let a stub keep a stale copy).
+- **Expected:** kernel 238 + boot-uefi 69 pass; the new disjoint test models
+  the real live set (4 stack + 3 root chain + 1 split PT) plus a try-store
+  probe that allocates and frees its frame; `ALLOCOR free=` decreases by
+  exactly 8 from the boot map baseline; fmt + UEFI clippy clean; QEMU
+  `OWNEDPT ok=1` and `UMAP pt=0x7000` unchanged; gates 97/97.
+- **Measured (2026-10-18, Win11):** kernel 238 + boot-uefi 69 pass;
+  `ALLOCOR free=52807` against a 52815-page baseline (= 52815 - 8 live);
+  QEMU PASS with `OWNEDPT ok=1 cr3=0x4000 pd=0x6000 re=1` and `UMAP
+  pt=0x7000`; gates 97/97; fmt clean. REVIEW #886 follow-ups folded in:
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` is clean
+  after replacing the test-only `% PAGE_SIZE != 0` with
+  `!is_multiple_of(PAGE_SIZE)` (`page_table.rs:3492`), and the disjoint
+  test now keeps the split PT live and frees the try-store frame instead of
+  counting the probe as live.
+- **Final:** #45 CLOSED; one boot-thread allocator now owns every post-EBS
+  frame and `ALLOCOR` reports the live view. Remaining S09: #36 RMBZ
+  reserved-class audit. #42 can close once this worklog backfill is
+  reviewed.
