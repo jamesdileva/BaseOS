@@ -1545,10 +1545,19 @@ impl AllocOrder {
 }
 
 /// Snapshot the alloc-order correlation for `info` on this boot. Pure reads
-/// over `info` plus a fresh (unmutated) `FrameAllocator` view: no alloc/free,
-/// so the live allocator cursor is untouched.
-fn alloc_order_snapshot(info: &BootInfo, frame: u64, sbase: u64) -> AllocOrder {
-    let alloc = FrameAllocator::from_boot_info(info);
+/// over `info` plus the caller's live `FrameAllocator` view: no alloc/free,
+/// so the shared allocator state is untouched.
+///
+/// S09 #42 slice3c (board #45): takes the boot-thread allocator by reference
+/// instead of re-deriving one per call. A fresh `from_boot_info` view would
+/// report frames already handed to earlier phases as free, hiding the very
+/// cross-phase re-issue this fix closes.
+fn alloc_order_snapshot(
+    info: &BootInfo,
+    alloc: &FrameAllocator,
+    frame: u64,
+    sbase: u64,
+) -> AllocOrder {
     AllocOrder {
         regions: info.memory_map().len() as u64,
         usable: info.usable_bytes(),
@@ -1773,12 +1782,17 @@ extern "C" {
 /// and the guest byte-decodes the 3 bytes there against
 /// `TRYSTORE_PROBE_BYTES`, reporting `rok=1` only on an exact match.
 ///
+/// S09 #42 slice3c (board #45): the probe frame comes from the boot thread's
+/// single [`FrameAllocator`] (threaded from `efi_main`), never a freshly
+/// re-derived view — a derived view would hand back a frame that an earlier
+/// phase still owns, e.g. the live kernel root currently loaded as `CR3`.
+///
 /// # Safety
 /// Post-EBS only, on the boot thread: owns the `TRYSTORE_IDT` static,
 /// swaps the live IDT for a bounded window, dereferences identity-mapped
 /// frames, `cli` in effect, COM1 untouched (caller emits the line).
 #[allow(unused_variables)]
-unsafe fn try_store_probe(info: &BootInfo) -> TryStore {
+unsafe fn try_store_probe(info: &BootInfo, alloc: &mut FrameAllocator) -> TryStore {
     #[cfg(test)]
     {
         TryStore {
@@ -1795,7 +1809,6 @@ unsafe fn try_store_probe(info: &BootInfo) -> TryStore {
     #[cfg(not(test))]
     {
         const PATTERN: u64 = 0x1bad_b002_1bad_b002;
-        let mut alloc = FrameAllocator::from_boot_info(info);
         let Some(frame) = alloc.alloc(1) else {
             return TryStore::empty();
         };
@@ -2197,8 +2210,8 @@ unsafe fn install_owned_root(
     }
 }
 
-/// Live U-map install (S09 slice2bb, #30 wiring): allocate 4 frames from a
-/// `FrameAllocator` over `info`, resolve the live PT backing the 4 KiB-aligned
+/// Live U-map install (S09 slice2bb, #30 wiring): allocate 4 frames from the
+/// boot thread's shared `FrameAllocator`, resolve the live PT backing the 4 KiB-aligned
 /// `user_stack_base()` via [`live_pt_phys_for_va`] (never a caller literal),
 /// map it mutably via [`phys_to_table_ptr_mut`], and run the bound
 /// [`user_stack_install_store_flush`] entry (encode + store + `invlpg`) with
@@ -2213,8 +2226,8 @@ unsafe fn install_owned_root(
 /// firmware tables through [`phys_to_table_ptr`] / [`phys_to_table_ptr_mut`]
 /// (identity-mapped), executes `invlpg` via the bound entry.
 #[allow(dead_code)]
-unsafe fn install_user_stack_mapping(info: &BootInfo) -> bool {
-    install_user_stack_mapping_diag(info).0
+unsafe fn install_user_stack_mapping(info: &BootInfo, alloc: &mut FrameAllocator) -> bool {
+    install_user_stack_mapping_diag(info, alloc).0
 }
 
 /// Live-split enable switch (S09 slice2bk #30; root cause pinned by
@@ -2241,15 +2254,21 @@ const SPLIT_LIVE_SWAP_ENABLED: bool = true;
 /// on the quarantined stage=2 rsn=7 path (the exact probe frame the live
 /// path would fill); every other path returns [`PtDump::empty`].
 ///
+/// S09 #42 slice3c (board #45): `alloc` is the boot thread's single
+/// [`FrameAllocator`], threaded from `efi_main`. Stack, owned-root chain, and
+/// split PT frames all come from it, so no later phase can re-issue a live
+/// frame. Re-deriving one here silently handed out frames already owned by
+/// this phase (including the live root loaded as `CR3`).
+///
 /// # Safety
 /// Same contract as [`install_user_stack_mapping`].
 unsafe fn install_user_stack_mapping_diag(
     info: &BootInfo,
+    alloc: &mut FrameAllocator,
 ) -> (bool, u8, u8, bool, u64, u64, u64, PtDump) {
-    let mut alloc = FrameAllocator::from_boot_info(info);
     let nxe_enabled = efer_nxe_enabled(read_efer());
     let stack_base = user_stack_base();
-    let Some(phys_base) = user_stack_alloc_frames(&mut alloc) else {
+    let Some(phys_base) = user_stack_alloc_frames(alloc) else {
         return (
             false,
             1,
@@ -2268,7 +2287,7 @@ unsafe fn install_user_stack_mapping_diag(
     // no `CR0.WP=0` window is needed. Any refusal returns stage=5 with the
     // firmware CR3 still loaded (extend failure) or the valid copy loaded
     // (post-swap re-walk mismatch) — no U-map store, no exception.
-    let owned = unsafe { install_owned_root(info, stack_base, &mut alloc) };
+    let owned = unsafe { install_owned_root(info, stack_base, alloc) };
     let _ = write_ownedpt_line::<Infallible>(owned, &mut com1_emit);
     if !owned.ok {
         return (
@@ -4620,8 +4639,17 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // Slice2bf: pd carries the raw PD PTE (PS vs PRESENT split).
             // Slice2bl: PTDUMP carries the read-only live-PTE probe of the
             // exact frame the quarantined split would fill (REVIEW #749).
+            // S09 #42 slice3c (board #45): ONE allocator for every post-EBS
+            // phase that retains frames. Re-deriving per phase (the old
+            // wiring) let `FrameAllocator::from_boot_info` treat live stack,
+            // root-chain, and split-PT frames as free again — the try-store
+            // phase then received the live PML4 (loaded as CR3) and wrote a
+            // probe pattern into it. The allocator lives here on the boot
+            // thread and is threaded by `&mut` so a handed-out frame can
+            // never be re-issued while live.
+            let mut alloc = FrameAllocator::from_boot_info(&info);
             let (umap_ok, umap_stage, umap_rsn, umap_nxe, umap_base, umap_pt, umap_pd, umap_dump) =
-                install_user_stack_mapping_diag(&info);
+                install_user_stack_mapping_diag(&info, &mut alloc);
             let _ = write_umap_line::<Infallible>(
                 umap_ok, umap_stage, umap_rsn, umap_nxe, umap_base, umap_pt, umap_pd, &mut emit,
             );
@@ -4632,7 +4660,7 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // S09 slice2bp (#30, REVIEW #757 step 2): ALLOCOR ties the
             // PTDUMP probe frame to the BootInfo map on the same boot;
             // reporting-only, e2e ungated.
-            let ts = try_store_probe(&info);
+            let ts = try_store_probe(&info, &mut alloc);
             let _ = write_trystore_line::<Infallible>(ts, &mut emit);
             // S09 slice2by (#30, REVIEW #781 live proof) + slice2bz (#30,
             // REVIEW #782 finding 1): the NMI/MCE + SIDT values come from
@@ -4647,7 +4675,7 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 ts.idtr_ok,
                 &mut emit,
             );
-            let ao = alloc_order_snapshot(&info, umap_pt, umap_base);
+            let ao = alloc_order_snapshot(&info, &alloc, umap_pt, umap_base);
             let _ = write_allocor_line::<Infallible>(ao, &mut emit);
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
@@ -7286,13 +7314,18 @@ mod tests {
     #[test]
     fn allocor_snapshot_reports_boot_map_without_mutating() {
         // S09 slice2bp (#30): the snapshot is a pure view — region count
-        // matches the map length, free pages match a fresh allocator, and
-        // the passed-through frame/sbase ride untouched.
+        // matches the map length, free pages match the caller's allocator,
+        // and the passed-through frame/sbase ride untouched. S09 #42
+        // slice3c (board #45): the snapshot now reads the shared allocator,
+        // so the "without mutating" clause pins that read is side-effect
+        // free on the boot-thread state.
         use baseos_boot_info::{BootInfo, MemoryKind, MemoryRegion};
-        let mut info = BootInfo::new();
-        assert!(info.push_region(MemoryRegion::new(0x1000, 4, MemoryKind::Usable)));
-        assert!(info.push_region(MemoryRegion::new(0x100000, 16, MemoryKind::Usable)));
-        let ao = alloc_order_snapshot(&info, 0x4000, 0xde14000);
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(MemoryRegion::new(0x1000, 4, MemoryKind::Usable)));
+        assert!(boot.push_region(MemoryRegion::new(0x100000, 16, MemoryKind::Usable)));
+        let alloc = FrameAllocator::from_boot_info(&boot);
+        let before = (alloc.free_pages(), alloc.free_span_count(), alloc.cursor());
+        let ao = alloc_order_snapshot(&boot, &alloc, 0x4000, 0xde14000);
         assert_eq!(ao.regions, 2);
         assert_eq!(ao.usable, 20 * 4096);
         assert_eq!(ao.free, 20);
@@ -7300,12 +7333,84 @@ mod tests {
         assert_eq!(ao.fspans, 2);
         assert_eq!(ao.frame, 0x4000);
         assert_eq!(ao.sbase, 0xde14000);
+        assert_eq!(
+            (alloc.free_pages(), alloc.free_span_count(), alloc.cursor()),
+            before,
+            "the snapshot must not consume frames or move the cursor"
+        );
         // Valid-empty header: empty map view, usable 0, zero free.
         let empty = BootInfo::new();
-        let ao_empty = alloc_order_snapshot(&empty, STRUCTURAL_FAIL as u64, STRUCTURAL_FAIL as u64);
+        let alloc_empty = FrameAllocator::from_boot_info(&empty);
+        let ao_empty = alloc_order_snapshot(
+            &empty,
+            &alloc_empty,
+            STRUCTURAL_FAIL as u64,
+            STRUCTURAL_FAIL as u64,
+        );
         assert_eq!(ao_empty.regions, 0);
         assert_eq!(ao_empty.usable, 0);
         assert_eq!(ao_empty.free, 0);
+    }
+
+    #[test]
+    fn threaded_allocator_keeps_live_phase_frames_disjoint() {
+        // S09 #42 slice3c (board #45): the guest relies on ONE allocator
+        // across phases. Model the real order (4 stack frames, 3 owned-root
+        // chain frames, 1 try-store probe frame) and pin that no later
+        // phase receives a frame an earlier phase still owns. The contrast
+        // below shows exactly the hazard the old per-phase re-derivation
+        // had: a fresh `from_boot_info` view forgets every live allocation
+        // and re-issues the first frame.
+        use baseos_boot_info::{BootInfo, MemoryKind, MemoryRegion};
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(MemoryRegion::new(0x4000, 16, MemoryKind::Usable)));
+        let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let stack = alloc.alloc(4).expect("stack frames");
+        let pml4 = alloc.alloc(1).expect("root PML4");
+        let pdpt = alloc.alloc(1).expect("root PDPT");
+        let pd = alloc.alloc(1).expect("root PD");
+        let probe = alloc.alloc(1).expect("try-store frame");
+        let frames = [
+            stack,
+            stack + 0x1000,
+            stack + 0x2000,
+            stack + 0x3000,
+            pml4,
+            pdpt,
+            pd,
+            probe,
+        ];
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(
+                    frames[i], frames[j],
+                    "live phase frames must be pairwise disjoint"
+                );
+            }
+        }
+        assert_eq!(alloc.free_pages(), 8);
+        // Pre-#45 wiring: each phase built its own allocator, so the
+        // try-store phase could be handed the live root PML4 again.
+        let mut re_derived = FrameAllocator::from_boot_info(&boot);
+        assert_eq!(re_derived.alloc(4), Some(stack));
+        assert!(frames.contains(&stack));
+        // Source pin: `efi_main` constructs the allocator exactly once and
+        // threads it to the frame-retaining phases (`&mut`) and the
+        // read-only snapshot (`&`). Needles via concat so this test's own
+        // source cannot self-match through `include_str!`.
+        const SRC: &str = include_str!("main.rs");
+        assert_eq!(
+            SRC.matches(concat!("FrameAllocator::", "from_boot_info(&info)"))
+                .count(),
+            1,
+            "post-EBS phases must share one boot-thread allocator"
+        );
+        assert!(SRC.contains(concat!(
+            "install_user_stack_mapping_diag(",
+            "&info, &mut alloc)"
+        )));
+        assert!(SRC.contains(concat!("try_store_probe(", "&info, &mut alloc)")));
+        assert!(SRC.contains(concat!("alloc_order_snapshot(", "&info, &alloc,")));
     }
 
     #[test]
