@@ -6258,7 +6258,10 @@ Format per entry (per `implementation-guide.md` §31):
   `max_phyaddr_cpuid_decode_zero_is_36_and_clamps`, plus
   `trystore_rip_guard_refuses_reserved_bit_leaf` (NX+PK through the decode
   guard). Cheapest disconfirm: remove any class arm and the class test
-  plus the QEMU `class=3/3` / `ok=1` gate go red. Remaining S09: #753
-  re-enable + CPL3 live-#PF follow-ups (#790-#794), true NMI/MCE injection,
-  identity-pin enforcement.
+  plus the QEMU `class=3/3` / `ok=1` gate go red. S09 is complete: #753
+  re-enable (board #37), CPL3 live-#PF follow-ups #790-#794 (board #38),
+  true NMI/MCE injection (board #35), identity-pin enforcement (board #33),
+  and the deref-ownership boundary (board #39) all closed before this
+  commit (d3b8e35, 1065d17, f815071, f6e5e09). Next cutover is S10
+  (Processes and IPC) per `sprint-roadmap.md`.
 
