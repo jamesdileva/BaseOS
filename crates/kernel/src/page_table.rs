@@ -1131,13 +1131,13 @@ where
 /// "unrepresentable" wording overstated:
 /// - The struct is **not** `Copy`/`Clone`, so a live (already-extended) root
 ///   cannot be duplicated and then re-extended from a stale base.
-/// - [`KernelRoot::new`] is `pub(crate)`, so firmware seeding is confined to
-///   bring-up inside this crate; an external caller cannot construct a second
-///   firmware-seeded root.
-///
-/// Within the crate the discipline stays "call `new` exactly once at
-/// bring-up"; the type removes the accidental public paths to the REVIEW #868
-/// regression ("re-clone firmware, silently drop earlier splits").
+/// - [`KernelRoot::new`] was `pub(crate)` through slice3; S09 #42 slice3b
+///   (board #44) makes it `pub` because the UEFI guest (`boot-uefi`, a
+///   separate crate) must seed the root from firmware `CR3` at bring-up. The
+///   "call `new` exactly once at bring-up" discipline is now a documented
+///   contract instead of a visibility wall; the no-`Copy`/`Clone` invariant
+///   still makes the REVIEW #868 regression ("re-clone firmware, silently drop
+///   earlier splits") impossible to reach through the normal extend path.
 ///
 /// Load [`KernelRoot::root`] as `CR3` after extending.
 #[derive(Debug, PartialEq, Eq)]
@@ -1154,12 +1154,15 @@ pub struct KernelRoot {
 impl KernelRoot {
     /// Seed the one kernel root from the firmware (pre-EBS) `CR3` base.
     ///
-    /// `pub(crate)` on purpose (REVIEW #873 Finding 1): only bring-up inside
-    /// this crate may seed from firmware. Called once at bring-up; alignment
-    /// is validated when the root is used by [`KernelRoot::extend`], not here.
-    #[allow(dead_code)] // S09 #42 slice3: guest bring-up will seed via new()
+    /// Bring-up contract (S09 #42 slice3b, board #44): call exactly once per
+    /// boot, before the first [`KernelRoot::extend`]/[`KernelRoot::extend_alloc`],
+    /// and load [`KernelRoot::root`] only after an extend succeeds. The type
+    /// is not `Copy`/`Clone`, so a seeded root cannot be duplicated; the
+    /// remaining discipline (never re-seed a live root from firmware) is
+    /// documented, because the guest lives in another crate. Alignment is
+    /// validated when the root is used by [`KernelRoot::extend`], not here.
     #[must_use]
-    pub(crate) const fn new(firmware_cr3_base: u64) -> Self {
+    pub const fn new(firmware_cr3_base: u64) -> Self {
         Self {
             pml4_base: firmware_cr3_base,
             chain: None,
@@ -3620,7 +3623,7 @@ mod tests {
         let mut buf1 = [0u64; TABLE_ENTRIES];
         let mut buf2 = [0u64; TABLE_ENTRIES];
         let mut n = 0u8;
-        let mut resolve_ok = |_: u64| -> Option<*mut [u64; TABLE_ENTRIES]> {
+        let resolve_ok = |_: u64| -> Option<*mut [u64; TABLE_ENTRIES]> {
             let p = match n {
                 0 => &mut buf0 as *mut [u64; TABLE_ENTRIES],
                 1 => &mut buf1 as *mut [u64; TABLE_ENTRIES],

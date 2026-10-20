@@ -36,8 +36,8 @@
 
 use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
 use baseos_kernel::cpu::{
-    clear_cr0_wp, cr0_wp_enabled, cr3_pml4_base, cr4_la57_enabled, efer_nxe_enabled, read_cr0,
-    read_cr3, read_cr4, read_efer, write_cr0, IrqGuard,
+    cr3_pml4_base, cr4_la57_enabled, efer_nxe_enabled, read_cr3, read_cr4, read_efer, write_cr3,
+    IrqGuard,
 };
 #[cfg(not(test))]
 use baseos_kernel::cpu::{
@@ -53,7 +53,7 @@ use baseos_kernel::latency::{LatencySamples, LatencyStats};
 use baseos_kernel::page_table::{
     guard_selftest, page_table_index, perm_selftest, rmbz_audit_ok, rmbz_count_violations,
     split_2m_leaf_fill, table_base_in_boot_map, user_isolation_selftest, walk_full,
-    walk_full_leaf_flags, walk_full_leaf_raw, walk_step, WalkerError, PAGE_OFFSET_MASK,
+    walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, WalkerError, PAGE_OFFSET_MASK,
     PTE_ADDR_MASK, PTE_PS_BIT,
 };
 use baseos_kernel::sched::{Scheduler, QUANTUM_TICKS};
@@ -749,65 +749,6 @@ fn encode_pd_table_entry(pt_phys: u64, leaf_pte: u64) -> Option<u64> {
     pte |= leaf_pte & ((1 << 3) | (1 << 4));
     pte |= leaf_pte & (1 << 63);
     Some(pte)
-}
-
-/// RAII `CR0.WP`-off window for the live PD-split swap (S09 #37, REVIEW #847):
-/// the firmware PD table (`pd_table_phys`, e.g. `0xf803000`) is
-/// read-only-but-present, so a CPL0 store to the split PD slot faults (`#PF`
-/// U=0 W=1 P=1, CR2 = pd_base + pd_idx*8) while `CR0.WP=1`. [`WpOffGuard::enter`]
-/// saves the raw `CR0`, clears only `WP` ([`clear_cr0_wp`]), and `Drop`
-/// restores the exact saved value — so every early return between the swap
-/// store, the re-walk, and the re-walk-failure rollback store restores `WP`.
-/// REVIEW #847 finding: the window must span the rollback store too, or the
-/// #30/#31 fail-open returns on the failure path. The caller holds `cli` for
-/// the whole call (single CPU), so no other context observes `WP=0`.
-///
-/// Second non-maskable TOCTOU window (S09 #34/#31b, REVIEW #852 note):
-/// together with the scratch-IDT window in [`try_store_probe`], this
-/// `CR0.WP`-off window is the non-maskable window named by #34. `cli` masks
-/// maskable IRQs but NOT NMI (vector 2) or machine-check (vector 18); an
-/// NMI/MCE landing here runs the *firmware* IDT handler with `WP=0`, so a
-/// firmware store into an otherwise read-only page would succeed for the
-/// window's duration. This is **accepted risk**, not a silent gap: the window
-/// is bounded to this RAII scope (swap + re-walk + rollback stores,
-/// host-pinned by `wp_guard_spans_swap_and_rollback_stores`), the boot is
-/// single-CPU with IRQs masked, and the firmware hand-off has already run
-/// `ExitBootServices`. The structural fix that retires the read-only firmware
-/// PT dependency is board #42 (kernel-owned page tables + new CR3).
-struct WpOffGuard {
-    saved_cr0: u64,
-}
-
-impl WpOffGuard {
-    /// Enter the window: save raw `CR0`, clear only `WP`.
-    ///
-    /// # Safety
-    /// Boot CPU, post-`EBS`, interrupts masked (`cli`) for the whole guard
-    /// lifetime; single-threaded, so clearing `WP` is not observable by any
-    /// other context.
-    unsafe fn enter() -> Self {
-        let saved = read_cr0();
-        // REVIEW #850 finding 1 (fail-silent WP invariant): the guard clears
-        // `WP` and restores whatever was saved, so if a future boot enters
-        // with `WP` already 0 the read-only PD store would succeed for the
-        // wrong reason and the write-protection regression would be
-        // invisible. Refuse loudly instead of silently preserving a broken
-        // state: `WP` must be set on entry.
-        assert!(
-            cr0_wp_enabled(saved),
-            "WpOffGuard::enter: CR0.WP must be set before opening the window"
-        );
-        write_cr0(clear_cr0_wp(saved));
-        Self { saved_cr0: saved }
-    }
-}
-
-impl Drop for WpOffGuard {
-    fn drop(&mut self) {
-        // SAFETY: same contract as `enter`; restores the saved raw CR0 so
-        // every other CR0 bit (and `WP`) is preserved.
-        unsafe { write_cr0(self.saved_cr0) };
-    }
 }
 
 /// Guest `invlpg` for one VA after the PD swap (S09 slice2bi, #30,
@@ -2121,6 +2062,141 @@ unsafe fn nmi_inject_probe(info: &BootInfo) {
     }
 }
 
+/// Result of seeding the single kernel-owned page-table root for the U-map
+/// probe VA (S09 #42 slice3b, board #44).
+///
+/// `stage` 0 = root extended, `CR3` reloaded, and the probe VA re-walks to
+/// the same translation plus the kernel-owned PD in `chain`; 1 =
+/// [`KernelRoot::extend_alloc`] refused (frames returned, firmware `CR3`
+/// still loaded); 2 = the post-swap re-walk disagreed with the pre-swap
+/// firmware translation or did not resolve the owned PD (the root is still a
+/// valid copy, but the split must not proceed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnedRoot {
+    ok: bool,
+    stage: u8,
+    fw_cr3: u64,
+    cr3: u64,
+    pml4: u64,
+    pdpt: u64,
+    pd: u64,
+    rewalk: bool,
+}
+
+impl OwnedRoot {
+    /// Fail-closed outcome that leaves the firmware root loaded.
+    fn failed(stage: u8, fw_cr3: u64) -> Self {
+        Self {
+            ok: false,
+            stage,
+            fw_cr3,
+            cr3: fw_cr3,
+            pml4: STRUCTURAL_FAIL as u64,
+            pdpt: STRUCTURAL_FAIL as u64,
+            pd: STRUCTURAL_FAIL as u64,
+            rewalk: false,
+        }
+    }
+}
+
+/// Emit the one-line `OWNEDPT` bring-up gate (S09 #42 slice3b, board #44):
+/// `OWNEDPT ok=<0|1> stage=<n> fw=0x... cr3=0x... pml4=0x... pdpt=0x...
+/// pd=0x... re=<0|1>`.
+///
+/// `ok=1` is the live proof that the guest loaded a kernel-owned shadow root
+/// as `CR3` and that the probe VA still translates identically through it
+/// (`re=1`), with the resolved PD being exactly the allocator-owned chain
+/// frame (`pd=`). `boot-uefi.ps1` hard-requires `OWNEDPT ok=1 stage=0`; this
+/// is the gate that lets the split path drop the `CR0.WP=0` window.
+fn write_ownedpt_line<E>(
+    owned: OwnedRoot,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "OWNEDPT ok=")?;
+    write_u64_dec(emit, u64::from(owned.ok))?;
+    write_str(emit, " stage=")?;
+    write_u64_dec(emit, u64::from(owned.stage))?;
+    write_str(emit, " fw=")?;
+    write_u64_hex(emit, owned.fw_cr3)?;
+    write_str(emit, " cr3=")?;
+    write_u64_hex(emit, owned.cr3)?;
+    write_str(emit, " pml4=")?;
+    write_u64_hex(emit, owned.pml4)?;
+    write_str(emit, " pdpt=")?;
+    write_u64_hex(emit, owned.pdpt)?;
+    write_str(emit, " pd=")?;
+    write_u64_hex(emit, owned.pd)?;
+    write_str(emit, " re=")?;
+    write_u64_dec(emit, u64::from(owned.rewalk))?;
+    write_str(emit, "\n")
+}
+
+/// Seed the kernel-owned root and switch `CR3` to it (S09 #42 slice3b, board
+/// #44).
+///
+/// Reads the firmware `CR3` once, builds a [`KernelRoot`] from it, pulls the
+/// three output frames from the caller's `FrameAllocator` via
+/// [`KernelRoot::extend_alloc`] (never re-issued while live), loads
+/// [`KernelRoot::root`] as `CR3`, then re-walks the probe VA through the new
+/// root. Success means the translation is byte-identical to firmware while
+/// the probe path's PD is now a writable kernel-owned frame — the structural
+/// replacement for the `CR0.WP=0` window that #37 used to mutate the
+/// read-only firmware PD.
+///
+/// Fail closed: an `extend_alloc` refusal returns the frames and leaves the
+/// firmware `CR3` loaded; a post-swap re-walk mismatch returns `ok=0` and the
+/// caller must not split (the new root is still a valid copy, so no
+/// exception escapes).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread with `cli` in effect: reads/writes
+/// `CR3`, dereferences physical tables through the identity map, and
+/// [`KernelRoot::extend_alloc`] writes the three fresh frames through
+/// [`phys_to_table_ptr_mut`].
+unsafe fn install_owned_root(
+    info: &BootInfo,
+    stack_base: u64,
+    alloc: &mut FrameAllocator,
+) -> OwnedRoot {
+    let fw_cr3 = cr3_pml4_base(read_cr3());
+    // Capture the firmware translation first: the post-swap check compares
+    // the full raw leaf + level, not merely "something resolved".
+    let before = walk_full_leaf_raw(fw_cr3, stack_base, |base| phys_to_table_ptr(info, base)).ok();
+    let mut root = KernelRoot::new(fw_cr3);
+    let chain = match root.extend_alloc(
+        stack_base,
+        |base| phys_to_table_ptr(info, base),
+        alloc,
+        |base| phys_to_table_ptr_mut(info, base),
+    ) {
+        Ok(chain) => chain,
+        Err(_) => return OwnedRoot::failed(1, fw_cr3),
+    };
+    // SAFETY: post-EBS boot thread, `cli` held by `efi_main`; the chain is a
+    // total copy of the firmware root with only this VA's path re-linked, so
+    // the executing code, stack, and every other translation stay mapped.
+    unsafe { write_cr3(root.root()) };
+    let after = walk_full_leaf_raw(root.root(), stack_base, |base| {
+        phys_to_table_ptr(info, base)
+    })
+    .ok();
+    let pd_loc = live_pd_table_for_va(root.root(), stack_base, |base| {
+        phys_to_table_ptr(info, base)
+    });
+    let rewalk =
+        before.is_some() && before == after && pd_loc == Some((chain.pd_base, chain.pd_index));
+    OwnedRoot {
+        ok: rewalk,
+        stage: if rewalk { 0 } else { 2 },
+        fw_cr3,
+        cr3: root.root(),
+        pml4: chain.pml4_base,
+        pdpt: chain.pdpt_base,
+        pd: chain.pd_base,
+        rewalk,
+    }
+}
+
 /// Live U-map install (S09 slice2bb, #30 wiring): allocate 4 frames from a
 /// `FrameAllocator` over `info`, resolve the live PT backing the 4 KiB-aligned
 /// `user_stack_base()` via [`live_pt_phys_for_va`] (never a caller literal),
@@ -2142,20 +2218,24 @@ unsafe fn install_user_stack_mapping(info: &BootInfo) -> bool {
 }
 
 /// Live-split enable switch (S09 slice2bk #30; root cause pinned by
-/// #40/slice2bu; re-enabled by #37). `false` kept the 2M-leaf split
-/// diagnostic-only (UMAP stage=2 rsn=7, no live store/swap) after the
-/// 2026-10-13 QEMU #PF proved the PD-slot store into the read-only firmware
-/// PD table (pdb=0xf803000, pdi=111) escaped fail-closed handling as a CPU
-/// exception. #37 re-enables the live swap by wrapping the PD-table stores in
-/// [`WpOffGuard`] (CR0.WP cleared for the scoped mutate+re-walk+rollback
-/// window, restored via RAII), the remedy for the RO-table #PF. Flipped to
-/// `true` only alongside a green QEMU proof on the same tree.
+/// #40/slice2bu; re-enabled structurally by #42 slice3b, board #44). `false`
+/// kept the 2M-leaf split diagnostic-only (UMAP stage=2 rsn=7, no live
+/// store/swap) after the 2026-10-13 QEMU #PF proved the PD-slot store into the
+/// read-only firmware PD table (pdb=0xf803000, pdi=111) escaped fail-closed
+/// handling as a CPU exception. #37 opened a scoped `CR0.WP=0` window; #44
+/// retires that window by swapping `CR3` to a [`KernelRoot`] whose PD is
+/// allocator-owned (the `OWNEDPT ok=1` gate), so the split store needs no
+/// WP-off window. Flipped to `true` only alongside a green QEMU proof on the
+/// same tree.
 const SPLIT_LIVE_SWAP_ENABLED: bool = true;
 
 /// Diag twin of [`install_user_stack_mapping`] (S09 slice2bd, #30; slice2be
-/// adds `rsn`; slice2bf adds `pd`; slice2bl adds the [`PtDump`] probe): same install, plus `(stage, rsn, nxe, base, pt_phys, pd_pte)` for the
-/// `UMAP` line plus the [`PtDump`] for the `PTDUMP` line. Stage 0 on success, else 1=alloc, 2=pt-resolve, 3=mut-map,
-/// 4=store-flush; `rsn` is the [`live_pt_resolve_detail`] reason on stage 2,
+/// adds `rsn`; slice2bf adds `pd`; slice2bl adds the [`PtDump`] probe; #44
+/// adds stage 5): same install, plus `(stage, rsn, nxe, base, pt_phys,
+/// pd_pte)` for the `UMAP` line plus the [`PtDump`] for the `PTDUMP` line.
+/// Stage 0 on success, else 1=alloc, 2=pt-resolve, 3=mut-map, 4=store-flush,
+/// 5=kernel-owned root (`OWNEDPT`; `rsn` then carries the [`OwnedRoot`]
+/// stage 1/2); `rsn` is the [`live_pt_resolve_detail`] reason on stage 2,
 /// else 0; `pd_pte` is the raw PD PTE ([`live_pd_pte_for_va]) or
 /// STRUCTURAL_FAIL when the upper walk misses. The dump is populated only
 /// on the quarantined stage=2 rsn=7 path (the exact probe frame the live
@@ -2181,7 +2261,28 @@ unsafe fn install_user_stack_mapping_diag(
             PtDump::empty(),
         );
     };
-    let cr3 = cr3_pml4_base(read_cr3());
+    // S09 #42 slice3b (board #44): build and load the kernel-owned shadow
+    // root BEFORE the probe PD is touched. `OWNEDPT ok=1` proves the new CR3
+    // translates this VA identically and that its PD is the allocator-owned
+    // chain frame, so the split below stores into writable RAM with WP=1 and
+    // no `CR0.WP=0` window is needed. Any refusal returns stage=5 with the
+    // firmware CR3 still loaded (extend failure) or the valid copy loaded
+    // (post-swap re-walk mismatch) — no U-map store, no exception.
+    let owned = unsafe { install_owned_root(info, stack_base, &mut alloc) };
+    let _ = write_ownedpt_line::<Infallible>(owned, &mut com1_emit);
+    if !owned.ok {
+        return (
+            false,
+            5,
+            owned.stage,
+            nxe_enabled,
+            stack_base,
+            STRUCTURAL_FAIL as u64,
+            STRUCTURAL_FAIL as u64,
+            PtDump::empty(),
+        );
+    }
+    let cr3 = owned.cr3;
     let pd_raw = live_pd_pte_for_va(cr3, stack_base, |base| phys_to_table_ptr(info, base))
         .unwrap_or(STRUCTURAL_FAIL as u64);
     let (pt_opt, rsn) =
@@ -2373,6 +2474,25 @@ unsafe fn install_user_stack_mapping_diag(
                     PtDump::empty(),
                 );
             };
+            // S09 #42 slice3b (board #44): the split target MUST be the
+            // allocator-owned PD frame the loaded kernel root points at, not
+            // a firmware table. This is the structural replacement for the
+            // #37 CR0.WP=0 window: the store is a plain write to fresh,
+            // writable RAM, so a mismatch here is refused rather than
+            // mutated under a WP-off window.
+            if pd_table_phys != owned.pd {
+                let _ = alloc.free(pt_frame, 1);
+                return (
+                    false,
+                    3,
+                    0,
+                    nxe_enabled,
+                    stack_base,
+                    STRUCTURAL_FAIL as u64,
+                    pd_raw,
+                    PtDump::empty(),
+                );
+            }
             let pd_ptr_opt = unsafe { phys_to_table_ptr_mut(info, pd_table_phys) };
             let pt_new_opt = unsafe { phys_to_table_ptr_mut(info, pt_frame) };
             let (Some(pd_ptr), Some(pt_new_ptr)) = (pd_ptr_opt, pt_new_opt) else {
@@ -2389,20 +2509,19 @@ unsafe fn install_user_stack_mapping_diag(
                 );
             };
             // S09 slice2bk; retargeted to the PD table frame by #41 (#37a);
-            // RO-but-present handling moved to the CR0.WP window by #37.
+            // structural writability fixed by #44 (allocator-owned PD).
             // Fail-closed presence gate. The 2026-10-13 QEMU run
             // triple-faulted at the PD-slot store `(*pd_ptr)[pd_idx] =
             // new_pd` (CR2=0xf803378 = pd_table_phys 0xf803000 + pd_idx
-            // 111*8; #40 pinned pdb/pdi live). That 0xf803000 frame is the
-            // read-only firmware PD table, not the freshly allocated PT
-            // frame. `table_base_in_boot_map` only proves BootInfo
-            // containment, not live-PTE presence, so every frame a live
-            // store targets is probed through the live walker and refused
-            // stage=3 (no live mutation, frame freed) unless PRESENT:
-            // pd_table_phys (the proven faulting split-swap store) and
-            // pt_frame (the split_2m_leaf_fill store). PRESENT-but-read-only
-            // is no longer refused — #37 handles it with the CR0.WP window
-            // below (WP=0 permits the CPL0 store).
+            // 111*8; #40 pinned pdb/pdi live). That 0xf803000 frame was the
+            // read-only firmware PD table. Under #44 the loaded CR3 resolves
+            // this path to the kernel-owned PD (`owned.pd`), so the store no
+            // longer depends on firmware table permissions. The presence
+            // gate stays as defense-in-depth: `table_base_in_boot_map` only
+            // proves BootInfo containment, not live-PTE presence, so every
+            // frame a live store targets is still probed through the live
+            // walker and refused stage=3 (no live mutation, frame freed)
+            // unless PRESENT: pd_table_phys and pt_frame.
             let frame_present = |frame: u64| match walk_full_leaf_flags(cr3, frame, |base| unsafe {
                 phys_to_table_ptr(info, base)
             }) {
@@ -2422,14 +2541,6 @@ unsafe fn install_user_stack_mapping_diag(
                     PtDump::empty(),
                 );
             }
-            // S09 #37 (REVIEW #847): open the CR0.WP-off window BEFORE the
-            // first store into the read-only PD table and keep it alive
-            // through the re-walk and the re-walk-failure rollback store
-            // below. RAII `Drop` restores WP on every exit — the
-            // split/encode early returns and the rollback return included.
-            // `cli` is held for the whole call (`efi_main`), so this is
-            // single-CPU safe.
-            let _wp_guard = unsafe { WpOffGuard::enter() };
             if unsafe { split_2m_leaf_fill(pd_raw, &mut *pt_new_ptr).is_none() } {
                 let _ = alloc.free(pt_frame, 1);
                 return (
@@ -6447,6 +6558,35 @@ mod tests {
     }
 
     #[test]
+    fn ownedpt_line_pins_exact_shape() {
+        // S09 #42 slice3b (board #44): host backstop for the live OWNEDPT
+        // gate shape. The guest writer shares this body, so format drift
+        // fails here before it can weaken the e2e `OWNEDPT ok=1` pin.
+        let mut out = Vec::new();
+        write_ownedpt_line::<core::convert::Infallible>(
+            OwnedRoot {
+                ok: true,
+                stage: 0,
+                fw_cr3: 0x07f0_1000,
+                cr3: 0x0f80_3000,
+                pml4: 0x0f80_3000,
+                pdpt: 0x0f80_4000,
+                pd: 0x0f80_5000,
+                rewalk: true,
+            },
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "OWNEDPT ok=1 stage=0 fw=0x7f01000 cr3=0xf803000 pml4=0xf803000 pdpt=0xf804000 pd=0xf805000 re=1\n"
+        );
+    }
+
+    #[test]
     fn ptdump_line_pins_exact_shape() {
         // S09 slice2bl (#30, REVIEW #749): host backstop for the live
         // PTDUMP probe shape. The guest writer shares this body, so a
@@ -7393,14 +7533,14 @@ mod tests {
 
     #[test]
     fn presence_gate_refuses_absent_frames() {
-        // S09 slice2bk (#30), retargeted by #41 (#37a), retargeted again by
         // #37 (REVIEW #847): the 2026-10-13 QEMU run faulted (#PF U=0 W=1
         // P=1) at the PD-slot swap store into the read-only firmware PD
-        // table (pdb=0xf803000, pdi=111, pinned live by #40). The gate now
-        // refuses only non-PRESENT frames (no mapping at all faults
-        // regardless of CR0.WP). A PRESENT-but-read-only frame is handled by
-        // the `WpOffGuard` CR0.WP window, so the old WRITABLE requirement
-        // must be gone or the const flip still refuses stage=3.
+        // table (pdb=0xf803000, pdi=111, pinned live by #40). #44 retires the
+        // CR0.WP=0 window by loading a kernel-owned root whose PD is fresh
+        // writable RAM, so the presence gate remains as defense-in-depth (an
+        // unmapped frame faults regardless of CR0.WP) and the old WRITABLE
+        // requirement stays gone: writability is now structural (owned frame),
+        // not a permission bit the gate checks.
         use baseos_kernel::page_table::PageFlags;
         let rw = PageFlags::PRESENT.union(PageFlags::WRITABLE);
         let ro = PageFlags::PRESENT;
@@ -7408,7 +7548,7 @@ mod tests {
         assert!(gate(rw));
         assert!(
             gate(ro),
-            "RO-but-present must pass: the WP window handles it"
+            "RO-but-present passes: the split target is the owned PD, not firmware"
         );
         assert!(!gate(PageFlags::empty()), "absent frames must fail closed");
         // NOTE: the needles are built via concat so this test's own source
@@ -7422,62 +7562,51 @@ mod tests {
             SRC.contains(concat!("frame_present", "(pt_frame)")),
             "presence gate must still probe the split_2m_leaf_fill frame"
         );
-    }
-
-    #[test]
-    fn wp_guard_spans_swap_and_rollback_stores() {
-        // S09 #37 (REVIEW #847): the CR0.WP-off window must open before the
-        // first read-only PD-table store and remain in lexical scope through
-        // the re-walk-failure rollback store, or the rollback #PFs with WP=1
-        // (the #30 fail-open on the failure path). Pin the RAII guard
-        // declaration order against both stores source-side (the host cannot
-        // execute the privileged window). NOTE: needles via concat so this
-        // test's own source cannot self-match them through `include_str!`.
-        const SRC: &str = include_str!("main.rs");
-        let guard = SRC
-            .find(concat!(
-                "let _wp_guard = unsafe { WpOffGuard",
-                "::enter() };"
-            ))
-            .expect("live path must open a WpOffGuard window");
-        let swap = SRC
-            .find(concat!("(*pd_ptr)[pd_idx] = ", "new_pd;"))
-            .expect("swap store present");
-        let rollback = SRC
-            .find(concat!("(*pd_ptr)[pd_idx] = ", "pd_raw;"))
-            .expect("rollback store present");
-        assert!(guard < swap, "WP window must open before the swap store");
         assert!(
-            guard < rollback,
-            "WP window must open before the rollback store (REVIEW #847)"
-        );
-        assert!(
-            SRC.contains(concat!("impl Drop for ", "WpOffGuard")),
-            "RAII restore of the saved raw CR0 is required"
+            SRC.contains(concat!("pd_table_phys != ", "owned.pd")),
+            "the split target must be gated to the kernel-owned PD frame (#44)"
         );
     }
 
     #[test]
-    fn wp_guard_enter_asserts_wp_was_set() {
-        // S09 #37 follow-up (REVIEW #850 finding 1): `WpOffGuard::enter` must
-        // fail loud when the saved CR0 lacks WP, otherwise a future WP=0 boot
-        // would silently succeed the read-only PD store for the wrong reason.
-        // Host cannot execute the privileged window, so pin the guard
-        // source-side: the `cr0_wp_enabled(saved)` assert precedes the
-        // `write_cr0(clear_cr0_wp(saved))` that actually clears WP.
+    fn owned_root_replaces_wp_off_window() {
+        // S09 #42 slice3b (board #44): extending the root from the allocator
+        // and loading it as CR3 makes the split target writable RAM, so the
+        // #37 `CR0.WP=0` window is retired. Host cannot execute the guest
+        // path, so pin the three load-bearing pieces source-side: the guest
+        // seeds `KernelRoot` from firmware CR3, the frames come from
+        // `extend_alloc`, the new root is loaded with `write_cr3`, and no
+        // WP-off helper is referenced anywhere in the guest.
         // NOTE: needles via concat so this test's own source cannot
         // self-match them through `include_str!`.
         const SRC: &str = include_str!("main.rs");
-        let assert_pos = SRC
-            .find(concat!("cr0_wp_enabled(", "saved),"))
-            .expect("enter() must assert the saved CR0 had WP set");
-        let clear_pos = SRC
-            .find(concat!("write_cr0(clear_cr0_wp(", "saved));"))
-            .expect("enter() must still clear only WP");
         assert!(
-            assert_pos < clear_pos,
-            "the WP invariant assert must precede the clearing store"
+            SRC.contains(concat!("KernelRoot::", "new(fw_cr3)")),
+            "bring-up must seed the root from firmware CR3 exactly once"
         );
+        assert!(
+            SRC.contains(concat!("root.", "extend_alloc(")),
+            "output frames must come from the allocator-owned extend path"
+        );
+        assert!(
+            SRC.contains(concat!("write_cr3(", "root.root())")),
+            "the kernel-owned root must be loaded as CR3"
+        );
+        assert!(
+            SRC.contains(concat!("walk_full_leaf_raw(", "root.root()")),
+            "the post-swap translation must be re-walked before the split"
+        );
+        assert!(
+            !SRC.contains(concat!("WpOff", "Guard")),
+            "the CR0.WP-off window must be retired once the PD is owned"
+        );
+        assert!(
+            !SRC.contains(concat!("clear_cr0_", "wp(")),
+            "no guest code may clear CR0.WP after #44"
+        );
+        // The split/rollback stores must still both exist.
+        assert!(SRC.contains(concat!("(*pd_ptr)[pd_idx] = ", "new_pd;")));
+        assert!(SRC.contains(concat!("(*pd_ptr)[pd_idx] = ", "pd_raw;")));
     }
 
     #[test]
@@ -7486,23 +7615,20 @@ mod tests {
         // NAMING both non-maskable exposure windows and pinning the
         // scratch-IDT window's bound. `cli` + the `pushfq` IF-gate mask
         // maskable IRQs but not NMI (vector 2) or MCE (vector 18), so the
-        // accepted-risk contract is two windows:
+        // accepted-risk contract was two windows:
         //   (A) scratch-IDT window: both slots non-present -> an in-window
         //       NMI/MCE triple-faults loudly (shape pinned by
         //       `trystore_scratch_idt_fields_only_vector14_nmi_mce_fail_loud`,
         //       live readback by the `TRYSTORE-NMI` line); its bound is the
         //       `lidt` install -> the two probe stores -> the `lidt` restore.
-        //   (B) the CR0.WP-off window: `WpOffGuard` (RAII) spans the swap +
-        //       re-walk + rollback stores; an in-window NMI/MCE runs the
-        //       firmware handler with WP=0 (accepted risk; board #42 is the
-        //       structural fix). Its bound is pinned here too (REVIEW #859
-        //       nit: keep #34's "both windows bounded" claim self-contained,
-        //       not only in `wp_guard_spans_swap_and_rollback_stores`).
+        //   (B) the CR0.WP-off window: retired by S09 #42 slice3b (board
+        //       #44). The split now mutates the allocator-owned PD under the
+        //       loaded kernel root (`OWNEDPT ok=1`), so `CR0.WP` is never
+        //       cleared and there is no WP-off non-maskable window left.
         // Host cannot execute either privileged window, so pin (A)'s bounds
-        // and (B)'s naming + RAII restore + order source-side. NOTE: needles
-        // via concat so this test's own source cannot self-match them through
-        // `include_str!`; the named-doc phrase below must not appear
-        // contiguously in this test body.
+        // source-side and pin (B)'s retirement. NOTE: needles via concat so
+        // this test's own source cannot self-match them through
+        // `include_str!`.
         const SRC: &str = include_str!("main.rs");
         let install = SRC
             .find(concat!(
@@ -7526,34 +7652,19 @@ mod tests {
             install < store_low && store_low < store_high && store_high < restore,
             "the scratch-IDT window must bound exactly the two probe stores"
         );
-        // (B) the CR0.WP-off window must be named and RAII-restored.
+        // (B) retired by #44: no WP-off RAII token and no CR0.WP clear in
+        // the guest any more. The split target is gated to the owned PD.
         assert!(
-            SRC.contains(concat!("the non-maskable window ", "named by #34")),
-            "the CR0.WP-off window must be named in the WpOffGuard doc"
+            !SRC.contains(concat!("WpOff", "Guard")),
+            "the WP-off window must be retired, not merely unused"
         );
         assert!(
-            SRC.contains(concat!("impl Drop for ", "WpOffGuard")),
-            "the CR0.WP-off window must restore CR0 via RAII"
+            !SRC.contains(concat!("clear_cr0_", "wp(")),
+            "no guest code may clear CR0.WP after #44"
         );
-        // (B) bound, self-contained (REVIEW #859 nit): the RAII window must
-        // open before BOTH the swap store and the rollback store, so the #34
-        // "both windows bounded" claim no longer rests on a same-tree sibling
-        // test alone. Cross-ref: `wp_guard_spans_swap_and_rollback_stores`.
-        let wp_enter = SRC
-            .find(concat!(
-                "let _wp_guard = unsafe { WpOffGuard",
-                "::enter() };"
-            ))
-            .expect("the CR0.WP-off window must open a WpOffGuard scope");
-        let wp_swap = SRC
-            .find(concat!("(*pd_ptr)[pd_idx] = ", "new_pd;"))
-            .expect("PD-split swap store must exist");
-        let wp_rollback = SRC
-            .find(concat!("(*pd_ptr)[pd_idx] = ", "pd_raw;"))
-            .expect("PD-split rollback store must exist");
         assert!(
-            wp_enter < wp_swap && wp_enter < wp_rollback,
-            "the CR0.WP-off window must bound both the swap and rollback stores"
+            SRC.contains(concat!("pd_table_phys != ", "owned.pd")),
+            "the split must be structurally gated to the owned PD"
         );
     }
 

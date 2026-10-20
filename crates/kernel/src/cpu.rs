@@ -1428,6 +1428,23 @@ pub unsafe fn read_cr3() -> u64 {
     value
 }
 
+/// Load `CR3` (PML4 base) on the boot CPU (S09 #42 slice3b, board #44).
+///
+/// Used once at bring-up after the kernel-owned shadow chain is built: the
+/// firmware root is replaced by [`crate::page_table::KernelRoot::root`], so
+/// the probe path's PD frame is kernel-owned and writable with `CR0.WP=1`.
+/// Deliberately omits `options(nomem)` so the CR3 load orders against the
+/// preceding shadow-chain stores.
+///
+/// # Safety
+/// Same contract as [`read_cr3`]: CPL0 guest, boot thread post-`EBS`, with
+/// interrupts masked (`cli`). `value` must be a 4 KiB-aligned physical PML4
+/// base whose complete table tree maps the executing code, stack, and all
+/// data touched before the next switch. Host tests never execute this.
+pub unsafe fn write_cr3(value: u64) {
+    core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+}
+
 /// Read the live `EFER` (Extended Feature Enable Register) on the boot CPU
 /// (S05 slice 6).
 ///
