@@ -6098,10 +6098,11 @@ Format per entry (per `implementation-guide.md` §31):
 
 ## S09 #42 slice 3 -- allocator-owned extend hands frames out exactly once (board #43)
 
-- **Decision:** Add `KernelRoot::extend_alloc` (`27f1204`): it pulls all six
-  output frames (PML4/PDPT/PD for the chain plus the three resolve frames)
-  from the caller's `FrameAllocator` through a caller-supplied `alloc`
-  closure, so no frame can be re-issued by a later phase. On any failure
+- **Decision:** Add `KernelRoot::extend_alloc` (`27f1204`): it pulls exactly
+  three output frames (PML4/PDPT/PD for the chain) from the caller's
+  `FrameAllocator` through a caller-supplied `alloc` closure, so no frame
+  can be re-issued by a later phase. `resolve` only maps those same three
+  bases to writable table buffers; it allocates nothing. On any failure
   (resolver miss, walk refusal, allocator exhaustion) every frame allocated
   so far is returned and `root()` is left unchanged. `ca4b075` is the
   interim REVIEW #873 Finding 2 fix: `KernelRoot` tracks the current
@@ -6161,9 +6162,14 @@ Format per entry (per `implementation-guide.md` §31):
   re=1` and `UMAP pt=0x7000`; the split store no longer runs under
   `CR0.WP=0`.
 - **Final:** Kernel-owned root is live and gates the boot; WP-off split
-  window retired on the owned path. Residual: the guest still derived a
-  fresh `FrameAllocator` per phase, so a later phase could re-issue a frame
-  the stack mount still owned. Next: slice 3c threading.
+  window retired on the owned path. Scope note: the owned root is a total
+  copy of the firmware root, but only the probe path's PML4/PDPT/PD are
+  allocator-owned; the 2 MiB split target is the owned PD, and every other
+  translation still references firmware tables ("retire RO firmware PT
+  deps" is scoped to the split/probe path, not all translations). Residual:
+  the guest still derived a fresh `FrameAllocator` per phase, so a later
+  phase could re-issue a frame the stack mount still owned. Next: slice 3c
+  threading.
 
 ## S09 #42 slice 3c -- one FrameAllocator across post-EBS phases (board #45)
 
@@ -6201,6 +6207,8 @@ Format per entry (per `implementation-guide.md` §31):
   test now keeps the split PT live and frees the try-store frame instead of
   counting the probe as live.
 - **Final:** #45 CLOSED; one boot-thread allocator now owns every post-EBS
-  frame and `ALLOCOR` reports the live view. Remaining S09: #36 RMBZ
-  reserved-class audit. #42 can close once this worklog backfill is
-  reviewed.
+  frame and `ALLOCOR` reports the live view. REVIEW #889 accepted the code
+  and test evidence and flagged this backfill: the slice-3 entry now says
+  three output frames (not six), matching the three `alloc` calls, and the
+  owned-root scope note above prevents overreading "retire RO firmware PT
+  deps". Remaining S09: #36 RMBZ reserved-class audit. #42 CLOSED.
