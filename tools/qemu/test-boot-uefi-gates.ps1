@@ -65,6 +65,7 @@ $y = Get-Pat "trystorePat"
 $yn = Get-Pat "trystoreNmiPat"
 $t = Get-Pat "trPat"
 $s = Get-Pat "ustackPat"
+$pr = Get-Pat "procPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
 # so w=10 cannot match via the w=1 substring. Match the literal suffix
@@ -172,6 +173,15 @@ if (($yn -notlike '*TRYSTORE-NMI ok=1 *') -or (-not $yn.Contains('nmi=0[ \t]')) 
 # newline-split pairs all fail (fail-closed value gate).
 if (($s -notlike '*USTACK ok=1 *') -or (-not $s.Contains('[^\r\n]*label=valid')) -or ($s -notlike '*label=valid(\s|$)*')) {
   Write-Output "GATE TEST FAIL (USTACK pattern missing ok=1/valid-label tightening)"
+  exit 1
+}
+# S10 slice2 (board #49) live process lifecycle: pattern must carry the
+# literal space after `ok=1` (boundary), mid-line `spawned=2[ \t]` /
+# `terminated=2[ \t]` pins (a `\s` there would match `\n` and false-pass a
+# split pair), and a line-terminal `released=3(\s|$)` value pin so ok=0,
+# short counts, missing fields, and newline splits all fail.
+if (($pr -notlike '*PROC ok=1 *') -or (-not $pr.Contains('spawned=2[ \t]')) -or (-not $pr.Contains('[^\r\n]*terminated=2[ \t]')) -or ($pr -notlike '*released=3(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (PROC pattern missing ok=1/spawned/terminated/released tightening: $pr)"
   exit 1
 }
 # S09 slice2l TR gate (REVIEW #648 risk 1 load-bearing gap: TR liveness was
@@ -286,7 +296,15 @@ $cases = @(
   @("S-refuse-walk", $s, "USTACK ok=1 label=walk-failed`n", $false, "walk-failed label fails wired gate"),
   @("S-nolabel", $s, "USTACK ok=1`n", $false, "missing label fails"),
   @("S-ten", $s, "USTACK ok=10 label=valid`n", $false, "ok=10 fails"),
-  @("S-split", $s, "USTACK ok=1`n label=valid`n", $false, "newline-split fails")
+  @("S-split", $s, "USTACK ok=1`n label=valid`n", $false, "newline-split fails"),
+  @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=3`n", $true, "live lifecycle counts pass"),
+  @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0`n", $false, "ok=0 fails fail-closed"),
+  @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=3`n", $false, "short spawn count fails"),
+  @("P-term1", $pr, "PROC ok=1 spawned=2 terminated=1 released=3`n", $false, "short terminate count fails"),
+  @("P-rel2", $pr, "PROC ok=1 spawned=2 terminated=2 released=2`n", $false, "short release count fails"),
+  @("P-ten", $pr, "PROC ok=10 spawned=2 terminated=2 released=3`n", $false, "ok=10 fails"),
+  @("P-norel", $pr, "PROC ok=1 spawned=2 terminated=2`n", $false, "missing released fails"),
+  @("P-split", $pr, "PROC ok=1 spawned=2`n terminated=2 released=3`n", $false, "newline-split fails")
 )
 
 $failed = 0
@@ -305,5 +323,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (97/97)"
+Write-Output "GATE TEST PASS (105/105)"
 exit 0

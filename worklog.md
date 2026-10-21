@@ -6302,3 +6302,46 @@ Format per entry (per `implementation-guide.md` §31):
   give each a frame, terminate 1, and the survivor's handle count/frames are
   unchanged. Remaining S10: live spawn/terminate wiring, handle/address-space
   ownership, IPC, and resource-cleanup proof (roadmap verification verbs).
+
+
+## S10 slice2 -- live process spawn/terminate/cleanup proof (board #49)
+
+- **Decision:** Wire the skeleton into the guest right after the `ALLOCOR`
+  line: `probe_process_lifecycle` spawns pids 1/2 through the real
+  `ProcessTable`, starts both, registers allocator-owned frame descriptors
+  from the SAME `FrameAllocator` threaded since S09 #42 slice3c (1+2 pages on
+  pid 1, 1 page on pid 2), terminates pid 1 first and asserts pid 2's handle
+  table/frames are untouched, terminates pid 2, then frees every probe frame
+  back into that allocator. Success emits
+  `PROC ok=1 spawned=2 terminated=2 released=3`; any refusal emits the zeroed
+  `ok=0` shape and the boot continues.
+- **Why:** The S10 verification verb is live lifecycle + cleanup, and the
+  cheapest honest proof is the smallest one that exercises spawn, a state
+  transition, resource registration, survivor isolation, and handle release.
+  Reusing allocator output (never a fabricated descriptor) keeps the S09
+  frame-discipline invariant, and freeing the frames back makes a leak or a
+  double-owned descriptor show up as a `free` refusal instead of silent
+  bookkeeping.
+- **Alternatives:** IPC in the same slice (rejected: separate roadmap
+  concept, would grow the slice); host-only cleanup proof (rejected: board
+  #49 explicitly asks for the guest proof); record a page-table root for one
+  process (rejected: no live address-space owner yet, a frame run is the
+  allocator's real output); keep probe frames allocated to end of boot
+  (rejected: hides cleanup drift and burns the allocator).
+- **Expected:** workspace host 353 passed / 1 ignored (kernel 251 + boot-uefi
+  71 + boot-info 21 + 4 + 4 + 2); fmt clean; host and UEFI-target clippy
+  clean; gates 105/105; QEMU PASS with `PROC ok=1 spawned=2 terminated=2
+  released=3`.
+- **Measured (2026-10-20, Win11):** kernel 251 passed / 1 ignored, boot-uefi
+  71 passed (2 new: success shape + frame-exhaustion fail-closed),
+  workspace host 353 passed / 1 ignored; `cargo fmt --all` clean; `cargo
+  clippy --all-targets -- -D warnings` clean; `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean;
+  gates 105/105 (8 new PROC cases); `boot-uefi.ps1` UEFI BOOT PASS exit 0,
+  guest 243712 bytes, serial 3052 bytes with
+  `OWNEDPT ok=1 ... re=1`, `PROC ok=1 spawned=2 terminated=2 released=3`,
+  `USTACK ok=1 label=valid`.
+- **Final:** #49 CLOSED. Cheapest disconfirm: drop `HandleTable::clear()` in
+  `terminate` (or the survivor-isolation guard) and `released` shrinks /
+  `PROC ok=0` prints, so e2e fails on the gate rather than a silent pass.
+  Next S10 work is handle/address-space ownership then IPC.
