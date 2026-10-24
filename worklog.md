@@ -6319,9 +6319,11 @@ Format per entry (per `implementation-guide.md` §31):
   cheapest honest proof is the smallest one that exercises spawn, a state
   transition, resource registration, survivor isolation, and handle release.
   Reusing allocator output (never a fabricated descriptor) keeps the S09
-  frame-discipline invariant, and freeing the frames back makes a leak or a
-  double-owned descriptor show up as a `free` refusal instead of silent
-  bookkeeping.
+  frame-discipline invariant. Returning the frames through the allocator
+  catches allocation leaks and allocator-level double frees (a refused `free`
+  prints `ok=0`); descriptor double-ownership is caught separately by the
+  `frames_owned()` / `owns_frame()` checks, because `terminate` only clears the
+  handle table until slice3 routes release through the allocator.
 - **Alternatives:** IPC in the same slice (rejected: separate roadmap
   concept, would grow the slice); host-only cleanup proof (rejected: board
   #49 explicitly asks for the guest proof); record a page-table root for one
@@ -6341,6 +6343,13 @@ Format per entry (per `implementation-guide.md` §31):
   guest 243712 bytes, serial 3052 bytes with
   `OWNEDPT ok=1 ... re=1`, `PROC ok=1 spawned=2 terminated=2 released=3`,
   `USTACK ok=1 label=valid`.
+- **Review fix (REVIEW #902, 2026-10-23):** the probe now records every
+  allocator run in `ProbeRuns` the moment `alloc` returns and frees all
+  recorded runs on every exit, so a mid-probe `?` refusal cannot strand frames
+  in the shared allocator; the frame-exhaustion test asserts
+  `free_pages() == free_before`. The overclaim above was corrected: allocator
+  `free` refusals catch allocation leaks/double frees, while descriptor
+  double-ownership is pinned by the per-process frame checks.
 - **Final:** #49 CLOSED. Cheapest disconfirm: drop `HandleTable::clear()` in
   `terminate` (or the survivor-isolation guard) and `released` shrinks /
   `PROC ok=0` prints, so e2e fails on the gate rather than a silent pass.

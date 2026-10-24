@@ -4626,17 +4626,78 @@ fn write_proc_line<E>(
     write_str(emit, "\n")
 }
 
+/// Frame runs handed out to the lifecycle probe, recorded the moment
+/// [`FrameAllocator::alloc`] returns so every refusal exit can return them to
+/// the same allocator (REVIEW #902 finding 1: a mid-probe `?` must not leak
+/// frames into later boot phases). Capacity is sized for the probe's fixed
+/// demand (three runs, headroom for one more).
+struct ProbeRuns {
+    runs: [(u64, u64); 4],
+    len: usize,
+}
+
+impl ProbeRuns {
+    fn new() -> Self {
+        Self {
+            runs: [(0, 0); 4],
+            len: 0,
+        }
+    }
+
+    /// Record one allocator run. Callers record immediately after a
+    /// successful `alloc`, so a later `?` cannot strand it.
+    fn record(&mut self, base: u64, pages: u64) {
+        if self.len < self.runs.len() {
+            self.runs[self.len] = (base, pages);
+            self.len += 1;
+        }
+    }
+
+    /// Free every recorded run back through the allocator. Returns `false`
+    /// if any `free` was refused (leak, double-free, outside-map), which the
+    /// caller turns into the fail-closed `ok=0` shape.
+    fn release(&mut self, alloc: &mut FrameAllocator) -> bool {
+        let mut ok = true;
+        for i in 0..self.len {
+            if alloc.free(self.runs[i].0, self.runs[i].1).is_err() {
+                ok = false;
+            }
+        }
+        self.len = 0;
+        ok
+    }
+}
+
 /// Drive the S10 process lifecycle through the real [`ProcessTable`] over
 /// allocator-owned frames (S09 #42 discipline: record exactly the frames the
 /// allocator handed out, never a fabricated descriptor). Returns
 /// `(spawned, terminated, released)` on success; `None` on any refusal so the
 /// caller emits the fail-closed `ok=0` shape.
 ///
+/// `released` counts *handles* (2 on pid 1 + 1 on pid 2), while the probe
+/// holds 4 frame pages across those 3 runs (1 + 2 + 1).
+///
 /// Cheapest disconfirm: terminate pid 1 first and assert pid 2's handle table
 /// and owned frames are untouched (survivor isolation), then terminate pid 2.
-/// Every allocated frame run is freed back into the same allocator, so a
-/// leaked or double-owned descriptor shows up as a `free` refusal.
+/// Every recorded run is returned through the allocator on both the success
+/// and refusal paths, so an allocation leak or an allocator-level double
+/// free/refusal prints `PROC ok=0`; descriptor double-ownership is caught by
+/// the per-process `frames_owned()`/`owns_frame()` checks (`terminate` itself
+/// only clears the handle table until slice3 routes release through the
+/// allocator).
 fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64)> {
+    let mut runs = ProbeRuns::new();
+    let outcome = lifecycle_attempt(alloc, &mut runs);
+    let released = runs.release(alloc);
+    match outcome {
+        Some(counts) if released => Some(counts),
+        _ => None,
+    }
+}
+
+/// `process_lifecycle_steps` body; allocations are recorded in `runs` right
+/// after they succeed so the wrapper frees them on any `?` refusal.
+fn lifecycle_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<(u64, u64, u64)> {
     let mut table = ProcessTable::new();
     table.spawn(1).ok()?;
     table.spawn(2).ok()?;
@@ -4649,16 +4710,19 @@ fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64)
         return None;
     }
     let f1 = alloc.alloc(1)?;
+    runs.record(f1, 1);
     table
         .get_mut(1)?
         .register(Resource::frame(f1, 1).ok()?)
         .ok()?;
     let f2 = alloc.alloc(2)?;
+    runs.record(f2, 2);
     table
         .get_mut(1)?
         .register(Resource::frame(f2, 2).ok()?)
         .ok()?;
     let f3 = alloc.alloc(1)?;
+    runs.record(f3, 1);
     table
         .get_mut(2)?
         .register(Resource::frame(f3, 1).ok()?)
@@ -4681,9 +4745,6 @@ fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64)
     if r2 != 1 || !table.is_empty() {
         return None;
     }
-    alloc.free(f1, 1).ok()?;
-    alloc.free(f2, 2).ok()?;
-    alloc.free(f3, 1).ok()?;
     Some((spawned, 2, r1 + r2))
 }
 
@@ -8105,6 +8166,7 @@ mod tests {
             baseos_boot_info::MemoryKind::Usable
         )));
         let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let free_before = alloc.free_pages();
         let mut text = Vec::new();
         let ok = probe_process_lifecycle::<core::convert::Infallible>(&mut alloc, &mut |b| {
             text.push(b);
@@ -8114,5 +8176,8 @@ mod tests {
         assert!(!ok);
         let line = core::str::from_utf8(&text).unwrap();
         assert_eq!(line, "PROC ok=0 spawned=0 terminated=0 released=0\n");
+        // REVIEW #902 finding 1: the frame taken before the refusal must be
+        // returned, not stranded in the allocator used by later boot phases.
+        assert_eq!(alloc.free_pages(), free_before);
     }
 }
