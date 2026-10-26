@@ -6399,3 +6399,39 @@ Format per entry (per `implementation-guide.md` §31):
   false (or drop the root from the handle table) and `ReleaseFailed` /
   `free_pages()` mismatch flips the line to `ok=0`; the host release-failure
   test pins the error path. Next S10 work is IPC.
+
+## S10 #50a -- enforce single address-space root at insert (board #52, REVIEW #905)
+
+- **Decision:** Move the single-root guard from `Process::own_address_space`
+  into `HandleTable::insert`, so every recording path (`register` included)
+  refuses a second `ResourceKind::PageTable` with `AddressSpaceExists` before
+  mutating the table. Document the drain contract explicitly: a releaser that
+  returns `false` receives and must retain the descriptor, because
+  `terminate_with` drops its own copy; `ReleaseFailed` reports incomplete
+  cleanup but does not carry resources back.
+- **Why:** REVIEW #905 found `register` bypassed the guard, allowing two roots
+  while `address_space()` reported only the first and terminate drained both.
+  The #50 worklog claim that cleanup "can never face two candidate address
+  spaces" was therefore false for `register` callers. #51/IPC selects a root
+  via `address_space()`, so the invariant had to hold on all paths first.
+- **Alternatives:** Keep the check only in `own_address_space` and audit
+  callers (rejected: future `register` callers can silently reintroduce it);
+  change `ReleaseFailed` to return the failed descriptors (rejected for this
+  slice: would reshape the API before IPC; the contract is now explicit and
+  test-pinned).
+- **Expected:** kernel 257 passed / 1 ignored (2 new: register bypass test,
+  refused-release-retains test), workspace host 359 passed / 1 ignored; fmt
+  clean; host and UEFI-target clippy clean; gates 105/105; QEMU unchanged
+  PASS with the same `PROC ok=1 ... roots=2` line.
+- **Measured (2026-10-26, Win11):** kernel 257 passed / 1 ignored (16 process
+  tests), boot-uefi 71, boot-info 21, 4 + 4 + 2 → workspace host 359 passed /
+  1 ignored; `cargo fmt --all -- --check` clean; `cargo clippy --all-targets
+  -- -D warnings` clean; `cargo clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -- -D warnings` clean; gates 105/105; `boot-uefi.ps1`
+  UEFI BOOT PASS exit 0, guest 250880 bytes, serial 3068 bytes,
+  `PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`.
+- **Final:** #52 CLOSED. Cheap disconfirm is the new host test: the exact
+  `own_address_space(0x9000); register(page_table(0xA000))` sequence now
+  returns `AddressSpaceExists` with `address_space() == Some(0x9000)` and one
+  handle (it succeeded before this slice). Next S10 work is IPC (#51).
+

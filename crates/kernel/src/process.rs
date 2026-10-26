@@ -18,17 +18,21 @@
 //! Resource ownership stub: a process only *records* descriptors handed out
 //! by the allocator-owned page-table/CR3 discipline (S09 #42); `Resource::
 //! frame`/`page_table` validate the descriptor shape but never touch firmware
-//! page tables. A process owns at most one address-space root
-//! ([`Process::own_address_space`]). Termination clears only that process's
-//! handle table — the cheap disconfirm is a two-process test asserting the
-//! survivor's handles and frames are untouched.
+//! page tables. A process owns at most one address-space root; the invariant
+//! is enforced in [`HandleTable::insert`], so both `register` and
+//! `own_address_space` refuse a second root (`AddressSpaceExists`) without
+//! mutation. Termination clears only that process's handle table — the cheap
+//! disconfirm is a two-process test asserting the survivor's handles and
+//! frames are untouched.
 //!
 //! Slice 3 adds the allocator-owned cleanup path: [`Process::terminate_with`]
 //! drains the owned descriptors through a caller-supplied releaser, so a
 //! terminate returns its frames and page-table root exactly once and a
 //! refused release surfaces as [`ProcessError::ReleaseFailed`] rather than a
 //! silent leak. Release stays a callback because this module must not depend
-//! on the frame allocator (no_std, host-testable in isolation).
+//! on the frame allocator (no_std, host-testable in isolation). A releaser
+//! returning `false` must retain the descriptor it was handed (see
+//! [`HandleTable::drain_with`]); the error itself does not carry it back.
 
 /// Reserved null-process sentinel: pid 0 can never name a live process.
 pub const NULL_PID: u64 = 0;
@@ -180,10 +184,18 @@ impl HandleTable {
         self.len == 0
     }
 
-    /// Record a resource. Fails closed when the table is full.
+    /// Record a resource. Fails closed when the table is full or when the
+    /// resource is a second page-table root (`AddressSpaceExists`), so every
+    /// insert path — `Process::register` and `Process::own_address_space`
+    /// alike — enforces the single-address-space invariant without mutation.
     pub fn insert(&mut self, resource: Resource) -> Result<HandleId, ProcessError> {
         if self.len >= MAX_HANDLES {
             return Err(ProcessError::HandleTableFull);
+        }
+        if matches!(resource.kind, ResourceKind::PageTable { .. })
+            && self.page_table_root().is_some()
+        {
+            return Err(ProcessError::AddressSpaceExists);
         }
         let mut i = 0;
         while i < MAX_HANDLES {
@@ -214,6 +226,11 @@ impl HandleTable {
     /// `(released, failed)` where `failed` counts descriptors whose
     /// `release` returned `false`. The table ends empty either way, so a
     /// failed release is reported to the caller, never silently retried.
+    ///
+    /// Contract: `release` receives ownership of the descriptor on both
+    /// outcomes. Returning `false` must mean the releaser *retained* the
+    /// resource for later recovery; this table cannot recover it afterwards
+    /// (the slot is cleared), so a releaser that drops on `false` leaks.
     pub fn drain_with(&mut self, mut release: impl FnMut(Resource) -> bool) -> (u64, u64) {
         let mut released = 0u64;
         let mut failed = 0u64;
@@ -364,12 +381,10 @@ impl Process {
     }
 
     /// Record the process address space: one allocator-owned page-table root.
-    /// A second root is refused (`AddressSpaceExists`) without mutation, so
+    /// A second root is refused (`AddressSpaceExists`) without mutation by the
+    /// shared [`HandleTable::insert`] guard, so `register` cannot bypass it and
     /// terminate cleanup can never face two candidate address spaces.
     pub fn own_address_space(&mut self, root: u64) -> Result<HandleId, ProcessError> {
-        if self.handles.page_table_root().is_some() {
-            return Err(ProcessError::AddressSpaceExists);
-        }
         self.handles.insert(Resource::page_table(root)?)
     }
 
@@ -384,6 +399,12 @@ impl Process {
     /// any descriptor was refused. The process is terminal and its handle
     /// table empty either way, so the caller must treat that error as a
     /// failed cleanup rather than a still-live process.
+    ///
+    /// `ReleaseFailed` is not a silent leak only under [`HandleTable`]'s
+    /// contract: a `release` callback returning `false` receives (and must
+    /// retain) the refused descriptor, because this method drops its own copy
+    /// when draining. The error reports that cleanup was incomplete; it does
+    /// not carry the descriptors back.
     pub fn terminate_with(
         &mut self,
         release: impl FnMut(Resource) -> bool,
@@ -760,6 +781,68 @@ mod tests {
         assert_eq!(p.handle_count(), 1);
         assert!(p.owns_page_table(0x9000));
         assert!(!p.owns_page_table(0xA000));
+    }
+
+    #[test]
+    fn register_cannot_bypass_single_root_invariant() {
+        // REVIEW #905 finding 1: `register` used to accept a second page-table
+        // root, so `address_space()` could report one root while another
+        // existed and terminate had two candidates. The guard lives in
+        // HandleTable::insert now, so both entry points refuse without
+        // mutation (no leaked handle slot, first root intact).
+        let mut p = Process::new(1).unwrap();
+        p.own_address_space(0x9000).unwrap();
+        assert_eq!(
+            p.register(Resource::page_table(0xA000).unwrap()),
+            Err(ProcessError::AddressSpaceExists)
+        );
+        assert_eq!(p.address_space(), Some(0x9000));
+        assert_eq!(p.handle_count(), 1);
+        assert!(p.owns_page_table(0x9000));
+        assert!(!p.owns_page_table(0xA000));
+
+        // Reverse order (register first) takes the same guard.
+        let mut q = Process::new(2).unwrap();
+        q.register(Resource::page_table(0xB000).unwrap()).unwrap();
+        assert_eq!(
+            q.own_address_space(0xC000),
+            Err(ProcessError::AddressSpaceExists)
+        );
+        assert_eq!(
+            q.register(Resource::page_table(0xC000).unwrap()),
+            Err(ProcessError::AddressSpaceExists)
+        );
+        assert_eq!(q.address_space(), Some(0xB000));
+        assert_eq!(q.handle_count(), 1);
+    }
+
+    #[test]
+    fn refused_release_still_hands_descriptor_to_caller() {
+        // REVIEW #905 finding 2 contract: on `false` the callback owns the
+        // descriptor and can retain it for recovery; nothing is dropped by the
+        // table. (A releaser that drops on false still leaks — documented.)
+        let mut p = Process::new(1).unwrap();
+        p.own_address_space(0x9000).unwrap();
+        p.register(Resource::frame(0x1000, 1).unwrap()).unwrap();
+        let mut retained: [Option<Resource>; 2] = [None; 2];
+        let mut retained_len = 0usize;
+        let mut calls = 0usize;
+        assert_eq!(
+            p.terminate_with(|resource| {
+                calls += 1;
+                if calls == 1 {
+                    retained[retained_len] = Some(resource);
+                    retained_len += 1;
+                    false
+                } else {
+                    true
+                }
+            }),
+            Err(ProcessError::ReleaseFailed)
+        );
+        assert_eq!(retained_len, 1);
+        assert_eq!(retained[0], Some(Resource::page_table(0x9000).unwrap()));
+        assert_eq!(p.handle_count(), 0);
     }
 
     #[test]
