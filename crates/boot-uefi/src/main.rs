@@ -57,7 +57,7 @@ use baseos_kernel::page_table::{
     walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, ReservedMode, WalkerError,
     PAGE_OFFSET_MASK, PTE_ADDR_MASK, PTE_PS_BIT, RMBZ_CLASS_COUNT,
 };
-use baseos_kernel::process::{ProcessState, ProcessTable, Resource};
+use baseos_kernel::process::{ProcessState, ProcessTable, Resource, ResourceKind};
 use baseos_kernel::sched::{Scheduler, QUANTUM_TICKS};
 use baseos_kernel::thread::check_jump_entry;
 use baseos_kernel::thread::entry_as_func;
@@ -4604,15 +4604,19 @@ unsafe fn probe_thread_callee_saved<E>(
     }
 }
 
-/// Emit the one-line `PROC` lifecycle proof (S10 slice2, board #49):
-/// `PROC ok=<0|1> spawned=<dec> terminated=<dec> released=<dec>\n` — `ok=1`
-/// only when the live guest path spawned, started, and terminated two
-/// processes and every owned handle came back from `terminate`.
+/// Emit the one-line `PROC` lifecycle proof (S10 slices 2-3, board #49/#50):
+/// `PROC ok=<0|1> spawned=<dec> terminated=<dec> released=<dec> freed=<dec>
+/// roots=<dec>\n` — `ok=1` only when the live guest path spawned, started,
+/// and terminated two processes, every owned handle came back from
+/// `terminate_with`, every owned frame page was returned to the allocator,
+/// and both per-process address-space roots were released.
 fn write_proc_line<E>(
     ok: bool,
     spawned: u64,
     terminated: u64,
     released: u64,
+    freed: u64,
+    roots: u64,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     write_str(emit, "PROC ok=")?;
@@ -4623,39 +4627,83 @@ fn write_proc_line<E>(
     write_u64_dec(emit, terminated)?;
     write_str(emit, " released=")?;
     write_u64_dec(emit, released)?;
+    write_str(emit, " freed=")?;
+    write_u64_dec(emit, freed)?;
+    write_str(emit, " roots=")?;
+    write_u64_dec(emit, roots)?;
     write_str(emit, "\n")
 }
 
-/// Frame runs handed out to the lifecycle probe, recorded the moment
-/// [`FrameAllocator::alloc`] returns so every refusal exit can return them to
-/// the same allocator (REVIEW #902 finding 1: a mid-probe `?` must not leak
-/// frames into later boot phases). Capacity is sized for the probe's fixed
-/// demand (three runs, headroom for one more).
+/// Frame runs handed out to the lifecycle probe. Every successful
+/// [`FrameAllocator::alloc`] is recorded before it can be stranded, so every
+/// refusal exit can return outstanding frames to the same allocator
+/// (REVIEW #902 finding 1). Runs are forgotten only once the allocator has
+/// accepted their `free`, so a refused release stays tracked and turns into
+/// the fail-closed `ok=0` shape. Capacity covers the probe's fixed demand
+/// (two page-table roots + two frame runs) with headroom.
 struct ProbeRuns {
-    runs: [(u64, u64); 4],
+    runs: [(u64, u64); 6],
     len: usize,
 }
 
 impl ProbeRuns {
     fn new() -> Self {
         Self {
-            runs: [(0, 0); 4],
+            runs: [(0, 0); 6],
             len: 0,
         }
     }
 
-    /// Record one allocator run. Callers record immediately after a
-    /// successful `alloc`, so a later `?` cannot strand it.
-    fn record(&mut self, base: u64, pages: u64) {
-        if self.len < self.runs.len() {
-            self.runs[self.len] = (base, pages);
-            self.len += 1;
+    /// Allocate through `alloc` and track the run. Fails closed (no tracking,
+    /// no allocation) when the tracker is full.
+    fn alloc(&mut self, alloc: &mut FrameAllocator, pages: u64) -> Option<u64> {
+        if self.len >= self.runs.len() {
+            return None;
+        }
+        let base = alloc.alloc(pages)?;
+        self.runs[self.len] = (base, pages);
+        self.len += 1;
+        Some(base)
+    }
+
+    /// True when `base` is still tracked as an outstanding run.
+    fn tracks(&self, base: u64) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if self.runs[i].0 == base {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Stop tracking `base` (called only after its allocator free succeeded).
+    fn forget(&mut self, base: u64) {
+        let mut i = 0;
+        while i < self.len {
+            if self.runs[i].0 == base {
+                self.runs[i] = self.runs[self.len - 1];
+                self.len -= 1;
+                return;
+            }
+            i += 1;
         }
     }
 
-    /// Free every recorded run back through the allocator. Returns `false`
-    /// if any `free` was refused (leak, double-free, outside-map), which the
-    /// caller turns into the fail-closed `ok=0` shape.
+    /// Return one tracked run to the allocator exactly once. Refuses a base
+    /// the probe never allocated (no forged release) and keeps tracking when
+    /// the allocator refuses the free.
+    fn free(&mut self, alloc: &mut FrameAllocator, base: u64, pages: u64) -> bool {
+        if !self.tracks(base) || alloc.free(base, pages).is_err() {
+            return false;
+        }
+        self.forget(base);
+        true
+    }
+
+    /// Free every still-tracked run (refusal exits). Returns `false` if any
+    /// allocator free was refused.
     fn release(&mut self, alloc: &mut FrameAllocator) -> bool {
         let mut ok = true;
         for i in 0..self.len {
@@ -4668,24 +4716,30 @@ impl ProbeRuns {
     }
 }
 
+/// Describer counts emitted by the probe: `(freed_pages, released_roots)`.
+struct ProcCleanup {
+    freed: u64,
+    roots: u64,
+}
+
 /// Drive the S10 process lifecycle through the real [`ProcessTable`] over
 /// allocator-owned frames (S09 #42 discipline: record exactly the frames the
 /// allocator handed out, never a fabricated descriptor). Returns
-/// `(spawned, terminated, released)` on success; `None` on any refusal so the
-/// caller emits the fail-closed `ok=0` shape.
+/// `(spawned, terminated, released_handles, freed_pages, released_roots)` on
+/// success; `None` on any refusal so the caller emits the fail-closed `ok=0`
+/// shape.
 ///
-/// `released` counts *handles* (2 on pid 1 + 1 on pid 2), while the probe
-/// holds 4 frame pages across those 3 runs (1 + 2 + 1).
+/// Each process owns one address-space root (`own_address_space`) plus a frame
+/// run. Termination routes both descriptors through the same threaded
+/// allocator via `terminate_with`, so a leaked descriptor, a double release,
+/// or a cleanup that misses the address space shows up as a refused free or a
+/// non-restored `free_pages()` instead of a silent pass.
 ///
-/// Cheapest disconfirm: terminate pid 1 first and assert pid 2's handle table
-/// and owned frames are untouched (survivor isolation), then terminate pid 2.
-/// Every recorded run is returned through the allocator on both the success
-/// and refusal paths, so an allocation leak or an allocator-level double
-/// free/refusal prints `PROC ok=0`; descriptor double-ownership is caught by
-/// the per-process `frames_owned()`/`owns_frame()` checks (`terminate` itself
-/// only clears the handle table until slice3 routes release through the
-/// allocator).
-fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64)> {
+/// Cheapest disconfirm: terminate pid 1 first, assert pid 2's address space and
+/// frames are untouched and the allocator still reports exactly pid 2's two
+/// pages outstanding, then terminate pid 2 and require the pre-probe
+/// `free_pages()` snapshot back.
+fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64, u64, u64)> {
     let mut runs = ProbeRuns::new();
     let outcome = lifecycle_attempt(alloc, &mut runs);
     let released = runs.release(alloc);
@@ -4695,9 +4749,13 @@ fn process_lifecycle_steps(alloc: &mut FrameAllocator) -> Option<(u64, u64, u64)
     }
 }
 
-/// `process_lifecycle_steps` body; allocations are recorded in `runs` right
+/// `process_lifecycle_steps` body; allocations are tracked in `runs` right
 /// after they succeed so the wrapper frees them on any `?` refusal.
-fn lifecycle_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<(u64, u64, u64)> {
+fn lifecycle_attempt(
+    alloc: &mut FrameAllocator,
+    runs: &mut ProbeRuns,
+) -> Option<(u64, u64, u64, u64, u64)> {
+    let free_before = alloc.free_pages();
     let mut table = ProcessTable::new();
     table.spawn(1).ok()?;
     table.spawn(2).ok()?;
@@ -4709,62 +4767,116 @@ fn lifecycle_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option
     {
         return None;
     }
-    let f1 = alloc.alloc(1)?;
-    runs.record(f1, 1);
+    let root1 = runs.alloc(alloc, 1)?;
+    table.get_mut(1)?.own_address_space(root1).ok()?;
+    let data1 = runs.alloc(alloc, 2)?;
     table
         .get_mut(1)?
-        .register(Resource::frame(f1, 1).ok()?)
+        .register(Resource::frame(data1, 2).ok()?)
         .ok()?;
-    let f2 = alloc.alloc(2)?;
-    runs.record(f2, 2);
-    table
-        .get_mut(1)?
-        .register(Resource::frame(f2, 2).ok()?)
-        .ok()?;
-    let f3 = alloc.alloc(1)?;
-    runs.record(f3, 1);
+    let root2 = runs.alloc(alloc, 1)?;
+    table.get_mut(2)?.own_address_space(root2).ok()?;
+    let data2 = runs.alloc(alloc, 1)?;
     table
         .get_mut(2)?
-        .register(Resource::frame(f3, 1).ok()?)
+        .register(Resource::frame(data2, 1).ok()?)
         .ok()?;
-    if table.get(1)?.frames_owned() != 3 || table.get(2)?.frames_owned() != 1 {
+    if table.get(1)?.address_space() != Some(root1)
+        || table.get(1)?.frames_owned() != 2
+        || table.get(2)?.address_space() != Some(root2)
+        || table.get(2)?.frames_owned() != 1
+    {
         return None;
     }
-    if table.get(2)?.owns_frame(f1) || table.get(2)?.owns_frame(f2) {
+    if table.get(2)?.owns_page_table(root1) || table.get(2)?.owns_frame(data1) {
         return None;
     }
-    let r1 = table.terminate(1).ok()?;
+
+    let mut cleanup = ProcCleanup { freed: 0, roots: 0 };
+    let r1 = table
+        .terminate_with(1, |resource| {
+            release_probe_resource(alloc, runs, &mut cleanup, resource)
+        })
+        .ok()?;
     if r1 != 2 || table.get(1).is_some() {
         return None;
     }
     let survivor = table.get(2)?;
-    if survivor.frames_owned() != 1 || !survivor.owns_frame(f3) || survivor.owns_frame(f1) {
+    if survivor.address_space() != Some(root2)
+        || survivor.frames_owned() != 1
+        || !survivor.owns_frame(data2)
+        || survivor.owns_page_table(root1)
+    {
         return None;
     }
-    let r2 = table.terminate(2).ok()?;
-    if r2 != 1 || !table.is_empty() {
+    // Only pid 2's root + frame (two pages) may still be out.
+    if free_before.checked_sub(2)? != alloc.free_pages() {
         return None;
     }
-    Some((spawned, 2, r1 + r2))
+    let r2 = table
+        .terminate_with(2, |resource| {
+            release_probe_resource(alloc, runs, &mut cleanup, resource)
+        })
+        .ok()?;
+    if r2 != 2 || !table.is_empty() {
+        return None;
+    }
+    if cleanup.roots != 2 || cleanup.freed != 5 {
+        return None;
+    }
+    // Full restore is the cleanup proof: no leaked or double-freed page.
+    if alloc.free_pages() != free_before {
+        return None;
+    }
+    Some((spawned, 2, r1 + r2, cleanup.freed, cleanup.roots))
 }
 
-/// Live S10 process-lifecycle probe (board #49): spawn/start/register/
-/// terminate through the real table using frames from the one threaded
-/// allocator, then emit `PROC ok=1 spawned=2 terminated=2 released=3`.
-/// Any refusal (spawn, transition, descriptor, or cleanup free) emits
-/// `PROC ok=0 spawned=0 terminated=0 released=0` fail-closed; the guest
-/// keeps booting the S09/S06/S07 probes either way. Never panics.
+/// Release one descriptor back to the same allocator, counting freed pages
+/// and address-space roots. Any refused free or forged descriptor returns
+/// `false`, which `terminate_with` turns into `ReleaseFailed`.
+fn release_probe_resource(
+    alloc: &mut FrameAllocator,
+    runs: &mut ProbeRuns,
+    cleanup: &mut ProcCleanup,
+    resource: Resource,
+) -> bool {
+    match resource.kind() {
+        ResourceKind::Frame { base, pages } => {
+            if !runs.free(alloc, base, pages) {
+                return false;
+            }
+            cleanup.freed += pages;
+            true
+        }
+        ResourceKind::PageTable { root } => {
+            if !runs.free(alloc, root, 1) {
+                return false;
+            }
+            cleanup.freed += 1;
+            cleanup.roots += 1;
+            true
+        }
+    }
+}
+
+/// Live S10 process-lifecycle probe (board #50): spawn/start/own-address-space/
+/// register/terminate through the real table using frames from the one
+/// threaded allocator, then emit
+/// `PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`.
+/// Any refusal (spawn, transition, descriptor, address-space, or cleanup free)
+/// emits the zeroed `ok=0` shape fail-closed; the guest keeps booting the
+/// S09/S06/S07 probes either way. Never panics.
 fn probe_process_lifecycle<E>(
     alloc: &mut FrameAllocator,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<bool, E> {
     match process_lifecycle_steps(alloc) {
-        Some((spawned, terminated, released)) => {
-            write_proc_line::<E>(true, spawned, terminated, released, emit)?;
+        Some((spawned, terminated, released, freed, roots)) => {
+            write_proc_line::<E>(true, spawned, terminated, released, freed, roots, emit)?;
             Ok(true)
         }
         None => {
-            write_proc_line::<E>(false, 0, 0, 0, emit)?;
+            write_proc_line::<E>(false, 0, 0, 0, 0, 0, emit)?;
             Ok(false)
         }
     }
@@ -4902,9 +5014,10 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             );
             let ao = alloc_order_snapshot(&info, &alloc, umap_pt, umap_base);
             let _ = write_allocor_line::<Infallible>(ao, &mut emit);
-            // S10 slice2 (board #49): live process spawn/start/terminate over
-            // frames from the SAME threaded allocator, with the survivor
-            // isolation + resource-release check — emits `PROC ok=1` when
+            // S10 slices 2-3 (board #49/#50): live process spawn/start/own-
+            // address-space/terminate over frames from the SAME threaded
+            // allocator, with survivor isolation + allocator-routed cleanup
+            // (frames and page-table roots) — emits `PROC ok=1` when the
             // cleanup semantics hold on the guest, `ok=0` fail-closed.
             let _ = probe_process_lifecycle::<Infallible>(&mut alloc, &mut emit);
             let ustack_outcome = probe_ustack(&info);
@@ -8126,10 +8239,11 @@ mod tests {
         );
     }
 
-    /// S10 slice2 (board #49): the guest lifecycle probe line shape plus the
-    /// cleanup semantics it claims — two spawned/terminated processes, three
-    /// owned handles released, and every probe frame returned to the same
-    /// allocator (no leak, no double ownership).
+    /// S10 slices 2-3 (board #49/#50): the guest lifecycle probe line shape
+    /// plus the cleanup semantics it claims — two spawned/terminated
+    /// processes, four owned handles (root + frame run each) released, five
+    /// frame pages returned, and both address-space roots released through the
+    /// same allocator (no leak, no double ownership).
     #[test]
     fn proc_line_pins_live_lifecycle_shape() {
         let mut boot = BootInfo::new();
@@ -8148,15 +8262,18 @@ mod tests {
         .unwrap();
         assert!(ok);
         let line = core::str::from_utf8(&text).unwrap();
-        assert_eq!(line, "PROC ok=1 spawned=2 terminated=2 released=3\n");
+        assert_eq!(
+            line,
+            "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2\n"
+        );
         assert_eq!(alloc.free_pages(), free_before);
         // The frames really went back: a full re-allocation must succeed.
-        assert!(alloc.alloc(4).is_some());
+        assert!(alloc.alloc(5).is_some());
     }
 
-    /// S10 slice2 fail-closed: an allocator too small for the probe's frame
-    /// demand must emit the zeroed `ok=0` shape, never panic or claim cleanup
-    /// it did not observe.
+    /// S10 slices 2-3 fail-closed: an allocator too small for the probe's
+    /// frame demand must emit the zeroed `ok=0` shape, never panic or claim
+    /// cleanup it did not observe.
     #[test]
     fn proc_probe_fails_closed_when_frames_are_exhausted() {
         let mut boot = BootInfo::new();
@@ -8175,7 +8292,10 @@ mod tests {
         .unwrap();
         assert!(!ok);
         let line = core::str::from_utf8(&text).unwrap();
-        assert_eq!(line, "PROC ok=0 spawned=0 terminated=0 released=0\n");
+        assert_eq!(
+            line,
+            "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0\n"
+        );
         // REVIEW #902 finding 1: the frame taken before the refusal must be
         // returned, not stranded in the allocator used by later boot phases.
         assert_eq!(alloc.free_pages(), free_before);

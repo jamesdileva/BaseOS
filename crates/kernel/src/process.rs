@@ -18,9 +18,17 @@
 //! Resource ownership stub: a process only *records* descriptors handed out
 //! by the allocator-owned page-table/CR3 discipline (S09 #42); `Resource::
 //! frame`/`page_table` validate the descriptor shape but never touch firmware
-//! page tables. Termination clears only that process's handle table — the
-//! cheap disconfirm is a two-process test asserting the survivor's handles
-//! and frames are untouched.
+//! page tables. A process owns at most one address-space root
+//! ([`Process::own_address_space`]). Termination clears only that process's
+//! handle table — the cheap disconfirm is a two-process test asserting the
+//! survivor's handles and frames are untouched.
+//!
+//! Slice 3 adds the allocator-owned cleanup path: [`Process::terminate_with`]
+//! drains the owned descriptors through a caller-supplied releaser, so a
+//! terminate returns its frames and page-table root exactly once and a
+//! refused release surfaces as [`ProcessError::ReleaseFailed`] rather than a
+//! silent leak. Release stays a callback because this module must not depend
+//! on the frame allocator (no_std, host-testable in isolation).
 
 /// Reserved null-process sentinel: pid 0 can never name a live process.
 pub const NULL_PID: u64 = 0;
@@ -62,6 +70,12 @@ pub enum ProcessError {
     HandleTableFull,
     /// Resource descriptor is null, degenerate, unaligned, or overflowing.
     InvalidResource,
+    /// Process already owns an address-space root.
+    AddressSpaceExists,
+    /// At least one owned descriptor could not be returned to its owner
+    /// during termination cleanup (the process is still terminated and its
+    /// handle table cleared — the caller must treat cleanup as failed).
+    ReleaseFailed,
 }
 
 /// Kind of resource a process currently owns (descriptor stub only).
@@ -196,6 +210,43 @@ impl HandleTable {
         released
     }
 
+    /// Drain every recorded handle through `release`, returning
+    /// `(released, failed)` where `failed` counts descriptors whose
+    /// `release` returned `false`. The table ends empty either way, so a
+    /// failed release is reported to the caller, never silently retried.
+    pub fn drain_with(&mut self, mut release: impl FnMut(Resource) -> bool) -> (u64, u64) {
+        let mut released = 0u64;
+        let mut failed = 0u64;
+        let mut i = 0;
+        while i < MAX_HANDLES {
+            if let Some(resource) = self.slots[i].take() {
+                if release(resource) {
+                    released += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            i += 1;
+        }
+        self.len = 0;
+        (released, failed)
+    }
+
+    /// First recorded page-table root (the process address space), if any.
+    pub fn page_table_root(&self) -> Option<u64> {
+        let mut i = 0;
+        while i < MAX_HANDLES {
+            if let Some(Resource {
+                kind: ResourceKind::PageTable { root },
+            }) = self.slots[i]
+            {
+                return Some(root);
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Total frame pages recorded in this table.
     pub fn frames_owned(&self) -> u64 {
         let mut total = 0;
@@ -312,6 +363,45 @@ impl Process {
         self.handles.insert(resource)
     }
 
+    /// Record the process address space: one allocator-owned page-table root.
+    /// A second root is refused (`AddressSpaceExists`) without mutation, so
+    /// terminate cleanup can never face two candidate address spaces.
+    pub fn own_address_space(&mut self, root: u64) -> Result<HandleId, ProcessError> {
+        if self.handles.page_table_root().is_some() {
+            return Err(ProcessError::AddressSpaceExists);
+        }
+        self.handles.insert(Resource::page_table(root)?)
+    }
+
+    /// The owned address-space root, if the process has one.
+    pub fn address_space(&self) -> Option<u64> {
+        self.handles.page_table_root()
+    }
+
+    /// `Ready`/`Running` → `Terminated`, routing every owned descriptor
+    /// through `release` (the allocator-owned cleanup path). Returns the
+    /// handle count whose release returned `true`; `Err(ReleaseFailed)` when
+    /// any descriptor was refused. The process is terminal and its handle
+    /// table empty either way, so the caller must treat that error as a
+    /// failed cleanup rather than a still-live process.
+    pub fn terminate_with(
+        &mut self,
+        release: impl FnMut(Resource) -> bool,
+    ) -> Result<u64, ProcessError> {
+        match self.state {
+            ProcessState::Ready | ProcessState::Running => {
+                self.state = ProcessState::Terminated;
+                let (released, failed) = self.handles.drain_with(release);
+                if failed == 0 {
+                    Ok(released)
+                } else {
+                    Err(ProcessError::ReleaseFailed)
+                }
+            }
+            ProcessState::Terminated => Err(ProcessError::IllegalTransition),
+        }
+    }
+
     /// Recorded handle by id.
     pub fn handle(&self, id: HandleId) -> Option<Resource> {
         self.handles.get(id)
@@ -383,6 +473,24 @@ impl ProcessTable {
         };
         self.slots[slot] = None;
         Ok(released)
+    }
+
+    /// Terminate a process, routing every owned descriptor through `release`
+    /// (the allocator-owned cleanup path). The record is removed on both
+    /// success and `ReleaseFailed`; a `ReleaseFailed` return means cleanup was
+    /// incomplete and the caller must not claim a clean shutdown.
+    pub fn terminate_with(
+        &mut self,
+        pid: u64,
+        release: impl FnMut(Resource) -> bool,
+    ) -> Result<u64, ProcessError> {
+        let slot = self.slot_of(pid).ok_or(ProcessError::UnknownPid)?;
+        let result = match self.slots[slot].as_mut() {
+            Some(process) => process.terminate_with(release),
+            None => return Err(ProcessError::UnknownPid),
+        };
+        self.slots[slot] = None;
+        result
     }
 
     /// Shared process record by pid.
@@ -627,5 +735,110 @@ mod tests {
         let c = t.insert(Resource::frame(0x3000, 1).unwrap()).unwrap();
         assert_eq!(c, a);
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn address_space_is_single_and_validated() {
+        let mut p = Process::new(1).unwrap();
+        assert_eq!(p.address_space(), None);
+        // Degenerate roots are refused and leave the process rootless.
+        assert_eq!(p.own_address_space(0), Err(ProcessError::InvalidResource));
+        assert_eq!(
+            p.own_address_space(0x1001),
+            Err(ProcessError::InvalidResource)
+        );
+        assert_eq!(p.address_space(), None);
+
+        p.own_address_space(0x9000).unwrap();
+        assert_eq!(p.address_space(), Some(0x9000));
+        // A second address space is refused without touching the first.
+        assert_eq!(
+            p.own_address_space(0xA000),
+            Err(ProcessError::AddressSpaceExists)
+        );
+        assert_eq!(p.address_space(), Some(0x9000));
+        assert_eq!(p.handle_count(), 1);
+        assert!(p.owns_page_table(0x9000));
+        assert!(!p.owns_page_table(0xA000));
+    }
+
+    #[test]
+    fn terminate_with_routes_only_own_resources_and_clears() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().own_address_space(0x9000).unwrap();
+        table
+            .get_mut(1)
+            .unwrap()
+            .register(Resource::frame(0x1000, 2).unwrap())
+            .unwrap();
+        table.get_mut(2).unwrap().own_address_space(0xB000).unwrap();
+        table
+            .get_mut(2)
+            .unwrap()
+            .register(Resource::frame(0x2000, 1).unwrap())
+            .unwrap();
+
+        let mut seen: [Option<Resource>; 4] = [None; 4];
+        let mut seen_len = 0usize;
+        let released = table
+            .terminate_with(1, |resource| {
+                seen[seen_len] = Some(resource);
+                seen_len += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(released, 2);
+        assert_eq!(seen_len, 2);
+        assert_eq!(seen[0], Some(Resource::page_table(0x9000).unwrap()));
+        assert_eq!(seen[1], Some(Resource::frame(0x1000, 2).unwrap()));
+        assert!(table.get(1).is_none());
+
+        let survivor = table.get(2).unwrap();
+        assert_eq!(survivor.state(), ProcessState::Ready);
+        assert_eq!(survivor.address_space(), Some(0xB000));
+        assert_eq!(survivor.frames_owned(), 1);
+        assert!(survivor.owns_frame(0x2000));
+        assert!(!survivor.owns_page_table(0x9000));
+        assert!(!survivor.owns_frame(0x1000));
+    }
+
+    #[test]
+    fn terminate_with_reports_release_failure_and_is_terminal() {
+        let mut p = Process::new(1).unwrap();
+        p.own_address_space(0x9000).unwrap();
+        p.register(Resource::frame(0x1000, 1).unwrap()).unwrap();
+        // Every release refused: the process is still terminated, but the
+        // caller sees the failed cleanup, never a silent drop.
+        assert_eq!(
+            p.terminate_with(|_| false),
+            Err(ProcessError::ReleaseFailed)
+        );
+        assert_eq!(p.state(), ProcessState::Terminated);
+        assert_eq!(p.handle_count(), 0);
+        assert_eq!(p.address_space(), None);
+        assert_eq!(
+            p.terminate_with(|_| true),
+            Err(ProcessError::IllegalTransition)
+        );
+    }
+
+    #[test]
+    fn terminate_with_partial_failure_reports_failure_after_draining() {
+        let mut p = Process::new(1).unwrap();
+        p.own_address_space(0x9000).unwrap();
+        p.register(Resource::frame(0x1000, 1).unwrap()).unwrap();
+        let mut calls = 0usize;
+        // Refuse only the second descriptor; everything is still drained.
+        assert_eq!(
+            p.terminate_with(|_| {
+                calls += 1;
+                calls == 1
+            }),
+            Err(ProcessError::ReleaseFailed)
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(p.handle_count(), 0);
     }
 }

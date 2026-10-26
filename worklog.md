@@ -6354,3 +6354,48 @@ Format per entry (per `implementation-guide.md` §31):
   `terminate` (or the survivor-isolation guard) and `released` shrinks /
   `PROC ok=0` prints, so e2e fails on the gate rather than a silent pass.
   Next S10 work is handle/address-space ownership then IPC.
+
+
+## S10 slice3 -- per-process handle + address-space ownership, allocator-routed terminate cleanup (board #50)
+
+- **Decision:** Give each process one address-space root
+  (`Process::own_address_space`, second root refused as
+  `AddressSpaceExists`) and add `terminate_with`/`HandleTable::drain_with`,
+  which drain every owned descriptor through a caller-supplied releaser and
+  return `ProcessError::ReleaseFailed` when any release is refused. Release
+  stays a callback because `process.rs` is no_std and must not depend on the
+  frame allocator. Wire the live probe to allocate a page-table root plus a
+  frame run per process from the one threaded allocator, terminate pid 1
+  first (survivor's root/frames untouched, exactly pid 2's two pages still
+  out), then pid 2, and require the pre-probe `free_pages()` snapshot back.
+- **Why:** Board #50 asks for handle *and* address-space ownership with a
+  terminate-cleanup proof; slice 2 only cleared the handle table, so a leaked
+  page-table root or a double release would have passed silently. Routing
+  release through the allocator makes both a refused free and a non-restored
+  free count fail `PROC ok=0`, and the single-root rule removes the
+  two-candidate ambiguity from cleanup.
+- **Alternatives:** Free descriptors in the boot probe after `terminate`
+  (rejected: cleanup would not be owned by the process lifecycle);
+  depend on `FrameAllocator` from `process.rs` (rejected: breaks the no_std /
+  host-isolated module boundary); allow multiple roots per process (rejected:
+  no owner for which root terminate should keep); IPC in the same slice
+  (rejected: separate roadmap concept, would grow the slice).
+- **Expected:** workspace host 357 passed / 1 ignored (kernel 255 + 1,
+  boot-uefi 71, boot-info 21, 4 + 4 + 2); fmt clean; host and UEFI-target
+  clippy clean; gates 105/105; QEMU PASS with `PROC ok=1 spawned=2
+  terminated=2 released=4 freed=5 roots=2`.
+- **Measured (2026-10-20, Win11):** kernel 255 passed / 1 ignored (4 new:
+  single validated address space, own-resource routing, release-failure
+  terminal, partial-failure drain), boot-uefi 71 passed (both PROC host tests
+  updated to the new counts), workspace host 357 passed / 1 ignored;
+  `cargo fmt --all` clean; `cargo clippy --all-targets -- -D warnings`
+  clean; `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi --
+  -D warnings` clean; gates 105/105 (PROC cases extended with freed/roots
+  pins); `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 250880 bytes, serial
+  3068 bytes with `OWNEDPT ok=1 ... re=1`,
+  `PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`,
+  `USTACK ok=1 label=valid`.
+- **Final:** #50 CLOSED. Cheapest disconfirm: make a root `free` return
+  false (or drop the root from the handle table) and `ReleaseFailed` /
+  `free_pages()` mismatch flips the line to `ok=0`; the host release-failure
+  test pins the error path. Next S10 work is IPC.
