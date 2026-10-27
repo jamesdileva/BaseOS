@@ -4982,7 +4982,10 @@ fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCo
         return None;
     }
 
-    let sent = table.send(1, 2, b"hello").ok()?;
+    // ABI-facing path: sender identity comes from the kernel-bound current
+    // process, not from an argument the guest could forge.
+    table.set_current(1).ok()?;
+    let sent = table.send_current(2, b"hello").ok()?;
     if sent != 5 || table.get(2)?.mailbox_len() != 1 || table.get(1)?.mailbox_len() != 0 {
         return None;
     }

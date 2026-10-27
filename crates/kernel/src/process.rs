@@ -96,10 +96,19 @@ pub enum ProcessError {
 }
 
 /// Bounded IPC failure (no mutation / no delivery on refuse).
+///
+/// Canonical dead-process result at the table boundary is [`UnknownPid`]:
+/// `ProcessTable::terminate[_with]` removes the record, so a dead pid is
+/// indistinguishable from a never-spawned one. The `*Terminated` variants
+/// only describe an in-place `Process::terminate` record that is still in
+/// the table; the S11 ABI should observe `UnknownPid` because it terminates
+/// through the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcError {
     /// Sender or receiver pid is not in the table.
     UnknownPid,
+    /// No kernel-current process is bound for sender identity.
+    NoCurrentProcess,
     /// Sender is already terminated.
     SenderTerminated,
     /// Receiver is already terminated.
@@ -491,6 +500,7 @@ impl Process {
         match self.state {
             ProcessState::Ready | ProcessState::Running => {
                 self.state = ProcessState::Terminated;
+                self.mailbox = Mailbox::new();
                 Ok(self.handles.clear())
             }
             ProcessState::Terminated => Err(ProcessError::IllegalTransition),
@@ -534,6 +544,7 @@ impl Process {
         match self.state {
             ProcessState::Ready | ProcessState::Running => {
                 self.state = ProcessState::Terminated;
+                self.mailbox = Mailbox::new();
                 let (released, failed) = self.handles.drain_with(release);
                 if failed == 0 {
                     Ok(released)
@@ -580,6 +591,7 @@ impl Process {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessTable {
     slots: [Option<Process>; MAX_PROCESSES],
+    current: Option<u64>,
 }
 
 impl ProcessTable {
@@ -587,7 +599,32 @@ impl ProcessTable {
     pub const fn new() -> Self {
         Self {
             slots: [None; MAX_PROCESSES],
+            current: None,
         }
+    }
+
+    /// Bind the kernel scheduler's current process. This is the single
+    /// kernel-side identity source for IPC sends; the S11 syscall ABI must
+    /// call it with the scheduler's current pid (never a user register) and
+    /// then use [`Self::send_current`].
+    pub fn set_current(&mut self, pid: u64) -> Result<(), IpcError> {
+        let slot = self.slot_of(pid).ok_or(IpcError::UnknownPid)?;
+        let process = self.slots[slot].as_ref().ok_or(IpcError::UnknownPid)?;
+        if process.state == ProcessState::Terminated {
+            return Err(IpcError::SenderTerminated);
+        }
+        self.current = Some(pid);
+        Ok(())
+    }
+
+    /// Drop the current-process binding (e.g. an idle scheduler slot).
+    pub fn clear_current(&mut self) {
+        self.current = None;
+    }
+
+    /// Kernel-bound sender pid, if any.
+    pub const fn current_pid(&self) -> Option<u64> {
+        self.current
     }
 
     /// Create a `Ready` process. Duplicate pids and a full table are refused
@@ -620,6 +657,9 @@ impl ProcessTable {
             None => return Err(ProcessError::UnknownPid),
         };
         self.slots[slot] = None;
+        if self.current == Some(pid) {
+            self.current = None;
+        }
         Ok(released)
     }
 
@@ -638,6 +678,9 @@ impl ProcessTable {
             None => return Err(ProcessError::UnknownPid),
         };
         self.slots[slot] = None;
+        if self.current == Some(pid) {
+            self.current = None;
+        }
         result
     }
 
@@ -648,6 +691,12 @@ impl ProcessTable {
     /// table. Fails closed without delivery on an unknown pid, a terminated
     /// sender or receiver, a self-send, an oversized payload, or a full
     /// receiver mailbox.
+    ///
+    /// `from` is a kernel-internal pid, not an ABI parameter. The S11 syscall
+    /// layer must derive sender identity from the scheduler via
+    /// [`Self::set_current`] and call [`Self::send_current`]; it must never
+    /// pass a user-supplied register as `from`, or any process could forge
+    /// messages as another.
     pub fn send(&mut self, from: u64, to: u64, payload: &[u8]) -> Result<usize, IpcError> {
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::MessageTooLarge);
@@ -679,6 +728,15 @@ impl ProcessTable {
             .mailbox
             .push(Message::new(from, payload))?;
         Ok(payload.len())
+    }
+
+    /// ABI-facing send. Takes no sender argument at all: the sender pid is
+    /// the kernel-bound current process, so CPL3 cannot name another process
+    /// as the origin. Fails closed with [`IpcError::NoCurrentProcess`] when no
+    /// process is bound.
+    pub fn send_current(&mut self, to: u64, payload: &[u8]) -> Result<usize, IpcError> {
+        let from = self.current.ok_or(IpcError::NoCurrentProcess)?;
+        self.send(from, to, payload)
     }
 
     /// Pop the oldest message from `pid`'s mailbox. Fails closed on an
@@ -1186,6 +1244,55 @@ mod tests {
         assert_eq!(table.send(1, 2, b"x"), Err(IpcError::ReceiverTerminated));
         assert_eq!(table.send(2, 1, b"x"), Err(IpcError::SenderTerminated));
         assert_eq!(table.recv(2), Err(IpcError::ReceiverTerminated));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+    }
+
+    #[test]
+    fn ipc_sender_identity_is_kernel_current_not_call_supplied() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+
+        // ABI-facing send has no sender argument: unbound current fails closed.
+        assert_eq!(table.send_current(2, b"x"), Err(IpcError::NoCurrentProcess));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+
+        table.set_current(1).unwrap();
+        assert_eq!(table.current_pid(), Some(1));
+        assert_eq!(table.send_current(2, b"hello"), Ok(5));
+        assert_eq!(table.recv(2).unwrap().from(), 1);
+
+        // Switching the kernel's current process changes the derived sender;
+        // there is no `from` argument an ABI layer could spoof.
+        table.set_current(2).unwrap();
+        assert_eq!(table.send_current(1, b"y"), Ok(1));
+        assert_eq!(table.recv(1).unwrap().from(), 2);
+
+        // Current must be a live table pid.
+        assert_eq!(table.set_current(9), Err(IpcError::UnknownPid));
+        table.get_mut(1).unwrap().terminate().unwrap();
+        assert_eq!(table.set_current(1), Err(IpcError::SenderTerminated));
+
+        // Terminating and removing the current process drops the binding.
+        table.set_current(2).unwrap();
+        table.terminate(2).unwrap();
+        assert_eq!(table.current_pid(), None);
+        assert_eq!(table.send_current(1, b"z"), Err(IpcError::NoCurrentProcess));
+    }
+
+    #[test]
+    fn terminate_clears_queued_mailbox() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+        assert_eq!(table.send(1, 2, b"queued"), Ok(6));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        table.get_mut(2).unwrap().terminate().unwrap();
         assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
     }
 

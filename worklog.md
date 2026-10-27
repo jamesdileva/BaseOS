@@ -6487,3 +6487,39 @@ Format per entry (per `implementation-guide.md` §31):
   pins the same invariant on the host. Next S10/roadmap cutover is S11
   (system call ABI) after the remaining S10 lifecycle verification is
   reviewed.
+
+## Pre-S11 -- IPC sender identity binding (board #53, REVIEW #910 finding 1)
+
+- **Decision:** `ProcessTable` now holds the kernel-bound current pid
+  (`set_current`/`clear_current`/`current_pid`) and exposes
+  `send_current(to, payload)`, which takes **no sender argument**. The sender
+  is derived from the kernel current process; `send(from, ..)` remains the
+  kernel-internal primitive and its doc states the S11 ABI must never pass a
+  user register as `from`. Terminating the current process (and
+  `terminate[_with]` removal) clears the binding, and both terminate paths
+  clear the queued mailbox. Canonical dead-process result at the table
+  boundary is documented as `UnknownPid` (record removed); the
+  `*Terminated` variants only describe an in-place record still in the table.
+  Guest `hello` delivery now goes through `set_current(1)` +
+  `send_current(2, ..)`.
+- **Why:** REVIEW #910 finding 1: wiring `send(from, ..)` straight to the S11
+  syscall ABI would let any process forge messages as another by choosing the
+  `from` register. A sender-free wrapper makes spoofing unrepresentable at the
+  ABI boundary instead of a convention.
+- **Alternatives:** Doc comment only (rejected: no executable disconfirm);
+  a `CurrentProcess` token with a public pid-taking constructor (rejected:
+  the ABI could still bind a user register); leaving mailbox cleanup to record
+  removal (rejected: in-place `Process::terminate` would retain queued bytes).
+- **Expected:** kernel 263 passed / 1 ignored (+2 tests: identity pin, mailbox
+  clear), boot-uefi 73, workspace host 367 passed / 1 ignored; fmt + host/UEFI
+  clippy clean; gates 117/117; QEMU PASS with unchanged
+  `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`.
+- **Measured (2026-10-27, Win11):** kernel 263 passed / 1 ignored; boot-uefi
+  73; boot-info 21, 4 + 4 + 2 -> workspace host 367 passed / 1 ignored;
+  `cargo fmt --all` applied; host and UEFI-target clippy clean; gates 117/117;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 269824 bytes, serial 3137
+  bytes, same `IPC ok=1 ... term=3` line.
+- **Final:** #53 CLOSED. Cheapest disconfirm: make `send_current` carry a
+  caller-supplied sender, or skip `set_current`; the new host test
+  `ipc_sender_identity_is_kernel_current_not_call_supplied` sees the wrong
+  `from` / `NoCurrentProcess` and fails.
