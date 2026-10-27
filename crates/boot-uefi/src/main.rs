@@ -57,7 +57,9 @@ use baseos_kernel::page_table::{
     walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, ReservedMode, WalkerError,
     PAGE_OFFSET_MASK, PTE_ADDR_MASK, PTE_PS_BIT, RMBZ_CLASS_COUNT,
 };
-use baseos_kernel::process::{ProcessState, ProcessTable, Resource, ResourceKind};
+use baseos_kernel::process::{
+    IpcError, ProcessState, ProcessTable, Resource, ResourceKind, MAX_MESSAGES,
+};
 use baseos_kernel::sched::{Scheduler, QUANTUM_TICKS};
 use baseos_kernel::thread::check_jump_entry;
 use baseos_kernel::thread::entry_as_func;
@@ -4634,6 +4636,43 @@ fn write_proc_line<E>(
     write_str(emit, "\n")
 }
 
+/// `IPC ok=<0|1> delivered=<dec> bytes=<dec> frames=<dec> full=<dec>
+/// self=<dec> unknown=<dec> term=<dec>\n` - `ok=1` only when a bounded message
+/// crossed from one live process to another without moving or duplicating a
+/// frame descriptor, every fail-closed refusal (full mailbox, self-send,
+/// unknown pid, terminated sender/receiver) was observed, and both frame runs
+/// returned to the allocator.
+#[allow(clippy::too_many_arguments)]
+fn write_ipc_line<E>(
+    ok: bool,
+    delivered: u64,
+    bytes: u64,
+    frames: u64,
+    full: u64,
+    self_send: u64,
+    unknown: u64,
+    terminated: u64,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "IPC ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " delivered=")?;
+    write_u64_dec(emit, delivered)?;
+    write_str(emit, " bytes=")?;
+    write_u64_dec(emit, bytes)?;
+    write_str(emit, " frames=")?;
+    write_u64_dec(emit, frames)?;
+    write_str(emit, " full=")?;
+    write_u64_dec(emit, full)?;
+    write_str(emit, " self=")?;
+    write_u64_dec(emit, self_send)?;
+    write_str(emit, " unknown=")?;
+    write_u64_dec(emit, unknown)?;
+    write_str(emit, " term=")?;
+    write_u64_dec(emit, terminated)?;
+    write_str(emit, "\n")
+}
+
 /// Frame runs handed out to the lifecycle probe. Every successful
 /// [`FrameAllocator::alloc`] is recorded before it can be stranded, so every
 /// refusal exit can return outstanding frames to the same allocator
@@ -4882,6 +4921,187 @@ fn probe_process_lifecycle<E>(
     }
 }
 
+/// Counters emitted by the IPC probe.
+struct IpcCounts {
+    delivered: u64,
+    bytes: u64,
+    frames: u64,
+    full: u64,
+    self_send: u64,
+    unknown: u64,
+    terminated: u64,
+}
+
+/// Drive the S10 bounded IPC path through the real [`ProcessTable`] over
+/// allocator-owned frames (S09 #42 discipline). Returns the observed counters
+/// on success; `None` on any refusal so the caller emits the fail-closed
+/// `ok=0` shape.
+///
+/// REVIEW #908 risk 1: IPC carries *bytes* through the receiver's
+/// kernel-owned mailbox, never a [`Resource`] descriptor. The probe therefore
+/// asserts each frame base is owned by exactly one process table before and
+/// after delivery, and requires `free_pages()` back after both terminates — so
+/// a shared-frame design would fail cleanup rather than pass delivery.
+fn ipc_steps(alloc: &mut FrameAllocator) -> Option<IpcCounts> {
+    let mut runs = ProbeRuns::new();
+    let outcome = ipc_attempt(alloc, &mut runs);
+    let released = runs.release(alloc);
+    match outcome {
+        Some(counts) if released => Some(counts),
+        _ => None,
+    }
+}
+
+/// `ipc_steps` body; allocations are tracked in `runs` right after they
+/// succeed so the wrapper frees them on any `?` refusal.
+fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCounts> {
+    let free_before = alloc.free_pages();
+    let mut table = ProcessTable::new();
+    table.spawn(1).ok()?;
+    table.spawn(2).ok()?;
+    table.get_mut(1)?.start().ok()?;
+    table.get_mut(2)?.start().ok()?;
+    let frame1 = runs.alloc(alloc, 1)?;
+    table
+        .get_mut(1)?
+        .register(Resource::frame(frame1, 1).ok()?)
+        .ok()?;
+    let frame2 = runs.alloc(alloc, 1)?;
+    table
+        .get_mut(2)?
+        .register(Resource::frame(frame2, 1).ok()?)
+        .ok()?;
+
+    // No frame descriptor may exist in both process tables.
+    if frame1 == frame2
+        || !table.get(1)?.owns_frame(frame1)
+        || !table.get(2)?.owns_frame(frame2)
+        || table.get(1)?.owns_frame(frame2)
+        || table.get(2)?.owns_frame(frame1)
+    {
+        return None;
+    }
+
+    let sent = table.send(1, 2, b"hello").ok()?;
+    if sent != 5 || table.get(2)?.mailbox_len() != 1 || table.get(1)?.mailbox_len() != 0 {
+        return None;
+    }
+    // Delivery must not move or duplicate either frame.
+    if table.get(1)?.owns_frame(frame2) || table.get(2)?.owns_frame(frame1) {
+        return None;
+    }
+    let message = table.recv(2).ok()?;
+    if message.from() != 1 || message.bytes() != b"hello" {
+        return None;
+    }
+    if table.recv(2) != Err(IpcError::MailboxEmpty) {
+        return None;
+    }
+
+    let mut n = 0;
+    while n < MAX_MESSAGES {
+        table.send(1, 2, b"x").ok()?;
+        n += 1;
+    }
+    if table.send(1, 2, b"x") != Err(IpcError::MailboxFull) {
+        return None;
+    }
+    let full = 1u64;
+    if table.send(1, 1, b"x") != Err(IpcError::SelfSend) {
+        return None;
+    }
+    let self_send = 1u64;
+    if table.send(1, 99, b"x") != Err(IpcError::UnknownPid)
+        || table.send(99, 1, b"x") != Err(IpcError::UnknownPid)
+    {
+        return None;
+    }
+    let unknown = 1u64;
+
+    // Terminated sender/receiver fail closed; this table owns no frames.
+    let mut dead = ProcessTable::new();
+    dead.spawn(3).ok()?;
+    dead.spawn(4).ok()?;
+    dead.get_mut(3)?.start().ok()?;
+    dead.get_mut(4)?.start().ok()?;
+    dead.get_mut(4)?.terminate().ok()?;
+    let mut terminated = 0u64;
+    if dead.send(3, 4, b"x") == Err(IpcError::ReceiverTerminated) {
+        terminated += 1;
+    } else {
+        return None;
+    }
+    if dead.send(4, 3, b"x") == Err(IpcError::SenderTerminated) {
+        terminated += 1;
+    } else {
+        return None;
+    }
+    if dead.recv(4) == Err(IpcError::ReceiverTerminated) {
+        terminated += 1;
+    } else {
+        return None;
+    }
+
+    let mut cleanup = ProcCleanup { freed: 0, roots: 0 };
+    let r1 = table
+        .terminate_with(1, |resource| {
+            release_probe_resource(alloc, runs, &mut cleanup, resource)
+        })
+        .ok()?;
+    let r2 = table
+        .terminate_with(2, |resource| {
+            release_probe_resource(alloc, runs, &mut cleanup, resource)
+        })
+        .ok()?;
+    if r1 != 1 || r2 != 1 || cleanup.freed != 2 || cleanup.roots != 0 {
+        return None;
+    }
+    // Full restore is the cleanup proof: no leaked or double-freed page.
+    if alloc.free_pages() != free_before {
+        return None;
+    }
+    Some(IpcCounts {
+        delivered: 1,
+        bytes: sent as u64,
+        frames: 2,
+        full,
+        self_send,
+        unknown,
+        terminated,
+    })
+}
+
+/// Live S10 IPC probe (board #51): deliver one bounded message between two
+/// live processes, then observe every fail-closed refusal, and emit
+/// `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`.
+/// Any refusal emits the zeroed `ok=0` shape fail-closed; the guest keeps
+/// booting the remaining probes either way. Never panics.
+fn probe_ipc<E>(
+    alloc: &mut FrameAllocator,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<bool, E> {
+    match ipc_steps(alloc) {
+        Some(c) => {
+            write_ipc_line::<E>(
+                true,
+                c.delivered,
+                c.bytes,
+                c.frames,
+                c.full,
+                c.self_send,
+                c.unknown,
+                c.terminated,
+                emit,
+            )?;
+            Ok(true)
+        }
+        None => {
+            write_ipc_line::<E>(false, 0, 0, 0, 0, 0, 0, 0, emit)?;
+            Ok(false)
+        }
+    }
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -5020,6 +5240,11 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // (frames and page-table roots) — emits `PROC ok=1` when the
             // cleanup semantics hold on the guest, `ok=0` fail-closed.
             let _ = probe_process_lifecycle::<Infallible>(&mut alloc, &mut emit);
+            // S10 slice4 (board #51): bounded IPC between the two live
+            // processes — bytes only through the kernel-owned mailbox, never a
+            // shared frame — plus fail-closed full/self/unknown/terminated
+            // refusals. Emits `IPC ok=1` after PROC.
+            let _ = probe_ipc::<Infallible>(&mut alloc, &mut emit);
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
             // S04 slice 15: live leaf USER/NX audit of the PAGING probe
@@ -8298,6 +8523,65 @@ mod tests {
         );
         // REVIEW #902 finding 1: the frame taken before the refusal must be
         // returned, not stranded in the allocator used by later boot phases.
+        assert_eq!(alloc.free_pages(), free_before);
+    }
+
+    /// S10 slice4 (board #51): the guest IPC line shape plus the delivery
+    /// semantics it claims — one bounded message copied between two live
+    /// processes, both frame bases still single-owner, every fail-closed
+    /// refusal observed, and both frames returned to the same allocator.
+    #[test]
+    fn ipc_line_pins_live_delivery_shape() {
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(baseos_boot_info::MemoryRegion::new(
+            0x1000,
+            8,
+            baseos_boot_info::MemoryKind::Usable
+        )));
+        let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let free_before = alloc.free_pages();
+        let mut text = Vec::new();
+        let ok = probe_ipc::<core::convert::Infallible>(&mut alloc, &mut |b| {
+            text.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(ok);
+        let line = core::str::from_utf8(&text).unwrap();
+        assert_eq!(
+            line,
+            "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3\n"
+        );
+        assert_eq!(alloc.free_pages(), free_before);
+        // The frames really went back: a full re-allocation must succeed.
+        assert!(alloc.alloc(2).is_some());
+    }
+
+    /// S10 slice4 fail-closed: an allocator too small for the IPC probe's two
+    /// frame runs must emit the zeroed `ok=0` shape and return the frame it
+    /// did take, never panic or claim delivery it did not observe.
+    #[test]
+    fn ipc_probe_fails_closed_when_frames_are_exhausted() {
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(baseos_boot_info::MemoryRegion::new(
+            0x1000,
+            1,
+            baseos_boot_info::MemoryKind::Usable
+        )));
+        let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let free_before = alloc.free_pages();
+        let mut text = Vec::new();
+        let ok = probe_ipc::<core::convert::Infallible>(&mut alloc, &mut |b| {
+            text.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ok);
+        let line = core::str::from_utf8(&text).unwrap();
+        assert_eq!(
+            line,
+            "IPC ok=0 delivered=0 bytes=0 frames=0 full=0 self=0 unknown=0 term=0\n"
+        );
         assert_eq!(alloc.free_pages(), free_before);
     }
 }

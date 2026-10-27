@@ -66,6 +66,7 @@ $yn = Get-Pat "trystoreNmiPat"
 $t = Get-Pat "trPat"
 $s = Get-Pat "ustackPat"
 $pr = Get-Pat "procPat"
+$ip = Get-Pat "ipcPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
 # so w=10 cannot match via the w=1 substring. Match the literal suffix
@@ -182,6 +183,15 @@ if (($s -notlike '*USTACK ok=1 *') -or (-not $s.Contains('[^\r\n]*label=valid'))
 # pins so ok=0, short counts, missing fields, and newline splits all fail.
 if (($pr -notlike '*PROC ok=1 *') -or (-not $pr.Contains('spawned=2[ \t]')) -or (-not $pr.Contains('[^\r\n]*terminated=2[ \t]')) -or (-not $pr.Contains('[^\r\n]*released=4[ \t]')) -or (-not $pr.Contains('[^\r\n]*freed=5[ \t]')) -or ($pr -notlike '*roots=2(\s|$)*')) {
   Write-Output "GATE TEST FAIL (PROC pattern missing ok=1/spawned/terminated/released/freed/roots tightening: $pr)"
+  exit 1
+}
+# S10 slice4 (board #51) bounded IPC: pattern must carry the literal space
+# after `ok=1` (boundary), mid-line `[ \t]` pins for every count (a `\s`
+# there would match `\n` and false-pass a split pair), and a line-terminal
+# `term=3` value pin so ok=0, short/zero counts, missing fields, and newline
+# splits all fail.
+if (($ip -notlike '*IPC ok=1 *') -or (-not $ip.Contains('delivered=1[ \t]')) -or (-not $ip.Contains('[^\r\n]*bytes=5[ \t]')) -or (-not $ip.Contains('[^\r\n]*frames=2[ \t]')) -or (-not $ip.Contains('[^\r\n]*full=1[ \t]')) -or (-not $ip.Contains('[^\r\n]*self=1[ \t]')) -or (-not $ip.Contains('[^\r\n]*unknown=1[ \t]')) -or ($ip -notlike '*term=3(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (IPC pattern missing ok=1/delivered/bytes/frames/full/self/unknown/term tightening: $ip)"
   exit 1
 }
 # S09 slice2l TR gate (REVIEW #648 risk 1 load-bearing gap: TR liveness was
@@ -308,7 +318,19 @@ $cases = @(
   @("P-norel", $pr, "PROC ok=1 spawned=2 terminated=2 freed=5 roots=2`n", $false, "missing released fails"),
   @("P-nofreed", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 roots=2`n", $false, "missing freed fails"),
   @("P-noroots", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5`n", $false, "missing roots fails"),
-  @("P-split", $pr, "PROC ok=1 spawned=2`n terminated=2 released=4 freed=5 roots=2`n", $false, "newline-split fails")
+  @("P-split", $pr, "PROC ok=1 spawned=2`n terminated=2 released=4 freed=5 roots=2`n", $false, "newline-split fails"),
+  @("I-good", $ip, "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`n", $true, "live IPC counts pass"),
+  @("I-ok0", $ip, "IPC ok=0 delivered=0 bytes=0 frames=0 full=0 self=0 unknown=0 term=0`n", $false, "ok=0 fails fail-closed"),
+  @("I-deliv0", $ip, "IPC ok=1 delivered=0 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`n", $false, "zero delivery count fails"),
+  @("I-bytes4", $ip, "IPC ok=1 delivered=1 bytes=4 frames=2 full=1 self=1 unknown=1 term=3`n", $false, "short byte count fails"),
+  @("I-frames1", $ip, "IPC ok=1 delivered=1 bytes=5 frames=1 full=1 self=1 unknown=1 term=3`n", $false, "short frame count fails"),
+  @("I-full0", $ip, "IPC ok=1 delivered=1 bytes=5 frames=2 full=0 self=1 unknown=1 term=3`n", $false, "unobserved full refusal fails"),
+  @("I-self0", $ip, "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=0 unknown=1 term=3`n", $false, "unobserved self refusal fails"),
+  @("I-unknown0", $ip, "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=0 term=3`n", $false, "unobserved unknown refusal fails"),
+  @("I-term2", $ip, "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=2`n", $false, "short terminated refusal count fails"),
+  @("I-ten", $ip, "IPC ok=10 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`n", $false, "ok=10 fails"),
+  @("I-nobytes", $ip, "IPC ok=1 delivered=1 frames=2 full=1 self=1 unknown=1 term=3`n", $false, "missing bytes fails"),
+  @("I-split", $ip, "IPC ok=1 delivered=1`n bytes=5 frames=2 full=1 self=1 unknown=1 term=3`n", $false, "newline-split fails")
 )
 
 $failed = 0
@@ -327,5 +349,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (105/105)"
+Write-Output "GATE TEST PASS (117/117)"
 exit 0

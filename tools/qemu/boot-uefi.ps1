@@ -355,6 +355,13 @@ if ($serialText -and $serialText.Contains($marker)) {
   # newline-split pair), and line-terminal `released=4` / `freed=5` /
   # `roots=2` pins lock the exact cleanup counts.
   $procPat = "PROC ok=1 [^\r\n]*spawned=2[ \t][^\r\n]*terminated=2[ \t][^\r\n]*released=4[ \t][^\r\n]*freed=5[ \t][^\r\n]*roots=2(\s|$)"
+  # S10 slice4 (board #51) bounded IPC: one message copied between two live
+  # processes through the kernel-owned mailbox (never a shared frame), with
+  # both frame bases still single-owner, every fail-closed refusal observed
+  # (full/self/unknown/terminated), and both frames returned. Value gate:
+  # literal space after `ok=1`, mid-line counts use `[ \t]`, and the
+  # line-terminal `term=3` pin locks the three terminated refusals.
+  $ipcPat = "IPC ok=1 [^\r\n]*delivered=1[ \t][^\r\n]*bytes=5[ \t][^\r\n]*frames=2[ \t][^\r\n]*full=1[ \t][^\r\n]*self=1[ \t][^\r\n]*unknown=1[ \t][^\r\n]*term=3(\s|$)"
   # S09 #42 slice3b (board #44): `OWNEDPT ok=1 stage=0 ... cr3=0x... re=1`
   # pins the new kernel-owned CR3 bring-up: extend_alloc succeeded, CR3 was
   # loaded, and the probe VA re-walks to the identical translation (re=1).
@@ -474,13 +481,14 @@ if ($serialText -and $serialText.Contains($marker)) {
    $hasTrystoreNmi = [regex]::IsMatch($serialText, $trystoreNmiPat)
    $hasUstack = [regex]::IsMatch($serialText, $ustackPat)
    $hasProc = [regex]::IsMatch($serialText, $procPat)
+   $hasIpc = [regex]::IsMatch($serialText, $ipcPat)
    $hasOwnedpt = [regex]::IsMatch($serialText, $ownedptPat)
   $hasTr = [regex]::IsMatch($serialText, $trPat)
   $noTrFail = -not $serialText.Contains($trFail)
   $hasExc = $serialText.Contains($exc)
-   if ($hasBootinfo -and $hasMemmap -and $hasNotrunc -and $hasMapsize -and $hasDescsize -and $budgetOk -and $hasFb -and $hasGop -and $hasEbs -and $hasKernel -and $hasFramealloc -and $hasPaging -and $hasPerm -and $hasGuard -and $hasUser -and $hasPermaudit -and $hasPermauditW -and $hasPermauditUN -and $hasPermaudit2 -and $hasPermaudit2W -and $hasPermaudit2UN -and $hasRmbz -and $hasThread -and $hasThreadRun -and $hasThreadCs -and $hasThreadSave -and $hasThreadPong -and $hasThreadPongRun -and $hasSchedSwitch -and $hasSwitchLat -and $hasSchedExit -and $hasSchedJoin -and $hasSchedStat -and $hasSchedFair -and $hasSchedTrace -and $hasSchedTraceX -and $hasSchedTick -and $hasTick -and $hasSti -and $hasIrqstack -and $hasThreadJump -and $hasThreadJumpRun -and    $hasThreadJumpRefusal -and $noRefusalFail -and $chainOrderOk -and $hasChainCursor -and    $hasPf -and $hasPfus -and $hasPfcpl -and $hasPfframe -and $hasTrystore -and $hasTrystoreNmi -and $hasUstack -and $hasOwnedpt -and $hasProc -and $hasTr -and $noTrFail -and $hasExc) {
+   if ($hasBootinfo -and $hasMemmap -and $hasNotrunc -and $hasMapsize -and $hasDescsize -and $budgetOk -and $hasFb -and $hasGop -and $hasEbs -and $hasKernel -and $hasFramealloc -and $hasPaging -and $hasPerm -and $hasGuard -and $hasUser -and $hasPermaudit -and $hasPermauditW -and $hasPermauditUN -and $hasPermaudit2 -and $hasPermaudit2W -and $hasPermaudit2UN -and $hasRmbz -and $hasThread -and $hasThreadRun -and $hasThreadCs -and $hasThreadSave -and $hasThreadPong -and $hasThreadPongRun -and $hasSchedSwitch -and $hasSwitchLat -and $hasSchedExit -and $hasSchedJoin -and $hasSchedStat -and $hasSchedFair -and $hasSchedTrace -and $hasSchedTraceX -and $hasSchedTick -and $hasTick -and $hasSti -and $hasIrqstack -and $hasThreadJump -and $hasThreadJumpRun -and    $hasThreadJumpRefusal -and $noRefusalFail -and $chainOrderOk -and $hasChainCursor -and    $hasPf -and $hasPfus -and $hasPfcpl -and $hasPfframe -and $hasTrystore -and $hasTrystoreNmi -and $hasUstack -and $hasOwnedpt -and $hasProc -and $hasIpc -and $hasTr -and $noTrFail -and $hasExc) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -531,6 +539,7 @@ if ($serialText -and $serialText.Contains($marker)) {
       "OWNEDPT ok=1 stage=0 re=1-shape present=$hasOwnedpt, " +
       "USTACK ok=1 label=valid-shape present=$hasUstack, " +
       "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2-shape present=$hasProc, " +
+      "IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3-shape present=$hasIpc, " +
       "TR ok=1 sel=0x28-shape present=$hasTr, " +
       "no TR ok=0 present=$noTrFail, " +
       "EXC ok=1 vector=0 present=$hasExc; " +

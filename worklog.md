@@ -6435,3 +6435,55 @@ Format per entry (per `implementation-guide.md` Â§31):
   returns `AddressSpaceExists` with `address_space() == Some(0x9000)` and one
   handle (it succeeded before this slice). Next S10 work is IPC (#51).
 
+
+## S10 slice4 -- bounded IPC between two live processes (board #51, REVIEW #908)
+
+- **Decision:** Add host-testable, bounded IPC to `kernel::process` and wire a
+  live guest probe after `PROC`. Every process now owns a fixed-capacity FIFO
+  mailbox (`MAX_MESSAGES = 4`, payload `MAX_MESSAGE_BYTES = 32`, kernel-owned
+  bytes). `ProcessTable::send(from, to, payload)` copies bytes into the
+  receiver's mailbox; `recv(pid)` pops one `Message` (sender id + payload).
+  IPC moves **no** `Resource` descriptor, so a frame base can never appear in
+  two handle tables. Sends fail closed without delivery on unknown pid,
+  terminated sender/receiver, self-send, full mailbox, and oversized payload;
+  `recv` fails closed on unknown/terminated/empty. The guest probe spawns two
+  processes, gives each one allocator-owned frame, asserts each base is owned
+  by exactly one table before and after a `hello` delivery, observes all
+  fail-closed refusals, then terminates both through `terminate_with` and
+  requires `free_pages()` restored.
+- **Why:** REVIEW #908 risk 1: the cheap "shared frame" IPC design is
+  fail-closed but wrong under the #43/#50 exactly-once ownership rule —
+  whichever terminate ran second would free an already-freed page and surface
+  as `ReleaseFailed`, i.e. a cleanup failure masquerading as delivery. Byte
+  copy through a kernel-owned mailbox keeps the single-owner invariant intact
+  and gives a direct host disconfirm (frame ownership before/after delivery).
+  Board #51 also asks for the four fail-closed classes by name.
+- **Alternatives:** Move the sender's frame descriptor to the receiver
+  (rejected this slice: needs an explicit fenced remove+insert transfer and
+  would outgrow the roadmap verb); share one frame base in both tables
+  (rejected: double-free on the second terminate); allocate a fresh frame per
+  message (rejected: adds allocator lifecycle to IPC before the ABI slice);
+  host-only IPC proof (rejected: board #51 asks for the guest line).
+- **Expected:** kernel 261 passed / 1 ignored (4 new IPC tests), boot-uefi 73
+  passed (2 new: line shape + frame-exhaustion fail-closed), workspace host
+  365 passed / 1 ignored; fmt clean; host and UEFI-target clippy clean; gates
+  117/117 (12 new IPC cases); QEMU PASS with
+  `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`
+  after the unchanged `PROC` line.
+- **Measured (2026-10-27, Win11):** kernel 261 passed / 1 ignored (20 process
+  tests, +4 IPC), boot-uefi 73 passed (+2), boot-info 21, 4 + 4 + 2 ->
+  workspace host 365 passed / 1 ignored; `cargo fmt --all` clean; `cargo
+  clippy --all-targets -- -D warnings` clean; `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean; gates
+  117/117; `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 268288 bytes, serial
+  3137 bytes with the unchanged `PROC ok=1 ... roots=2` line, the new
+  `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`,
+  and `USTACK ok=1 label=valid`.
+- **Final:** #51 CLOSED. Cheapest disconfirm: make `send` insert the sender's
+  frame descriptor into the receiver (or recv/send move a `Resource`); the
+  probe's "frame base owned by exactly one table" guard and the final
+  `free_pages()` restore both fail, and `IPC ok=0` prints on the gate. The
+  kernel test `ipc_delivers_between_live_processes_without_sharing_frames`
+  pins the same invariant on the host. Next S10/roadmap cutover is S11
+  (system call ABI) after the remaining S10 lifecycle verification is
+  reviewed.

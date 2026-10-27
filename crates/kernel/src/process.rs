@@ -33,6 +33,13 @@
 //! on the frame allocator (no_std, host-testable in isolation). A releaser
 //! returning `false` must retain the descriptor it was handed (see
 //! [`HandleTable::drain_with`]); the error itself does not carry it back.
+//!
+//! Slice 4 adds bounded IPC: [`ProcessTable::send`] copies at most
+//! [`MAX_MESSAGE_BYTES`] into the receiver's kernel-owned [`Mailbox`] (up to
+//! [`MAX_MESSAGES`] queued), and [`ProcessTable::recv`] pops FIFO. IPC moves
+//! bytes only — never a [`Resource`] descriptor — so one frame base can never
+//! appear in two handle tables; unknown/terminated/self/full/oversized sends
+//! fail closed without delivery.
 
 /// Reserved null-process sentinel: pid 0 can never name a live process.
 pub const NULL_PID: u64 = 0;
@@ -45,6 +52,12 @@ pub const MAX_PROCESSES: usize = 16;
 
 /// Maximum owned handles per process.
 pub const MAX_HANDLES: usize = 16;
+
+/// Maximum queued messages per process mailbox (bounded IPC backlog).
+pub const MAX_MESSAGES: usize = 4;
+
+/// Maximum IPC payload bytes per message.
+pub const MAX_MESSAGE_BYTES: usize = 32;
 
 /// Process lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +93,113 @@ pub enum ProcessError {
     /// during termination cleanup (the process is still terminated and its
     /// handle table cleared — the caller must treat cleanup as failed).
     ReleaseFailed,
+}
+
+/// Bounded IPC failure (no mutation / no delivery on refuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcError {
+    /// Sender or receiver pid is not in the table.
+    UnknownPid,
+    /// Sender is already terminated.
+    SenderTerminated,
+    /// Receiver is already terminated.
+    ReceiverTerminated,
+    /// A process cannot send to itself.
+    SelfSend,
+    /// Receiver mailbox already holds [`MAX_MESSAGES`] messages.
+    MailboxFull,
+    /// Receiver mailbox holds no message.
+    MailboxEmpty,
+    /// Payload exceeds [`MAX_MESSAGE_BYTES`].
+    MessageTooLarge,
+}
+
+/// One copied IPC message (kernel-owned bytes, never a resource descriptor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Message {
+    from: u64,
+    len: usize,
+    bytes: [u8; MAX_MESSAGE_BYTES],
+}
+
+impl Message {
+    fn new(from: u64, payload: &[u8]) -> Self {
+        let mut bytes = [0u8; MAX_MESSAGE_BYTES];
+        let mut i = 0;
+        while i < payload.len() {
+            bytes[i] = payload[i];
+            i += 1;
+        }
+        Self {
+            from,
+            len: payload.len(),
+            bytes,
+        }
+    }
+
+    /// Sender pid.
+    pub const fn from(&self) -> u64 {
+        self.from
+    }
+
+    /// Payload length in bytes.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when the message carries no payload.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Delivered payload bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Fixed-capacity FIFO mailbox owned by one process record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mailbox {
+    slots: [Option<Message>; MAX_MESSAGES],
+    len: usize,
+}
+
+impl Mailbox {
+    const fn new() -> Self {
+        Self {
+            slots: [None; MAX_MESSAGES],
+            len: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, message: Message) -> Result<(), IpcError> {
+        if self.len >= MAX_MESSAGES {
+            return Err(IpcError::MailboxFull);
+        }
+        self.slots[self.len] = Some(message);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Message> {
+        if self.len == 0 {
+            return None;
+        }
+        let message = self.slots[0];
+        let mut i = 0;
+        while i + 1 < self.len {
+            self.slots[i] = self.slots[i + 1];
+            i += 1;
+        }
+        self.slots[self.len - 1] = None;
+        self.len -= 1;
+        message
+    }
 }
 
 /// Kind of resource a process currently owns (descriptor stub only).
@@ -327,6 +447,7 @@ pub struct Process {
     pid: u64,
     state: ProcessState,
     handles: HandleTable,
+    mailbox: Mailbox,
 }
 
 impl Process {
@@ -339,6 +460,7 @@ impl Process {
             pid,
             state: ProcessState::Ready,
             handles: HandleTable::new(),
+            mailbox: Mailbox::new(),
         })
     }
 
@@ -433,6 +555,11 @@ impl Process {
         self.handles.len()
     }
 
+    /// Number of messages queued in this process's mailbox.
+    pub const fn mailbox_len(&self) -> usize {
+        self.mailbox.len()
+    }
+
     /// Total frame pages recorded as owned by this process.
     pub fn frames_owned(&self) -> u64 {
         self.handles.frames_owned()
@@ -512,6 +639,57 @@ impl ProcessTable {
         };
         self.slots[slot] = None;
         result
+    }
+
+    /// Copy one bounded message from `from` into `to`'s kernel-owned mailbox.
+    ///
+    /// IPC semantically carries *bytes*: no [`Resource`] descriptor is moved
+    /// or duplicated, so a frame base stays owned by exactly one process
+    /// table. Fails closed without delivery on an unknown pid, a terminated
+    /// sender or receiver, a self-send, an oversized payload, or a full
+    /// receiver mailbox.
+    pub fn send(&mut self, from: u64, to: u64, payload: &[u8]) -> Result<usize, IpcError> {
+        if payload.len() > MAX_MESSAGE_BYTES {
+            return Err(IpcError::MessageTooLarge);
+        }
+        let from_slot = self.slot_of(from).ok_or(IpcError::UnknownPid)?;
+        let to_slot = self.slot_of(to).ok_or(IpcError::UnknownPid)?;
+        if from == to {
+            return Err(IpcError::SelfSend);
+        }
+        if self.slots[from_slot]
+            .as_ref()
+            .ok_or(IpcError::UnknownPid)?
+            .state
+            == ProcessState::Terminated
+        {
+            return Err(IpcError::SenderTerminated);
+        }
+        if self.slots[to_slot]
+            .as_ref()
+            .ok_or(IpcError::UnknownPid)?
+            .state
+            == ProcessState::Terminated
+        {
+            return Err(IpcError::ReceiverTerminated);
+        }
+        self.slots[to_slot]
+            .as_mut()
+            .ok_or(IpcError::UnknownPid)?
+            .mailbox
+            .push(Message::new(from, payload))?;
+        Ok(payload.len())
+    }
+
+    /// Pop the oldest message from `pid`'s mailbox. Fails closed on an
+    /// unknown/terminated receiver or an empty mailbox (no mutation).
+    pub fn recv(&mut self, pid: u64) -> Result<Message, IpcError> {
+        let slot = self.slot_of(pid).ok_or(IpcError::UnknownPid)?;
+        let process = self.slots[slot].as_mut().ok_or(IpcError::UnknownPid)?;
+        if process.state == ProcessState::Terminated {
+            return Err(IpcError::ReceiverTerminated);
+        }
+        process.mailbox.pop().ok_or(IpcError::MailboxEmpty)
     }
 
     /// Shared process record by pid.
@@ -923,5 +1101,109 @@ mod tests {
         );
         assert_eq!(calls, 2);
         assert_eq!(p.handle_count(), 0);
+    }
+
+    #[test]
+    fn ipc_delivers_between_live_processes_without_sharing_frames() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+        table
+            .get_mut(1)
+            .unwrap()
+            .register(Resource::frame(0x1000, 1).unwrap())
+            .unwrap();
+        table
+            .get_mut(2)
+            .unwrap()
+            .register(Resource::frame(0x2000, 2).unwrap())
+            .unwrap();
+
+        // Each frame base starts in exactly one process table.
+        assert!(table.get(1).unwrap().owns_frame(0x1000));
+        assert!(!table.get(1).unwrap().owns_frame(0x2000));
+        assert!(table.get(2).unwrap().owns_frame(0x2000));
+        assert!(!table.get(2).unwrap().owns_frame(0x1000));
+
+        assert_eq!(table.send(1, 2, b"hello"), Ok(5));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+        assert_eq!(table.get(1).unwrap().mailbox_len(), 0);
+
+        // Delivery copies bytes only: no descriptor moved or duplicated.
+        assert!(table.get(1).unwrap().owns_frame(0x1000));
+        assert!(table.get(2).unwrap().owns_frame(0x2000));
+        assert!(!table.get(1).unwrap().owns_frame(0x2000));
+        assert!(!table.get(2).unwrap().owns_frame(0x1000));
+        assert_eq!(table.get(1).unwrap().handle_count(), 1);
+        assert_eq!(table.get(2).unwrap().handle_count(), 1);
+
+        let message = table.recv(2).unwrap();
+        assert_eq!(message.from(), 1);
+        assert_eq!(message.len(), 5);
+        assert_eq!(message.bytes(), b"hello");
+        assert_eq!(table.recv(2), Err(IpcError::MailboxEmpty));
+    }
+
+    #[test]
+    fn ipc_fails_closed_on_bad_targets_and_full_mailbox() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+
+        assert_eq!(table.send(1, 1, b"x"), Err(IpcError::SelfSend));
+        assert_eq!(table.send(9, 2, b"x"), Err(IpcError::UnknownPid));
+        assert_eq!(table.send(1, 9, b"x"), Err(IpcError::UnknownPid));
+        assert_eq!(table.recv(9), Err(IpcError::UnknownPid));
+        assert_eq!(
+            table.send(1, 2, &[0u8; MAX_MESSAGE_BYTES + 1]),
+            Err(IpcError::MessageTooLarge)
+        );
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+
+        let mut n = 0;
+        while n < MAX_MESSAGES {
+            assert_eq!(table.send(1, 2, b"x"), Ok(1));
+            n += 1;
+        }
+        assert_eq!(table.get(2).unwrap().mailbox_len(), MAX_MESSAGES);
+        assert_eq!(table.send(1, 2, b"x"), Err(IpcError::MailboxFull));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), MAX_MESSAGES);
+    }
+
+    #[test]
+    fn ipc_refuses_terminated_sender_and_receiver() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+        assert_eq!(table.get_mut(2).unwrap().terminate(), Ok(0));
+
+        assert_eq!(table.send(1, 2, b"x"), Err(IpcError::ReceiverTerminated));
+        assert_eq!(table.send(2, 1, b"x"), Err(IpcError::SenderTerminated));
+        assert_eq!(table.recv(2), Err(IpcError::ReceiverTerminated));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+    }
+
+    #[test]
+    fn ipc_mailbox_preserves_fifo_order() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+
+        assert_eq!(table.send(1, 2, b"a"), Ok(1));
+        assert_eq!(table.send(1, 2, b"bb"), Ok(2));
+        assert_eq!(table.send(1, 2, b"ccc"), Ok(3));
+
+        assert_eq!(table.recv(2).unwrap().bytes(), b"a");
+        assert_eq!(table.recv(2).unwrap().len(), 2);
+        assert_eq!(table.recv(2).unwrap().bytes(), b"ccc");
+        assert_eq!(table.recv(2), Err(IpcError::MailboxEmpty));
     }
 }
