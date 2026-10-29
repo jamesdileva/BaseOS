@@ -6523,3 +6523,39 @@ Format per entry (per `implementation-guide.md` §31):
   caller-supplied sender, or skip `set_current`; the new host test
   `ipc_sender_identity_is_kernel_current_not_call_supplied` sees the wrong
   `from` / `NoCurrentProcess` and fails.
+
+## Pre-S11 -- IPC receiver identity binding (board #54, REVIEW #913 finding 1)
+
+- **Decision:** `ProcessTable` exposes `recv_current()`, which takes **no
+  receiver argument**: the mailbox owner is the kernel-bound current process,
+  so CPL3 cannot name another process and drain its inbox. It fails closed
+  with `IpcError::NoCurrentProcess` when no process is bound. `recv(pid)` stays
+  the kernel-internal primitive; its doc pins that the S11 ABI must never pass
+  a user register as `pid`. The guest `hello`/terminated receive legs now call
+  `recv_current()` (the terminated case binds `4` as current, terminates it in
+  place, and observes `ReceiverTerminated`). `current_pid()` is documented as
+  advisory because an in-place `Process::terminate` (via `get_mut`) cannot
+  clear the table binding; the fail-closed forms re-check the record state.
+- **Why:** REVIEW #913 finding 1: wiring `recv(pid)` straight to the S11
+  syscall ABI would let process A drain or steal process B's mailbox. #53 fixed
+  only the send half; without a receiver-free wrapper the confidentiality half
+  of the IPC boundary stays a convention.
+- **Alternatives:** Doc comment only (rejected: no executable disconfirm);
+  `recv_current` taking a token whose pid is still caller-chosen (rejected:
+  same forgeable register); clearing the current binding from
+  `Process::terminate` (rejected this slice: `Process` has no table handle;
+  documented advisory instead, send/recv already fail closed).
+- **Expected:** kernel 264 passed / 1 ignored (+1 test), boot-uefi 73,
+  workspace host 368 passed / 1 ignored; fmt + host/UEFI clippy clean; gates
+  117/117; QEMU PASS with unchanged
+  `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3`.
+- **Measured (2026-10-29, Win11):** kernel 264 passed / 1 ignored; boot-uefi
+  73; boot-info 21, serial 4 + 4, version 2 -> workspace host 368 passed / 1
+  ignored; `cargo fmt --all` clean; host and UEFI-target clippy clean; gates
+  117/117; `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 270336 bytes, serial
+  3137 bytes, same `IPC ok=1 ... term=3` line.
+- **Final:** #54 CLOSED. Cheapest disconfirm: make `recv_current` accept a
+  caller-supplied pid, or bind a different current before receiving; the host
+  test `ipc_recv_identity_is_kernel_current_not_call_supplied` then sees 1
+  drain 2's message and fails. `send`/`recv` remain `pub` with doc pins;
+  `pub(crate)` or an ABI facade is a follow-up before S11 wiring.

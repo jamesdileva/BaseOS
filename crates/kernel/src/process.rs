@@ -623,6 +623,12 @@ impl ProcessTable {
     }
 
     /// Kernel-bound sender pid, if any.
+    ///
+    /// Advisory only: an in-place [`Process::terminate`] (via [`Self::get_mut`])
+    /// cannot clear this field, so it may still name a pid whose record is
+    /// terminated. Do not trust it for routing; use the fail-closed
+    /// [`Self::send_current`] / [`Self::recv_current`], which re-check the
+    /// record state.
     pub const fn current_pid(&self) -> Option<u64> {
         self.current
     }
@@ -741,6 +747,12 @@ impl ProcessTable {
 
     /// Pop the oldest message from `pid`'s mailbox. Fails closed on an
     /// unknown/terminated receiver or an empty mailbox (no mutation).
+    ///
+    /// `pid` is a kernel-internal receiver identity, not an ABI parameter.
+    /// The S11 syscall layer must derive the receiver from the scheduler via
+    /// [`Self::set_current`] and call [`Self::recv_current`]; it must never
+    /// pass a user-supplied register as `pid`, or any process could drain or
+    /// steal another process's mailbox.
     pub fn recv(&mut self, pid: u64) -> Result<Message, IpcError> {
         let slot = self.slot_of(pid).ok_or(IpcError::UnknownPid)?;
         let process = self.slots[slot].as_mut().ok_or(IpcError::UnknownPid)?;
@@ -748,6 +760,15 @@ impl ProcessTable {
             return Err(IpcError::ReceiverTerminated);
         }
         process.mailbox.pop().ok_or(IpcError::MailboxEmpty)
+    }
+
+    /// ABI-facing receive. Takes no receiver argument at all: the mailbox
+    /// owner is the kernel-bound current process, so CPL3 cannot name another
+    /// process and drain its inbox. Fails closed with
+    /// [`IpcError::NoCurrentProcess`] when no process is bound.
+    pub fn recv_current(&mut self) -> Result<Message, IpcError> {
+        let pid = self.current.ok_or(IpcError::NoCurrentProcess)?;
+        self.recv(pid)
     }
 
     /// Shared process record by pid.
@@ -1280,6 +1301,42 @@ mod tests {
         table.terminate(2).unwrap();
         assert_eq!(table.current_pid(), None);
         assert_eq!(table.send_current(1, b"z"), Err(IpcError::NoCurrentProcess));
+    }
+
+    #[test]
+    fn ipc_recv_identity_is_kernel_current_not_call_supplied() {
+        let mut table = ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.get_mut(1).unwrap().start().unwrap();
+        table.get_mut(2).unwrap().start().unwrap();
+        assert_eq!(table.send(1, 2, b"for-2"), Ok(5));
+
+        // ABI-facing receive has no receiver argument: unbound current fails
+        // closed without touching 2's queued message.
+        assert_eq!(table.recv_current(), Err(IpcError::NoCurrentProcess));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // current=1 cannot drain 2's mailbox: recv_current only ever looks at
+        // the kernel-bound current process.
+        table.set_current(1).unwrap();
+        assert_eq!(table.recv_current(), Err(IpcError::MailboxEmpty));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // current=1 receives its own message.
+        assert_eq!(table.send(2, 1, b"for-1"), Ok(5));
+        let own = table.recv_current().unwrap();
+        assert_eq!(own.from(), 2);
+        assert_eq!(own.bytes(), b"for-1");
+        assert_eq!(table.recv_current(), Err(IpcError::MailboxEmpty));
+
+        // Switching the current process lets 2 drain its own inbox; there is
+        // no `pid` argument an ABI layer could point at another process.
+        table.set_current(2).unwrap();
+        let delivered = table.recv_current().unwrap();
+        assert_eq!(delivered.from(), 1);
+        assert_eq!(delivered.bytes(), b"for-2");
+        assert_eq!(table.recv_current(), Err(IpcError::MailboxEmpty));
     }
 
     #[test]
