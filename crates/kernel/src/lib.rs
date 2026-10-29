@@ -32,6 +32,7 @@ pub mod page_table;
 pub mod process;
 pub mod sched;
 pub mod sync;
+pub mod syscall;
 pub mod thread;
 pub mod timer;
 /// Safe COM1 port-I/O boundary: raw `in`/`out` confined to private

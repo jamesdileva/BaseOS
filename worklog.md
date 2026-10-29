@@ -6602,3 +6602,44 @@ Format per entry (per `implementation-guide.md` §31):
   public again (or have S11 call `set_current`); an external crate can then
   name another pid as receiver, which the crate boundary now rejects at
   compile time.
+
+## S11 slice 1 -- syscall ABI skeleton (dispatch + validation + error model)
+
+- **Decision:** new `crates/kernel/src/syscall.rs` defines the first wire
+  contract: `rax` = `SyscallNumber` (1 `AbiVersion`, 2 `GetPid`, 3 `Send`),
+  `rdi`/`rsi`/`rdx` = 3 args, success is a non-negative `u64`, failure is a
+  stable negative `SyscallError` code (-1..-10, append-only). `dispatch()`
+  validates the user range (non-null, low canonical half, no wrap, payload
+  `<= MAX_MESSAGE_BYTES`) before copy-in through the `UserMemory` trait, then
+  routes `Send` through `ProcessTable::send_current` (sender identity stays
+  kernel-derived) and maps every `IpcError` to a fixed ABI code. `GetPid`
+  re-checks the current record state, so an advisory stale binding cannot
+  report a terminated pid as live. Receive is deliberately deferred: a lossy
+  copy-out would consume a message on a short/faulting buffer; it needs a
+  validate-then-pop contract in the next slice.
+- **Why:** S11 needs a stable interface before the live `int`/`syscall` gate
+  (still owed from S09 user-code mapping) exists. Pinning the number space,
+  error codes, argument validation, and identity routing on the host makes a
+  later gate a mechanical wiring step instead of an ABI design step, and
+  keeps forged sender / bad-pointer paths unrepresentable at the boundary.
+- **Alternatives:** Wire `int 0x80` first (rejected: no CPL3 user-code mapping
+  yet, would be unprovable and untestable this cycle); include a lossy
+  `Recv` now (rejected: short buffer would drop a queued message); return
+  `IpcError`/`ProcessError` directly across the ABI (rejected: unstable and
+  not a documented numeric contract); pass the sender pid as an argument
+  (rejected: reopens #53/#916 forgery).
+- **Expected:** kernel 272 passed / 1 ignored (+8 syscall tests), boot-uefi
+  73, workspace host 376 passed / 1 ignored; fmt + host/UEFI clippy clean;
+  gates 117/117; QEMU UEFI PASS with byte-identical guest (270336 B) and
+  unchanged `IPC ok=1 ... term=3`.
+- **Measured (2026-10-29, Win11):** kernel 272 passed / 1 ignored; boot-uefi
+  73; boot-info 21, serial 4 + 4, version 2 -> workspace host 376 passed / 1
+  ignored; `cargo fmt --all` clean; host and UEFI-target clippy clean; gates
+  117/117; `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 270336 bytes, serial
+  3137 bytes, same `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1
+  unknown=1 term=3` line.
+- **Final:** S11 slice 1 landed. Cheapest disconfirm: route `Send` through a
+  caller-supplied sender or accept a null/kernel-half/wrapping buffer; the
+  new host tests (`send_uses_kernel_current_and_copies_user_bytes`,
+  `send_refuses_bad_user_ranges_fail_closed`) see the wrong `from` or a
+  delivery and fail.
