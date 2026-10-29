@@ -4984,7 +4984,7 @@ fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCo
 
     // ABI-facing path: sender identity comes from the kernel-bound current
     // process, not from an argument the guest could forge.
-    table.set_current(1).ok()?;
+    table.bind_scheduler_current(1).ok()?;
     let sent = table.send_current(2, b"hello").ok()?;
     if sent != 5 || table.get(2)?.mailbox_len() != 1 || table.get(1)?.mailbox_len() != 0 {
         return None;
@@ -5001,7 +5001,7 @@ fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCo
     if table.get(2)?.mailbox_len() != 1 {
         return None;
     }
-    table.set_current(2).ok()?;
+    table.bind_scheduler_current(2).ok()?;
     let message = table.recv_current().ok()?;
     if message.from() != 1 || message.bytes() != b"hello" {
         return None;
@@ -5010,22 +5010,23 @@ fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCo
         return None;
     }
 
+    table.bind_scheduler_current(1).ok()?;
     let mut n = 0;
     while n < MAX_MESSAGES {
-        table.send(1, 2, b"x").ok()?;
+        table.send_current(2, b"x").ok()?;
         n += 1;
     }
-    if table.send(1, 2, b"x") != Err(IpcError::MailboxFull) {
+    if table.send_current(2, b"x") != Err(IpcError::MailboxFull) {
         return None;
     }
     let full = 1u64;
-    if table.send(1, 1, b"x") != Err(IpcError::SelfSend) {
+    if table.send_current(1, b"x") != Err(IpcError::SelfSend) {
         return None;
     }
     let self_send = 1u64;
-    if table.send(1, 99, b"x") != Err(IpcError::UnknownPid)
-        || table.send(99, 1, b"x") != Err(IpcError::UnknownPid)
-    {
+    // The ABI has no sender argument, so a forged/unknown sender is
+    // unrepresentable; only an unknown destination remains testable.
+    if table.send_current(99, b"x") != Err(IpcError::UnknownPid) {
         return None;
     }
     let unknown = 1u64;
@@ -5036,22 +5037,23 @@ fn ipc_attempt(alloc: &mut FrameAllocator, runs: &mut ProbeRuns) -> Option<IpcCo
     dead.spawn(4).ok()?;
     dead.get_mut(3)?.start().ok()?;
     dead.get_mut(4)?.start().ok()?;
-    // Bind 4 as current first, then terminate it in place: the ABI receive
-    // path still fails closed because recv() re-checks the record state.
-    dead.set_current(4).ok()?;
+    // Bind 4 as current first, then terminate it in place: the ABI paths still
+    // fail closed because they re-check the record state.
+    dead.bind_scheduler_current(4).ok()?;
     dead.get_mut(4)?.terminate().ok()?;
     let mut terminated = 0u64;
-    if dead.send(3, 4, b"x") == Err(IpcError::ReceiverTerminated) {
-        terminated += 1;
-    } else {
-        return None;
-    }
-    if dead.send(4, 3, b"x") == Err(IpcError::SenderTerminated) {
-        terminated += 1;
-    } else {
-        return None;
-    }
     if dead.recv_current() == Err(IpcError::ReceiverTerminated) {
+        terminated += 1;
+    } else {
+        return None;
+    }
+    if dead.send_current(3, b"x") == Err(IpcError::SenderTerminated) {
+        terminated += 1;
+    } else {
+        return None;
+    }
+    dead.bind_scheduler_current(3).ok()?;
+    if dead.send_current(4, b"x") == Err(IpcError::ReceiverTerminated) {
         terminated += 1;
     } else {
         return None;

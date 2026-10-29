@@ -603,11 +603,19 @@ impl ProcessTable {
         }
     }
 
-    /// Bind the kernel scheduler's current process. This is the single
-    /// kernel-side identity source for IPC sends; the S11 syscall ABI must
-    /// call it with the scheduler's current pid (never a user register) and
-    /// then use [`Self::send_current`].
-    pub fn set_current(&mut self, pid: u64) -> Result<(), IpcError> {
+    /// Scheduler-only context-switch hook: bind the pid the CPU is switching
+    /// to. This is the single kernel-side identity source for IPC, and it is
+    /// **not** part of the S11 syscall ABI. Only the scheduler calls it, on a
+    /// context switch, with the pid it just dispatched. A syscall handler must
+    /// never call it with a user-supplied value and then use
+    /// [`Self::send_current`] / [`Self::recv_current`]: that would let a
+    /// process name another pid as "current" and drain or spoof its mailbox.
+    /// Crate-private so no external caller can reach the raw binding.
+    // The live scheduler does not wire context switches to the process table
+    // yet (S11); until it does, only the harness feature and host tests call
+    // this, so a plain library build would flag it as dead code.
+    #[cfg_attr(not(any(test, feature = "scheduler-harness")), allow(dead_code))]
+    pub(crate) fn set_current(&mut self, pid: u64) -> Result<(), IpcError> {
         let slot = self.slot_of(pid).ok_or(IpcError::UnknownPid)?;
         let process = self.slots[slot].as_ref().ok_or(IpcError::UnknownPid)?;
         if process.state == ProcessState::Terminated {
@@ -615,6 +623,17 @@ impl ProcessTable {
         }
         self.current = Some(pid);
         Ok(())
+    }
+
+    /// Scheduler stand-in binding for the boot-uefi guest proof only.
+    ///
+    /// Gated behind the `scheduler-harness` feature (enabled by the guest
+    /// crate, never by a production kernel build) so the scheduler-only
+    /// [`Self::set_current`] stays crate-private in the shipped kernel. This
+    /// is not an ABI entry point: a syscall handler has no reason to call it.
+    #[cfg(feature = "scheduler-harness")]
+    pub fn bind_scheduler_current(&mut self, pid: u64) -> Result<(), IpcError> {
+        self.set_current(pid)
     }
 
     /// Drop the current-process binding (e.g. an idle scheduler slot).
@@ -699,11 +718,11 @@ impl ProcessTable {
     /// receiver mailbox.
     ///
     /// `from` is a kernel-internal pid, not an ABI parameter. The S11 syscall
-    /// layer must derive sender identity from the scheduler via
-    /// [`Self::set_current`] and call [`Self::send_current`]; it must never
-    /// pass a user-supplied register as `from`, or any process could forge
-    /// messages as another.
-    pub fn send(&mut self, from: u64, to: u64, payload: &[u8]) -> Result<usize, IpcError> {
+    /// layer must call [`Self::send_current`] (which derives the sender from
+    /// the scheduler binding) and must never pass a user-supplied register as
+    /// `from`, or any process could forge messages as another. Crate-private
+    /// so the raw primitive is unreachable from outside the kernel.
+    pub(crate) fn send(&mut self, from: u64, to: u64, payload: &[u8]) -> Result<usize, IpcError> {
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::MessageTooLarge);
         }
@@ -749,11 +768,12 @@ impl ProcessTable {
     /// unknown/terminated receiver or an empty mailbox (no mutation).
     ///
     /// `pid` is a kernel-internal receiver identity, not an ABI parameter.
-    /// The S11 syscall layer must derive the receiver from the scheduler via
-    /// [`Self::set_current`] and call [`Self::recv_current`]; it must never
-    /// pass a user-supplied register as `pid`, or any process could drain or
-    /// steal another process's mailbox.
-    pub fn recv(&mut self, pid: u64) -> Result<Message, IpcError> {
+    /// The S11 syscall layer must call [`Self::recv_current`] and nothing
+    /// else; it must never pass a user-supplied register as `pid` or bind a
+    /// user value with [`Self::set_current`], or any process could drain or
+    /// steal another process's mailbox. Crate-private so the raw primitive is
+    /// unreachable from outside the kernel.
+    pub(crate) fn recv(&mut self, pid: u64) -> Result<Message, IpcError> {
         let slot = self.slot_of(pid).ok_or(IpcError::UnknownPid)?;
         let process = self.slots[slot].as_mut().ok_or(IpcError::UnknownPid)?;
         if process.state == ProcessState::Terminated {

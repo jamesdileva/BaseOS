@@ -17,7 +17,7 @@ nmi-inject = []
 [dependencies]
 baseos-serial-marker = { path = "../serial-marker" }
 baseos-boot-info = { path = "../boot-info" }
-baseos-kernel = { path = "../kernel" }
+baseos-kernel = { path = "../kernel", features = ["scheduler-harness"] }
 
 [lints]
 workspace = true

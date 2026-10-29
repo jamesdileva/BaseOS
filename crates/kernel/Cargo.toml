@@ -7,5 +7,11 @@ license.workspace = true
 [dependencies]
 baseos-boot-info = { path = "../boot-info" }
 
+[features]
+# Scheduler stand-in: lets the boot-uefi guest (which simulates a context
+# switch) bind the current process for the IPC proof. Off by default; the
+# shipped kernel keeps `ProcessTable::set_current` crate-private.
+scheduler-harness = []
+
 [lints]
 workspace = true

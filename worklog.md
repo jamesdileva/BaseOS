@@ -6559,3 +6559,46 @@ Format per entry (per `implementation-guide.md` §31):
   test `ipc_recv_identity_is_kernel_current_not_call_supplied` then sees 1
   drain 2's message and fails. `send`/`recv` remain `pub` with doc pins;
   `pub(crate)` or an ABI facade is a follow-up before S11 wiring.
+
+## Pre-S11 -- scheduler-only IPC boundary (board #55, REVIEW #916 finding 1)
+
+- **Decision:** the raw IPC primitives are no longer part of the public API.
+  `ProcessTable::send`, `ProcessTable::recv`, and `ProcessTable::set_current`
+  are now `pub(crate)`; the only public send/receive paths are
+  `send_current()` and `recv_current()`, which take no identity argument. The
+  `recv` doc no longer tells S11 to "derive the receiver via `set_current`":
+  it states that `set_current` is a scheduler-only context-switch hook, never
+  a syscall with a user value, and that S11 must call `recv_current()` (and
+  `send_current()`) only. The boot-uefi guest, which stands in for the
+  scheduler, binds through a feature-gated `bind_scheduler_current()` wrapper
+  (`scheduler-harness`, enabled only by the guest crate), so the shipped
+  kernel keeps the raw binding crate-private.
+- **Why:** REVIEW #916 finding 1 (and the #54 follow-up): `set_current` was
+  public and the `recv` doc pointed S11 at it. Following that literally
+  (`set_current(user_reg)` then `recv_current()`) recreates the #54 mailbox
+  drain one layer up, and a public `recv(pid)`/`send(from, ..)` lets any
+  external caller name another process. A crate boundary plus a corrected doc
+  makes the dangerous call unrepresentable outside the scheduler.
+- **Alternatives:** Doc-only fix (rejected: no compile-time disconfirm);
+  leaving `send`/`recv`/`set_current` public with doc pins (rejected: exactly
+  the #916 finding); a pid-taking ABI token (rejected: same forgeable
+  register); keeping the guest on the raw API (rejected: it would keep the
+  hole public for the sake of a test).
+- **Expected:** kernel 264 passed / 1 ignored (no count change; the existing
+  `ipc_recv_identity_is_kernel_current_not_call_supplied` still proves a
+  non-scheduler caller cannot select another pid), boot-uefi 73, workspace
+  host 368 passed / 1 ignored; fmt + host/UEFI clippy clean; gates 117/117;
+  QEMU PASS with unchanged `IPC ok=1 ... unknown=1 term=3` (the forged-sender
+  leg is now unrepresentable through the ABI, so the guest only checks an
+  unknown destination).
+- **Measured (2026-10-29, Win11):** kernel 264 passed / 1 ignored; boot-uefi
+  73; boot-info 21, 4 + 4 + 2 -> workspace host 368 passed / 1 ignored;
+  `cargo fmt --all` clean; `cargo clippy -p baseos-kernel --all-targets` and
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi` clean; gates
+  117/117; `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 270336 bytes, serial
+  3137 bytes, same `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1
+  unknown=1 term=3` line.
+- **Final:** #55 CLOSED. Cheapest disconfirm: make `send`/`recv`/`set_current`
+  public again (or have S11 call `set_current`); an external crate can then
+  name another pid as receiver, which the crate boundary now rejects at
+  compile time.
