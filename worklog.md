@@ -6643,3 +6643,44 @@ Format per entry (per `implementation-guide.md` §31):
   new host tests (`send_uses_kernel_current_and_copies_user_bytes`,
   `send_refuses_bad_user_ranges_fail_closed`) see the wrong `from` or a
   delivery and fail.
+
+## S11 slice 2 -- fail-closed receive copy-out + Exit syscall
+
+- **Decision:** extend the ABI append-only: `SyscallNumber` 4 = `Recv`
+  (`args = [buf, cap]`), 5 = `Exit` (no args), plus stable codes
+  `BufferTooSmall = -11` and `ExitFailed = -12` (all earlier numbers/codes
+  unchanged). `UserMemory` gains an all-or-nothing `write()`. Receive goes
+  through the new `ProcessTable::recv_current_with(copy_out)`, which peeks the
+  kernel-bound current mailbox, runs the closure, and pops **only** when it
+  returns `Ok(())`; a `RecvError::CopyOut` (short buffer -> `BufferTooSmall`,
+  faulting write -> `BadUserBuffer`) leaves the message queued. `Recv` returns
+  the delivered byte count. `Exit` re-checks the kernel-bound current pid and
+  terminates that record only, so no pid argument exists to exit another
+  process. The small-program host test now runs handshake -> GetPid -> Send ->
+  scheduler switch -> Recv -> Exit entirely through `dispatch`.
+- **Why:** S11's receive must never lose a delivery on a short/faulting user
+  buffer, and exit must not let CPL3 target another process. Pinning peek ->
+  copy-out -> pop on the host makes the live gate a wiring step and keeps the
+  lossy path unrepresentable; both new refusals are testable.
+- **Alternatives:** lossy pop-then-copy (rejected: short buffer drops a
+  message); pop then push-back on failure (rejected: loses FIFO position and
+  can fail on a full mailbox); copy out with a raw user pointer in
+  `process.rs` (rejected: keeps user-memory policy out of the process model);
+  `Exit(pid)` argument (rejected: forges a victim pid); new `IpcError` codes
+  for copy-out (rejected: copy-out is syscall policy, so a generic
+  `RecvError<E>` keeps the kernel model ABI-neutral).
+- **Expected:** kernel 276 passed / 1 ignored (+4 recv/exit tests), boot-uefi
+  73, workspace host 380 passed / 1 ignored; fmt + host/UEFI clippy clean;
+  gates 117/117; QEMU UEFI PASS with byte-identical guest (270336 B) and
+  unchanged `IPC ok=1 ... term=3`.
+- **Measured (2026-10-29, Win11):** kernel 276 passed / 1 ignored; boot-uefi
+  73; boot-info 21, serial 4 + 4, version 2 -> workspace host 380 passed / 1
+  ignored; `cargo fmt --all` clean; host and UEFI-target clippy clean; gates
+  117/117; `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 270336 bytes, serial
+  3137 bytes, same `IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1
+  unknown=1 term=3` line.
+- **Final:** S11 slice 2 landed. Cheapest disconfirm: pop before copy-out
+  succeeds, or derive the exit target from an argument; the new tests
+  (`recv_retains_message_on_short_or_faulting_buffer`,
+  `exit_terminates_the_kernel_bound_current_only`) then see a lost message or
+  the wrong process terminated.

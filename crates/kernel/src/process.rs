@@ -123,6 +123,20 @@ pub enum IpcError {
     MessageTooLarge,
 }
 
+/// Why a fail-closed receive stopped before mutating the mailbox.
+///
+/// `Ipc` is a routing/state refusal (no current process, empty mailbox, …);
+/// `CopyOut` carries the caller's own copy-out refusal (a short or faulting
+/// user buffer). The queued message is retained in both cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvError<E> {
+    /// Receive could not start; no message was examined or removed.
+    Ipc(IpcError),
+    /// The head message was copied out or validated unsuccessfully; it stays
+    /// queued for a later, larger or non-faulting destination.
+    CopyOut(E),
+}
+
 /// One copied IPC message (kernel-owned bytes, never a resource descriptor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Message {
@@ -184,6 +198,14 @@ impl Mailbox {
 
     const fn len(&self) -> usize {
         self.len
+    }
+
+    /// Oldest queued message without removing it.
+    fn peek(&self) -> Option<Message> {
+        if self.len == 0 {
+            return None;
+        }
+        self.slots[0]
     }
 
     fn push(&mut self, message: Message) -> Result<(), IpcError> {
@@ -789,6 +811,44 @@ impl ProcessTable {
     pub fn recv_current(&mut self) -> Result<Message, IpcError> {
         let pid = self.current.ok_or(IpcError::NoCurrentProcess)?;
         self.recv(pid)
+    }
+
+    /// ABI-facing fail-closed receive with copy-out.
+    ///
+    /// Peeks the head of the kernel-bound current process's mailbox, hands it
+    /// to `copy_out`, and pops it **only** when `copy_out` returns `Ok(())`.
+    /// A `CopyOut` refusal (destination too small or faulting) leaves the
+    /// message queued, so a caller can retry with a larger buffer instead of
+    /// losing the message. Like [`Self::recv_current`], the receiver identity
+    /// is the kernel binding, never a user-supplied pid.
+    pub fn recv_current_with<E>(
+        &mut self,
+        copy_out: impl FnOnce(&Message) -> Result<(), E>,
+    ) -> Result<Message, RecvError<E>> {
+        let pid = self
+            .current
+            .ok_or(RecvError::Ipc(IpcError::NoCurrentProcess))?;
+        let slot = self
+            .slot_of(pid)
+            .ok_or(RecvError::Ipc(IpcError::UnknownPid))?;
+        let process = self
+            .slots
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or(RecvError::Ipc(IpcError::UnknownPid))?;
+        if process.state == ProcessState::Terminated {
+            return Err(RecvError::Ipc(IpcError::ReceiverTerminated));
+        }
+        let message = process
+            .mailbox
+            .peek()
+            .ok_or(RecvError::Ipc(IpcError::MailboxEmpty))?;
+        copy_out(&message).map_err(RecvError::CopyOut)?;
+        process
+            .mailbox
+            .pop()
+            .ok_or(RecvError::Ipc(IpcError::MailboxEmpty))?;
+        Ok(message)
     }
 
     /// Shared process record by pid.

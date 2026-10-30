@@ -22,17 +22,20 @@
 //!   forge an origin. The payload is copied in through [`UserMemory`] only
 //!   after the range validates; a refused copy leaves the mailbox untouched.
 //!
-//! Receive is deliberately **not** in this slice: it needs a fail-closed
-//! copy-out contract (validate the user buffer, then pop only if the copy
-//! succeeds) so a short/faulting buffer cannot consume a queued message. That
-//! is the next slice; adding it here with a lossy copy would be worse than
-//! leaving it out.
+//! Slice 2 adds the fail-closed receive and exit:
+//!
+//! - [`SyscallNumber::Recv`] �?" `(buf, cap)`; the message is copied out
+//!   through [`UserMemory::write`] and popped **only** after a full copy. A
+//!   too-small or faulting destination leaves the message queued and returns
+//!   a stable error, so no delivery is ever silently lost.
+//! - [`SyscallNumber::Exit`] �?" terminates the kernel-bound current process
+//!   (there is no user pid argument), so CPL3 cannot exit another process.
 //!
 //! The live CPL3 entry (`int`/`syscall` gate + user-code mapping) is still
 //! owed from S09; this module is pure dispatch so it runs under host tests and
 //! stays byte-identical in the guest until that gate lands.
 
-use crate::process::{IpcError, ProcessState, ProcessTable, MAX_MESSAGE_BYTES};
+use crate::process::{IpcError, ProcessState, ProcessTable, RecvError, MAX_MESSAGE_BYTES};
 
 /// First published syscall ABI version. Increment on any breaking wire change.
 pub const SYSCALL_ABI_VERSION: u64 = 1;
@@ -55,6 +58,12 @@ pub enum SyscallNumber {
     GetPid = 2,
     /// `args = [to, buf, len]`: copy `buf[..len]` from the current process.
     Send = 3,
+    /// `args = [buf, cap]`: copy the oldest message for the current process
+    /// into `buf`, popping it only when the copy fully succeeds. Returns the
+    /// delivered byte count.
+    Recv = 4,
+    /// Terminate the kernel-bound current process (no arguments). Returns 0.
+    Exit = 5,
 }
 
 impl SyscallNumber {
@@ -64,6 +73,8 @@ impl SyscallNumber {
             1 => Some(Self::AbiVersion),
             2 => Some(Self::GetPid),
             3 => Some(Self::Send),
+            4 => Some(Self::Recv),
+            5 => Some(Self::Exit),
             _ => None,
         }
     }
@@ -100,8 +111,13 @@ pub enum SyscallError {
     SenderTerminated = -8,
     /// The destination process is terminated.
     ReceiverTerminated = -9,
-    /// Reserved for the receive slice; no message is queued.
+    /// The current process has no queued message.
     MailboxEmpty = -10,
+    /// The receive destination was smaller than the queued message (the
+    /// message is retained).
+    BufferTooSmall = -11,
+    /// The current process could not be terminated by `Exit`.
+    ExitFailed = -12,
 }
 
 impl SyscallError {
@@ -151,6 +167,10 @@ impl RawSyscall {
 pub trait UserMemory {
     /// Copy `dst.len()` bytes from `addr` into `dst`. All-or-nothing.
     fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool;
+
+    /// Copy `src` to `addr`. All-or-nothing: returning `false` must mean
+    /// "nothing was written" so a refused receive can retain its message.
+    fn write(&mut self, addr: u64, src: &[u8]) -> bool;
 }
 
 /// Validate a user buffer for a call whose payload is bounded by
@@ -169,6 +189,22 @@ pub const fn validate_user_buffer(addr: u64, len: u64) -> Result<u64, SyscallErr
     }
     match validate_user_range(addr, len) {
         Ok(()) => Ok(len),
+        Err(error) => Err(error),
+    }
+}
+
+/// Validate a receive destination range.
+///
+/// Unlike [`validate_user_buffer`] the capacity is **not** bounded by
+/// [`MAX_MESSAGE_BYTES`]: a caller may hand over a larger buffer and still
+/// receive any legal message. The range rules are identical (zero capacity
+/// ignores `addr`, otherwise non-null, low canonical half, no overflow).
+pub const fn validate_user_capacity(addr: u64, cap: u64) -> Result<u64, SyscallError> {
+    if cap == 0 {
+        return Ok(0);
+    }
+    match validate_user_range(addr, cap) {
+        Ok(()) => Ok(cap),
         Err(error) => Err(error),
     }
 }
@@ -227,6 +263,31 @@ pub fn dispatch(
                 .map(|sent| sent as u64)
                 .map_err(SyscallError::from_ipc)
         }
+        SyscallNumber::Recv => {
+            let addr = call.args[0];
+            let cap = validate_user_capacity(addr, call.args[1])? as usize;
+            match table.recv_current_with(|message| {
+                if message.len() > cap {
+                    return Err(SyscallError::BufferTooSmall);
+                }
+                if message.is_empty() || user.write(addr, message.bytes()) {
+                    Ok(())
+                } else {
+                    Err(SyscallError::BadUserBuffer)
+                }
+            }) {
+                Ok(message) => Ok(message.len() as u64),
+                Err(RecvError::CopyOut(error)) => Err(error),
+                Err(RecvError::Ipc(error)) => Err(SyscallError::from_ipc(error)),
+            }
+        }
+        SyscallNumber::Exit => {
+            let pid = current_pid(table)?;
+            table
+                .terminate(pid)
+                .map(|_released| 0)
+                .map_err(|_| SyscallError::ExitFailed)
+        }
     }
 }
 
@@ -257,6 +318,13 @@ mod tests {
                 refuse: true,
             }
         }
+
+        fn buffer(cap: usize) -> Self {
+            Self {
+                bytes: std::vec![0u8; cap],
+                refuse: false,
+            }
+        }
     }
 
     impl UserMemory for Mem {
@@ -273,6 +341,26 @@ mod tests {
             };
             match self.bytes.get(off..end) {
                 Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+            if self.refuse {
+                return false;
+            }
+            let Some(off) = addr.checked_sub(BASE) else {
+                return false;
+            };
+            let off = off as usize;
+            let Some(end) = off.checked_add(src.len()) else {
+                return false;
+            };
+            match self.bytes.get_mut(off..end) {
+                Some(dst) => {
                     dst.copy_from_slice(src);
                     true
                 }
@@ -302,6 +390,10 @@ mod tests {
         assert_eq!(SyscallNumber::from_raw(2), Some(SyscallNumber::GetPid));
         assert_eq!(SyscallNumber::Send.raw(), 3);
         assert_eq!(SyscallNumber::from_raw(3), Some(SyscallNumber::Send));
+        assert_eq!(SyscallNumber::Recv.raw(), 4);
+        assert_eq!(SyscallNumber::from_raw(4), Some(SyscallNumber::Recv));
+        assert_eq!(SyscallNumber::Exit.raw(), 5);
+        assert_eq!(SyscallNumber::from_raw(5), Some(SyscallNumber::Exit));
         let mut table = ProcessTable::new();
         let mut mem = Mem::with(b"");
         // No current process, no spawn: the handshake still succeeds, so a
@@ -325,9 +417,12 @@ mod tests {
             SyscallError::SenderTerminated,
             SyscallError::ReceiverTerminated,
             SyscallError::MailboxEmpty,
+            SyscallError::BufferTooSmall,
+            SyscallError::ExitFailed,
         ];
         assert_eq!(SyscallError::UnknownSyscall.code(), -1);
-        assert_eq!(SyscallError::MailboxEmpty.code(), -10);
+        assert_eq!(SyscallError::BufferTooSmall.code(), -11);
+        assert_eq!(SyscallError::ExitFailed.code(), -12);
         for (i, error) in codes.iter().enumerate() {
             assert_eq!(error.code(), -((i as i64) + 1), "code drift at {error:?}");
             assert!(
@@ -341,7 +436,7 @@ mod tests {
     fn unknown_syscall_refuses_without_side_effects() {
         let mut table = table_with_current();
         let mut mem = Mem::with(b"hello");
-        for number in [0u64, 4, u64::MAX] {
+        for number in [0u64, 6, u64::MAX] {
             assert_eq!(
                 dispatch(&mut table, call(number, [2, BASE, 5]), &mut mem),
                 Err(SyscallError::UnknownSyscall)
@@ -475,36 +570,137 @@ mod tests {
     }
 
     #[test]
+    fn recv_copies_out_and_pops_after_success() {
+        let mut table = table_with_current();
+        let mut src = Mem::with(b"hello");
+        assert_eq!(dispatch(&mut table, call(3, [2, BASE, 5]), &mut src), Ok(5));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // Receiver identity is the kernel binding, not a register.
+        table.set_current(2).unwrap();
+        let mut dst = Mem::buffer(8);
+        assert_eq!(dispatch(&mut table, call(4, [BASE, 5, 0]), &mut dst), Ok(5));
+        assert_eq!(&dst.bytes[..5], b"hello");
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+        // The message is gone: a second receive sees an empty mailbox.
+        assert_eq!(
+            dispatch(&mut table, call(4, [BASE, 8, 0]), &mut dst),
+            Err(SyscallError::MailboxEmpty)
+        );
+    }
+
+    #[test]
+    fn recv_retains_message_on_short_or_faulting_buffer() {
+        let mut table = table_with_current();
+        let mut src = Mem::with(b"hello");
+        assert_eq!(dispatch(&mut table, call(3, [2, BASE, 5]), &mut src), Ok(5));
+        table.set_current(2).unwrap();
+
+        // Too small: refuse with a stable code and keep the message queued.
+        let mut dst = Mem::buffer(8);
+        assert_eq!(
+            dispatch(&mut table, call(4, [BASE, 3, 0]), &mut dst),
+            Err(SyscallError::BufferTooSmall)
+        );
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+        assert_eq!(&dst.bytes[..5], &[0, 0, 0, 0, 0]);
+
+        // Faulting copy-out: also refused without consuming the message.
+        let mut refusing = Mem::refusing(b"");
+        assert_eq!(
+            dispatch(&mut table, call(4, [BASE, 8, 0]), &mut refusing),
+            Err(SyscallError::BadUserBuffer)
+        );
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // A retry with an adequate buffer succeeds and finally pops it.
+        assert_eq!(dispatch(&mut table, call(4, [BASE, 8, 0]), &mut dst), Ok(5));
+        assert_eq!(&dst.bytes[..5], b"hello");
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+    }
+
+    #[test]
+    fn recv_refuses_bad_ranges_and_empty_mailbox_fail_closed() {
+        let mut table = table_with_current();
+        let mut dst = Mem::buffer(8);
+        for (addr, cap, expected) in [
+            (0u64, 1u64, SyscallError::BadUserBuffer),
+            (USER_ADDRESS_TOP - 1, 2, SyscallError::BadUserBuffer),
+            (USER_ADDRESS_TOP, 1, SyscallError::BadUserBuffer),
+            (u64::MAX, 1, SyscallError::BadUserBuffer),
+        ] {
+            assert_eq!(
+                dispatch(&mut table, call(4, [addr, cap, 0]), &mut dst),
+                Err(expected),
+                "probe addr={addr:#x} cap={cap}"
+            );
+        }
+        // Valid range but nothing queued for the bound current.
+        assert_eq!(
+            dispatch(&mut table, call(4, [BASE, 8, 0]), &mut dst),
+            Err(SyscallError::MailboxEmpty)
+        );
+        // No binding at all: nothing to receive for.
+        let mut idle = ProcessTable::new();
+        assert_eq!(
+            dispatch(&mut idle, call(4, [BASE, 8, 0]), &mut dst),
+            Err(SyscallError::NoCurrentProcess)
+        );
+    }
+
+    #[test]
+    fn exit_terminates_the_kernel_bound_current_only() {
+        let mut table = table_with_current();
+        let mut mem = Mem::with(b"");
+        // Arguments are ignored: CPL3 cannot name a victim pid.
+        assert_eq!(dispatch(&mut table, call(5, [2, 0, 0]), &mut mem), Ok(0));
+        assert!(table.get(1).is_none());
+        assert!(table.get(2).is_some());
+        assert_eq!(table.current_pid(), None);
+        assert_eq!(
+            dispatch(&mut table, call(2, [0; 3]), &mut mem),
+            Err(SyscallError::NoCurrentProcess)
+        );
+        // Exiting with no bound current is refused, not a silent no-op.
+        assert_eq!(
+            dispatch(&mut table, call(5, [0; 3]), &mut mem),
+            Err(SyscallError::NoCurrentProcess)
+        );
+    }
+
+    #[test]
     fn small_program_runs_entirely_through_dispatch() {
-        // Stand-in for "a small userspace program can execute entirely
-        // through documented system calls": a loop that only ever talks to
-        // the kernel through `dispatch`, including identity, payload copy,
-        // and error decode.
+        // A small program executes a full documented loop through
+        // `dispatch`: handshake, identity, send, then — after a scheduler
+        // switch — receive and exit.
         let mut table = ProcessTable::new();
         table.spawn(1).unwrap();
         table.spawn(2).unwrap();
         table.set_current(1).unwrap();
         let mut mem = Mem::with(b"ping");
 
-        let mut calls = 0u64;
-        let mut results = Vec::new();
-        let program = [
-            call(SyscallNumber::AbiVersion.raw(), [0; 3]),
-            call(SyscallNumber::GetPid.raw(), [0; 3]),
-            call(SyscallNumber::Send.raw(), [2, BASE, 4]),
-            call(999, [0; 3]),
-        ];
-        for request in program {
-            calls += 1;
-            results.push(dispatch(&mut table, request, &mut mem));
-        }
-        assert_eq!(calls, 4);
-        assert_eq!(results[0], Ok(SYSCALL_ABI_VERSION));
-        assert_eq!(results[1], Ok(1));
-        assert_eq!(results[2], Ok(4));
-        assert_eq!(results[3], Err(SyscallError::UnknownSyscall));
-        let message = table.recv(2).unwrap();
-        assert_eq!(message.from(), 1);
-        assert_eq!(message.bytes(), b"ping");
+        assert_eq!(
+            dispatch(&mut table, call(1, [0; 3]), &mut mem),
+            Ok(SYSCALL_ABI_VERSION)
+        );
+        assert_eq!(dispatch(&mut table, call(2, [0; 3]), &mut mem), Ok(1));
+        assert_eq!(dispatch(&mut table, call(3, [2, BASE, 4]), &mut mem), Ok(4));
+        assert_eq!(
+            dispatch(&mut table, call(999, [0; 3]), &mut mem),
+            Err(SyscallError::UnknownSyscall)
+        );
+
+        // The scheduler switches to pid 2, which drains its inbox and exits.
+        table.set_current(2).unwrap();
+        let mut dst = Mem::buffer(4);
+        assert_eq!(dispatch(&mut table, call(4, [BASE, 4, 0]), &mut dst), Ok(4));
+        assert_eq!(&dst.bytes[..4], b"ping");
+        assert_eq!(dispatch(&mut table, call(5, [0; 3]), &mut mem), Ok(0));
+        assert!(table.get(2).is_none());
+        assert_eq!(table.current_pid(), None);
+        assert_eq!(
+            dispatch(&mut table, call(2, [0; 3]), &mut mem),
+            Err(SyscallError::NoCurrentProcess)
+        );
     }
 }
