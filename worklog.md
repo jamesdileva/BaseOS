@@ -6452,7 +6452,7 @@ Format per entry (per `implementation-guide.md` §31):
   fail-closed refusals, then terminates both through `terminate_with` and
   requires `free_pages()` restored.
 - **Why:** REVIEW #908 risk 1: the cheap "shared frame" IPC design is
-  fail-closed but wrong under the #43/#50 exactly-once ownership rule �
+  fail-closed but wrong under the #43/#50 exactly-once ownership rule �
   whichever terminate ran second would free an already-freed page and surface
   as `ReleaseFailed`, i.e. a cleanup failure masquerading as delivery. Byte
   copy through a kernel-owned mailbox keeps the single-owner invariant intact
@@ -6684,3 +6684,41 @@ Format per entry (per `implementation-guide.md` §31):
   (`recv_retains_message_on_short_or_faulting_buffer`,
   `exit_terminates_the_kernel_bound_current_only`) then see a lost message or
   the wrong process terminated.
+
+## S11 slice 3a -- host entry model (per-call address space + switch-away Exit)
+
+- **Decision:** before installing any live ring-3 gate, model the entry stub on
+  the host (REVIEW #925 / IDEA #926). Add `enter(table, call, open, release)`:
+  (1) for `Send`/`Recv` it snapshots the kernel current record's owned
+  page-table root into a `CurrentAddressSpace` value (no pid/root argument,
+  no borrow of `ProcessTable`) and opens the copy backend for that root only;
+  (2) a short/faulting copy-out returns `EntryOutcome::Return(Err(..))` with
+  the mailbox still queued; (3) `Exit` runs `terminate_with` so every owned
+  frame/root goes through the allocator releaser and returns
+  `EntryOutcome::SwitchAway`, never a resumed frame. Also apply REVIEW #925
+  nit 1: relax `UserMemory::write`'s doc to "`false` => message MUST stay
+  queued; destination contents unspecified" (a real SMAP copy can fault after
+  earlier bytes landed). New append-only code `AddressSpaceMissing = -13`.
+  Fixed the mojibake em-dashes in the module doc. `AbiVersion`/`GetPid` do not
+  need an address space, so the handshake still works before one exists.
+- **Why:** the three host criteria are cheaper and safer than installing a live
+  gate first, and they catch the `write` atomicity lie (REVIEW #925 HIGH)
+  before any live copy can depend on it.
+- **Alternatives:** install the int/syscall gate first (rejected: cannot be
+  proven on the host and needs the S09 user mapping); pre-fault both endpoints
+  to keep write all-or-nothing (rejected: unnecessary once the mailbox is the
+  only guarantee dispatch relies on); make Exit return `Ok(0)` to the stub
+  (rejected: invites an `iret` into a destroyed record).
+- **Expected:** kernel 280 passed / 1 ignored (+4 entry tests), workspace host
+  384 / 1; fmt + host/UEFI clippy clean; guest byte-identical (host-only
+  module, no live call site).
+- **Measured (2026-10-29, Win11):** kernel 280 passed / 1 ignored; boot-uefi
+  73, boot-info 21, serial 4 + 4, version 2 -> workspace host 384 passed / 1
+  ignored; `cargo fmt --all` clean; host and UEFI-target clippy clean;
+  `boot-uefi.ps1` UEFI BOOT PASS exit 0, guest 270336 bytes and serial 3137
+  bytes (both byte-identical to slice 2), same `IPC ok=1 ... term=3`.
+- **Final:** S11 slice 3a landed. Remaining for #57: the live CPL3 `int`/
+  `syscall` gate + real page-table `UserMemory` backend; `enter` is the shape
+  that backend must satisfy. Cheapest disconfirm: derive the root from an
+  argument, pop before copy-out, or return to the caller after `Exit`; the new
+  entry tests fail.

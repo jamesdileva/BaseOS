@@ -1,4 +1,4 @@
-//! S11 slice 1 — syscall ABI skeleton (host-testable, no live gate wired).
+//! S11 slice 1/2/3 — syscall ABI skeleton (host-testable, no live gate wired).
 //!
 //! This slice defines the wire contract the future live entry stub will
 //! consume, so the ABI shape is pinned on the host before any `int`/`syscall`
@@ -24,18 +24,24 @@
 //!
 //! Slice 2 adds the fail-closed receive and exit:
 //!
-//! - [`SyscallNumber::Recv`] �?" `(buf, cap)`; the message is copied out
+//! - [`SyscallNumber::Recv`] — `(buf, cap)`; the message is copied out
 //!   through [`UserMemory::write`] and popped **only** after a full copy. A
 //!   too-small or faulting destination leaves the message queued and returns
 //!   a stable error, so no delivery is ever silently lost.
-//! - [`SyscallNumber::Exit`] �?" terminates the kernel-bound current process
+//! - [`SyscallNumber::Exit`] — terminates the kernel-bound current process
 //!   (there is no user pid argument), so CPL3 cannot exit another process.
 //!
-//! The live CPL3 entry (`int`/`syscall` gate + user-code mapping) is still
-//! owed from S09; this module is pure dispatch so it runs under host tests and
-//! stays byte-identical in the guest until that gate lands.
+//! Slice 3 models the live entry on the host before any ring-3 gate is
+//! installed: [`enter`] derives a per-call [`CurrentAddressSpace`] from the
+//! kernel current record (never a pid/root argument), opens [`UserMemory`] for
+//! that root, and turns a successful `Exit` into [`EntryOutcome::SwitchAway`]
+//! so the stub cannot resume a destroyed process. The live `int`/`syscall`
+//! gate and the real page-table copy backend are still owed; only that backend
+//! changes, not the dispatch shape pinned here.
 
-use crate::process::{IpcError, ProcessState, ProcessTable, RecvError, MAX_MESSAGE_BYTES};
+use crate::process::{
+    IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, MAX_MESSAGE_BYTES,
+};
 
 /// First published syscall ABI version. Increment on any breaking wire change.
 pub const SYSCALL_ABI_VERSION: u64 = 1;
@@ -62,7 +68,12 @@ pub enum SyscallNumber {
     /// into `buf`, popping it only when the copy fully succeeds. Returns the
     /// delivered byte count.
     Recv = 4,
-    /// Terminate the kernel-bound current process (no arguments). Returns 0.
+    /// Terminate the kernel-bound current process (no arguments).
+    ///
+    /// `dispatch` reports `Ok(0)` so the wire value is uniform, but a live
+    /// entry stub must treat success as [`EntryOutcome::SwitchAway`]: `Exit`
+    /// never returns to the caller it destroyed, so the stub must switch away
+    /// and must never `iret` to that process's frame.
     Exit = 5,
 }
 
@@ -118,6 +129,10 @@ pub enum SyscallError {
     BufferTooSmall = -11,
     /// The current process could not be terminated by `Exit`.
     ExitFailed = -12,
+    /// The current process owns no address-space root, so a copy-in/out call
+    /// cannot open its memory. Fail closed rather than fall back to kernel
+    /// memory.
+    AddressSpaceMissing = -13,
 }
 
 impl SyscallError {
@@ -158,19 +173,129 @@ impl RawSyscall {
     }
 }
 
-/// Copy-in access to the calling process's address space.
+/// Copy-in/out access to the calling process's address space.
 ///
-/// The live entry stub will implement this with an SMAP-aware copy that
-/// faults closed; host tests back it with a bounded byte map. Returning
-/// `false` must mean "nothing was copied" so dispatch can refuse without a
-/// partial delivery.
+/// The live entry stub implements this with an SMAP-aware page-table copy;
+/// host tests back it with a bounded byte map. `false` is a *refusal*, not a
+/// rollback promise:
+///
+/// - on `read`, no bytes are taken into the kernel-owned payload, so dispatch
+///   refuses before delivering anything;
+/// - on `write`, the queued message **must stay queued**. A real copy can
+///   fault after earlier bytes landed, so the destination contents are
+///   unspecified; only the mailbox contract is guaranteed.
 pub trait UserMemory {
-    /// Copy `dst.len()` bytes from `addr` into `dst`. All-or-nothing.
+    /// Copy `dst.len()` bytes from `addr` into `dst`. On `false`, `dst` may be
+    /// partially filled; dispatch must not deliver it.
     fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool;
 
-    /// Copy `src` to `addr`. All-or-nothing: returning `false` must mean
-    /// "nothing was written" so a refused receive can retain its message.
+    /// Copy `src` to `addr`. On `false`, `addr` may hold partial bytes;
+    /// dispatch must keep the message queued.
     fn write(&mut self, addr: u64, src: &[u8]) -> bool;
+}
+
+/// Address space for exactly one entry, snapshotted from the kernel current
+/// record.
+///
+/// Deliberately carries no pid/root argument at the call site: the stub cannot
+/// aim a copy at another process's address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentAddressSpace {
+    root: u64,
+}
+
+impl CurrentAddressSpace {
+    /// Owned page-table root of the current process.
+    pub const fn root(self) -> u64 {
+        self.root
+    }
+}
+
+/// Snapshot the kernel current process's address space, refusing a missing or
+/// terminated current and a current that owns no root.
+pub fn current_address_space(table: &ProcessTable) -> Result<CurrentAddressSpace, SyscallError> {
+    let pid = current_pid(table)?;
+    let root = table
+        .get(pid)
+        .and_then(|process| process.address_space())
+        .ok_or(SyscallError::AddressSpaceMissing)?;
+    Ok(CurrentAddressSpace { root })
+}
+
+/// What the live entry stub must do after one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryOutcome {
+    /// Return this `rax` value to the frame the stub entered from.
+    Return(Result<u64, SyscallError>),
+    /// The current process was terminated by `Exit`. The stub must switch
+    /// away; it must never resume (or `iret` to) the destroyed process.
+    SwitchAway,
+}
+
+/// Refuses every copy; used for calls that never touch user memory.
+struct RefusingMemory;
+
+impl UserMemory for RefusingMemory {
+    fn read(&mut self, _addr: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    fn write(&mut self, _addr: u64, _src: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Host-modelled live entry: one per-call address-space snapshot, memory
+/// opened for that root, and `Exit` converted into a switch-away.
+///
+/// `open` receives the current root and returns the copy backend for it (the
+/// live gate will walk the page tables; host tests back it with a fake map).
+/// It is only called for `Send`/`Recv`. `release` routes `Exit` through
+/// [`ProcessTable::terminate_with`] so owned frames/page-table roots go back
+/// to their allocator; a releaser returning `false` still switches away (the
+/// record is already destroyed) and must retain the refused descriptor.
+pub fn enter<M: UserMemory>(
+    table: &mut ProcessTable,
+    call: RawSyscall,
+    open: impl FnOnce(CurrentAddressSpace) -> M,
+    release: impl FnMut(Resource) -> bool,
+) -> EntryOutcome {
+    let Some(number) = SyscallNumber::from_raw(call.number) else {
+        return EntryOutcome::Return(Err(SyscallError::UnknownSyscall));
+    };
+    match number {
+        // These never touch user memory, so they do not need an address space
+        // (the ABI handshake must work before one exists).
+        SyscallNumber::AbiVersion | SyscallNumber::GetPid => {
+            EntryOutcome::Return(dispatch(table, call, &mut RefusingMemory))
+        }
+        SyscallNumber::Exit => match exit_current_with(table, release) {
+            Ok(()) => EntryOutcome::SwitchAway,
+            Err(error) => EntryOutcome::Return(Err(error)),
+        },
+        SyscallNumber::Send | SyscallNumber::Recv => {
+            let space = match current_address_space(table) {
+                Ok(space) => space,
+                Err(error) => return EntryOutcome::Return(Err(error)),
+            };
+            let mut memory = open(space);
+            EntryOutcome::Return(dispatch(table, call, &mut memory))
+        }
+    }
+}
+
+/// Terminate only the kernel current process, routing its resources through
+/// `release`. `ReleaseFailed` still ends in a destroyed record, so it is
+/// reported as switch-away (the caller cannot resume) rather than an error.
+fn exit_current_with(
+    table: &mut ProcessTable,
+    release: impl FnMut(Resource) -> bool,
+) -> Result<(), SyscallError> {
+    let pid = current_pid(table)?;
+    match table.terminate_with(pid, release) {
+        Ok(_) | Err(ProcessError::ReleaseFailed) => Ok(()),
+        Err(_) => Err(SyscallError::ExitFailed),
+    }
 }
 
 /// Validate a user buffer for a call whose payload is bounded by
@@ -238,8 +363,12 @@ fn current_pid(table: &ProcessTable) -> Result<u64, SyscallError> {
 /// Dispatch one raw call against the live [`ProcessTable`].
 ///
 /// Never panics and never mutates on refusal. `user` is only touched for
-/// `Send`, and only after the range validates, so a hostile pointer cannot
-/// partially deliver a message.
+/// `Send`/`Recv`, and only after the range validates, so a hostile pointer
+/// cannot partially deliver a message or consume a queued one.
+///
+/// `Exit` returns `Ok(0)` here for wire uniformity; a live stub must call
+/// [`enter`] (or treat a successful `Exit` as [`EntryOutcome::SwitchAway`]) and
+/// must not resume the destroyed caller.
 pub fn dispatch(
     table: &mut ProcessTable,
     call: RawSyscall,
@@ -282,6 +411,9 @@ pub fn dispatch(
             }
         }
         SyscallNumber::Exit => {
+            // A live stub goes through `enter`, which converts this success
+            // into `SwitchAway` and releases frames via `terminate_with`; this
+            // arm stays for direct dispatch tests and allocator-free callers.
             let pid = current_pid(table)?;
             table
                 .terminate(pid)
@@ -294,6 +426,7 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::ResourceKind;
     use std::vec::Vec;
 
     const BASE: u64 = 0x0000_0000_4000_0000;
@@ -419,10 +552,12 @@ mod tests {
             SyscallError::MailboxEmpty,
             SyscallError::BufferTooSmall,
             SyscallError::ExitFailed,
+            SyscallError::AddressSpaceMissing,
         ];
         assert_eq!(SyscallError::UnknownSyscall.code(), -1);
         assert_eq!(SyscallError::BufferTooSmall.code(), -11);
         assert_eq!(SyscallError::ExitFailed.code(), -12);
+        assert_eq!(SyscallError::AddressSpaceMissing.code(), -13);
         for (i, error) in codes.iter().enumerate() {
             assert_eq!(error.code(), -((i as i64) + 1), "code drift at {error:?}");
             assert!(
@@ -702,5 +837,220 @@ mod tests {
             dispatch(&mut table, call(2, [0; 3]), &mut mem),
             Err(SyscallError::NoCurrentProcess)
         );
+    }
+
+    /// Root values used by the entry tests (page aligned, distinct).
+    const ROOT_1: u64 = 0x0000_0000_000A_0000;
+    const ROOT_2: u64 = 0x0000_0000_000B_0000;
+
+    fn table_with_roots() -> ProcessTable {
+        let mut table = table_with_current();
+        table.get_mut(1).unwrap().own_address_space(ROOT_1).unwrap();
+        table.get_mut(2).unwrap().own_address_space(ROOT_2).unwrap();
+        table
+    }
+
+    #[test]
+    fn entry_opens_memory_from_the_current_root_only() {
+        let mut table = table_with_roots();
+
+        // Criterion (1): the per-call backend is keyed by the current
+        // record's root, not by any argument the caller supplied.
+        let mut seen = None;
+        let outcome = enter(
+            &mut table,
+            call(3, [2, BASE, 5]),
+            |space| {
+                seen = Some(space.root());
+                Mem::with(b"hello")
+            },
+            |_| true,
+        );
+        assert_eq!(outcome, EntryOutcome::Return(Ok(5)));
+        assert_eq!(seen, Some(ROOT_1));
+        assert_eq!(table.recv(2).unwrap().from(), 1);
+
+        // A scheduler switch changes which root the entry opens; the call
+        // site still carries no pid or root argument.
+        table.set_current(2).unwrap();
+        let mut seen = None;
+        let outcome = enter(
+            &mut table,
+            call(3, [1, BASE, 5]),
+            |space| {
+                seen = Some(space.root());
+                Mem::with(b"world")
+            },
+            |_| true,
+        );
+        assert_eq!(outcome, EntryOutcome::Return(Ok(5)));
+        assert_eq!(seen, Some(ROOT_2));
+        let message = table.recv(1).unwrap();
+        assert_eq!(message.from(), 2);
+        assert_eq!(message.bytes(), b"world");
+    }
+
+    #[test]
+    fn entry_refuses_copy_calls_without_a_current_address_space() {
+        let mut table = table_with_current();
+        let mut opened = false;
+        let outcome = enter(
+            &mut table,
+            call(3, [2, BASE, 5]),
+            |_| {
+                opened = true;
+                Mem::with(b"x")
+            },
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            EntryOutcome::Return(Err(SyscallError::AddressSpaceMissing))
+        );
+        assert!(!opened, "no root means no copy backend is opened");
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+
+        // The handshake does not need an address space and still works.
+        let outcome = enter(
+            &mut table,
+            call(1, [0; 3]),
+            |_| {
+                opened = true;
+                Mem::with(b"")
+            },
+            |_| true,
+        );
+        assert_eq!(outcome, EntryOutcome::Return(Ok(SYSCALL_ABI_VERSION)));
+        assert!(!opened);
+
+        // No current process at all is refused before opening memory.
+        let mut idle = ProcessTable::new();
+        let outcome = enter(
+            &mut idle,
+            call(4, [BASE, 8, 0]),
+            |_| {
+                opened = true;
+                Mem::buffer(8)
+            },
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            EntryOutcome::Return(Err(SyscallError::NoCurrentProcess))
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn entry_keeps_message_queued_when_copy_out_is_refused() {
+        let mut table = table_with_roots();
+        let outcome = enter(
+            &mut table,
+            call(3, [2, BASE, 5]),
+            |_| Mem::with(b"hello"),
+            |_| true,
+        );
+        assert_eq!(outcome, EntryOutcome::Return(Ok(5)));
+        table.set_current(2).unwrap();
+
+        // Criterion (2): a short destination leaves the message queued and the
+        // stub returns an error instead of resuming as if it had delivered.
+        let outcome = enter(
+            &mut table,
+            call(4, [BASE, 3, 0]),
+            |_| Mem::buffer(8),
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            EntryOutcome::Return(Err(SyscallError::BufferTooSmall))
+        );
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // A faulting copy-out is refused the same way: queued, not resumed.
+        let outcome = enter(
+            &mut table,
+            call(4, [BASE, 8, 0]),
+            |_| Mem::refusing(b""),
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            EntryOutcome::Return(Err(SyscallError::BadUserBuffer))
+        );
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 1);
+
+        // Retry with a valid destination finally pops it.
+        let outcome = enter(
+            &mut table,
+            call(4, [BASE, 8, 0]),
+            |_| Mem::buffer(8),
+            |_| true,
+        );
+        assert_eq!(outcome, EntryOutcome::Return(Ok(5)));
+        assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+    }
+
+    #[test]
+    fn entry_exit_switches_away_and_releases_owned_resources() {
+        let mut table = table_with_current();
+        let process = table.get_mut(1).unwrap();
+        process.own_address_space(ROOT_1).unwrap();
+        let frame = Resource::frame(0x0000_0000_0010_0000, 2).unwrap();
+        process.register(frame).unwrap();
+
+        // Criterion (3): Exit destroys the caller, releases its frames and
+        // page-table root through the allocator path, and never returns.
+        let mut released = Vec::new();
+        let outcome = enter(
+            &mut table,
+            call(5, [2, 0, 0]),
+            |_| Mem::with(b""),
+            |resource| {
+                released.push(resource.kind());
+                true
+            },
+        );
+        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        assert!(table.get(1).is_none(), "the caller must not be resumed");
+        assert_eq!(table.current_pid(), None);
+        assert_eq!(released.len(), 2);
+        assert!(released.iter().any(|kind| matches!(
+            kind,
+            ResourceKind::PageTable { root } if *root == ROOT_1
+        )));
+        assert!(released.iter().any(|kind| matches!(
+            kind,
+            ResourceKind::Frame { base, pages }
+                if *base == 0x0000_0000_0010_0000 && *pages == 2
+        )));
+
+        // The destroyed process is unreachable afterwards.
+        let outcome = enter(&mut table, call(2, [0; 3]), |_| Mem::with(b""), |_| true);
+        assert_eq!(
+            outcome,
+            EntryOutcome::Return(Err(SyscallError::NoCurrentProcess))
+        );
+
+        // A refused release still switches away: the record is already gone.
+        let mut table = table_with_current();
+        table
+            .get_mut(1)
+            .unwrap()
+            .register(Resource::frame(0x0000_0000_0020_0000, 1).unwrap())
+            .unwrap();
+        let mut refused = false;
+        let outcome = enter(
+            &mut table,
+            call(5, [0; 3]),
+            |_| Mem::with(b""),
+            |_resource| {
+                refused = true;
+                false
+            },
+        );
+        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        assert!(refused);
+        assert!(table.get(1).is_none());
     }
 }
