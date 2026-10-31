@@ -287,33 +287,36 @@ pub fn enter<M: UserMemory>(
 /// Terminate only the kernel current process, routing its resources through
 /// `release`.
 ///
-/// The result is decided by **record presence**, not by the error kind:
-/// [`ProcessTable::terminate_with`] removes the slot (and clears the current
-/// binding) before returning, so a non-`UnknownPid` error still leaves the
-/// caller destroyed. Reporting that as an error would let a live stub resume
-/// or `iret` into a process that no longer exists; it is reported as
-/// switch-away instead. `UnknownPid` is the only real error: it means the
-/// binding pointed at a pid that never existed and the slot was left untouched.
+/// The result is decided by **record presence** alone, never by the error
+/// kind: [`ProcessTable::terminate_with`] removes the slot (and clears the
+/// current binding) before returning for every outcome except `UnknownPid`,
+/// whose meaning is precisely "the current binding names no record". Either
+/// way there is nothing left to resume, so the caller switches away instead of
+/// carrying an error back into a dead frame. That is also why the raw binding
+/// is used instead of [`current_pid`], which deliberately refuses dead records
+/// for read-only calls.
 ///
-/// A current binding that names an already-`Terminated` record is treated the
-/// same way: the record is destroyed, so the caller must never resume. This is
-/// why the raw binding is used instead of [`current_pid`], which deliberately
-/// refuses dead records for read-only calls.
+/// `UnknownPid` is unreachable through the scheduler API (`set_current`,
+/// `spawn` and `terminate` keep the binding on a live slot), so it is flagged
+/// as an invariant breach in debug builds while release builds still fail
+/// safe. A live record that somehow survives an error is *not* switch-away:
+/// returning `ExitFailed` then lets the stub resume a process that still
+/// exists.
 fn exit_current_with(
     table: &mut ProcessTable,
     release: impl FnMut(Resource) -> bool,
 ) -> Result<(), SyscallError> {
     let pid = table.current_pid().ok_or(SyscallError::NoCurrentProcess)?;
-    match table.terminate_with(pid, release) {
-        Ok(_) | Err(ProcessError::ReleaseFailed) => Ok(()),
-        Err(ProcessError::UnknownPid) => Err(SyscallError::ExitFailed),
-        Err(_) => {
-            if table.get(pid).is_none() {
-                Ok(())
-            } else {
-                Err(SyscallError::ExitFailed)
-            }
-        }
+    let result = table.terminate_with(pid, release);
+    let present = table.get(pid).is_some();
+    debug_assert!(
+        present || !matches!(result, Err(ProcessError::UnknownPid)),
+        "current binding named a pid with no process record"
+    );
+    if present {
+        Err(SyscallError::ExitFailed)
+    } else {
+        Ok(())
     }
 }
 
