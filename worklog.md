@@ -6752,3 +6752,35 @@ Format per entry (per `implementation-guide.md` §31):
   `terminate_with`" (not merely "on success"). Also fixed the six remaining
   U+FFFD mojibake characters in older sections and restored worklog's trailing
   newline (REVIEW #931 nits 2).
+
+### slice 3b — IRQ-off entry snapshot→dispatch (pre-live gate #934(a))
+
+- **Decision:** `syscall::enter` takes `&IrqGuard` and holds it across the
+  whole per-call span: current-record snapshot (`current_address_space`), copy
+  backend `open`, and `dispatch`. The reference type is the compile-time proof,
+  mirroring `Scheduler::dispatch_gated`/`exit_current_gated`; an interrupt-gate
+  entry clears IF, so no timer tick can rebind the kernel current process
+  between the address-space snapshot and its use. Host tests build the asm-free
+  token through a local `irq_gate()` helper.
+- **Why:** without the gate, a preemption after the snapshot could leave
+  `open` bound to process A's root while `dispatch` used process B's binding
+  (or vice versa), copying/delivering against the wrong address space — now a
+  compiled-out possibility at the live call site rather than a comment.
+- **Alternatives:** make `enter` itself perform `cli` (rejected: the token must
+  stay asm-free so host and guest call sites are identical, per the existing
+  `IrqGuard` contract); keep the ungated `enter` and add a separate live-only
+  wrapper (rejected: two shapes drift, and the ungated one stays callable);
+  assert at runtime instead of the type (rejected: a `&IrqGuard` is the
+  strongest zero-cost assert).
+- **Expected:** kernel 281 passed / 1 ignored (existing entry tests updated to
+  thread the gate; no new behavioral case is host-observable); fmt + host/UEFI
+  clippy clean; guest byte-identical (host-only module, no live call site yet).
+- **Measured (2026-10-30, Win11):** kernel 281 passed / 1 ignored; workspace
+  host 385 passed / 1 ignored (21 boot-info + 73 boot-uefi + 281 kernel + 4 + 4
+  + 2); `cargo fmt --all -- --check` clean; `cargo clippy --all-targets
+  -D warnings` and `cargo clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -D warnings` clean.
+- **Final:** pre-live gate item #934(a) closed. Remaining for #58: (b) defer
+  freeing the active CR3 root until after switch-away, (c) ReleaseFailed
+  leak-counter + idle/hlt instead of silent `Ok(())`, (d) Send validates
+  identity/destination before `user.read`. #57 stays active.

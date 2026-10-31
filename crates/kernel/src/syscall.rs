@@ -38,7 +38,15 @@
 //! so the stub cannot resume a destroyed process. The live `int`/`syscall`
 //! gate and the real page-table copy backend are still owed; only that backend
 //! changes, not the dispatch shape pinned here.
+//!
+//! Slice 3b closes the preemption window REVIEW #934(a): [`enter`] now takes a
+//! [`IrqGuard`], held across the snapshot → open → [`dispatch`] span. An
+//! interrupt gate clears IF on entry, so a timer tick cannot rebind the kernel
+//! current process between the address-space snapshot and delivery (which
+//! would copy for one root and route/deliver for another). The token is a
+//! compile-time requirement, mirroring `Scheduler::dispatch_gated`.
 
+use crate::cpu::IrqGuard;
 use crate::process::{
     IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, MAX_MESSAGE_BYTES,
 };
@@ -248,6 +256,11 @@ impl UserMemory for RefusingMemory {
 /// Host-modelled live entry: one per-call address-space snapshot, memory
 /// opened for that root, and `Exit` converted into a switch-away.
 ///
+/// `gate` is held for the whole call (snapshot → open → dispatch), so IRQs
+/// stay masked and a timer preemption cannot rebind the current process
+/// between the snapshot and its use. The reference type makes an ungated live
+/// call site a compile error (same contract as `Scheduler::dispatch_gated`).
+///
 /// `open` receives the current root and returns the copy backend for it (the
 /// live gate will walk the page tables; host tests back it with a fake map).
 /// It is only called for `Send`/`Recv`. `release` routes `Exit` through
@@ -257,6 +270,7 @@ impl UserMemory for RefusingMemory {
 pub fn enter<M: UserMemory>(
     table: &mut ProcessTable,
     call: RawSyscall,
+    _gate: &IrqGuard,
     open: impl FnOnce(CurrentAddressSpace) -> M,
     release: impl FnMut(Resource) -> bool,
 ) -> EntryOutcome {
@@ -872,9 +886,17 @@ mod tests {
         table
     }
 
+    /// Host stand-in for the live interrupt-gate proof token (asm-free).
+    fn irq_gate() -> IrqGuard {
+        // SAFETY: `IrqGuard::enter` is a zero-cost proof token; host tests
+        // never execute privileged instructions.
+        unsafe { IrqGuard::enter() }
+    }
+
     #[test]
     fn entry_opens_memory_from_the_current_root_only() {
         let mut table = table_with_roots();
+        let gate = irq_gate();
 
         // Criterion (1): the per-call backend is keyed by the current
         // record's root, not by any argument the caller supplied.
@@ -882,6 +904,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(3, [2, BASE, 5]),
+            &gate,
             |space| {
                 seen = Some(space.root());
                 Mem::with(b"hello")
@@ -899,6 +922,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(3, [1, BASE, 5]),
+            &gate,
             |space| {
                 seen = Some(space.root());
                 Mem::with(b"world")
@@ -915,10 +939,12 @@ mod tests {
     #[test]
     fn entry_refuses_copy_calls_without_a_current_address_space() {
         let mut table = table_with_current();
+        let gate = irq_gate();
         let mut opened = false;
         let outcome = enter(
             &mut table,
             call(3, [2, BASE, 5]),
+            &gate,
             |_| {
                 opened = true;
                 Mem::with(b"x")
@@ -936,6 +962,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(1, [0; 3]),
+            &gate,
             |_| {
                 opened = true;
                 Mem::with(b"")
@@ -950,6 +977,7 @@ mod tests {
         let outcome = enter(
             &mut idle,
             call(4, [BASE, 8, 0]),
+            &gate,
             |_| {
                 opened = true;
                 Mem::buffer(8)
@@ -966,9 +994,11 @@ mod tests {
     #[test]
     fn entry_keeps_message_queued_when_copy_out_is_refused() {
         let mut table = table_with_roots();
+        let gate = irq_gate();
         let outcome = enter(
             &mut table,
             call(3, [2, BASE, 5]),
+            &gate,
             |_| Mem::with(b"hello"),
             |_| true,
         );
@@ -980,6 +1010,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(4, [BASE, 3, 0]),
+            &gate,
             |_| Mem::buffer(8),
             |_| true,
         );
@@ -993,6 +1024,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(4, [BASE, 8, 0]),
+            &gate,
             |_| Mem::refusing(b""),
             |_| true,
         );
@@ -1006,6 +1038,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(4, [BASE, 8, 0]),
+            &gate,
             |_| Mem::buffer(8),
             |_| true,
         );
@@ -1016,6 +1049,7 @@ mod tests {
     #[test]
     fn entry_exit_switches_away_and_releases_owned_resources() {
         let mut table = table_with_current();
+        let gate = irq_gate();
         let process = table.get_mut(1).unwrap();
         process.own_address_space(ROOT_1).unwrap();
         let frame = Resource::frame(0x0000_0000_0010_0000, 2).unwrap();
@@ -1027,6 +1061,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(5, [2, 0, 0]),
+            &gate,
             |_| Mem::with(b""),
             |resource| {
                 released.push(resource.kind());
@@ -1048,7 +1083,13 @@ mod tests {
         )));
 
         // The destroyed process is unreachable afterwards.
-        let outcome = enter(&mut table, call(2, [0; 3]), |_| Mem::with(b""), |_| true);
+        let outcome = enter(
+            &mut table,
+            call(2, [0; 3]),
+            &gate,
+            |_| Mem::with(b""),
+            |_| true,
+        );
         assert_eq!(
             outcome,
             EntryOutcome::Return(Err(SyscallError::NoCurrentProcess))
@@ -1065,6 +1106,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(5, [0; 3]),
+            &gate,
             |_| Mem::with(b""),
             |_resource| {
                 refused = true;
@@ -1084,6 +1126,7 @@ mod tests {
         // resume a process that no longer exists. The record is gone, so the
         // only safe outcome is switch-away.
         let mut table = table_with_current();
+        let gate = irq_gate();
         table.get_mut(1).unwrap().terminate().unwrap();
         assert!(table.get(1).is_some(), "in-place terminate keeps the slot");
         assert_eq!(table.current_pid(), Some(1));
@@ -1092,6 +1135,7 @@ mod tests {
         let outcome = enter(
             &mut table,
             call(5, [0; 3]),
+            &gate,
             |_| Mem::with(b""),
             |_resource| {
                 released = true;
