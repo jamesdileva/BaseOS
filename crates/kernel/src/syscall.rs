@@ -285,16 +285,35 @@ pub fn enter<M: UserMemory>(
 }
 
 /// Terminate only the kernel current process, routing its resources through
-/// `release`. `ReleaseFailed` still ends in a destroyed record, so it is
-/// reported as switch-away (the caller cannot resume) rather than an error.
+/// `release`.
+///
+/// The result is decided by **record presence**, not by the error kind:
+/// [`ProcessTable::terminate_with`] removes the slot (and clears the current
+/// binding) before returning, so a non-`UnknownPid` error still leaves the
+/// caller destroyed. Reporting that as an error would let a live stub resume
+/// or `iret` into a process that no longer exists; it is reported as
+/// switch-away instead. `UnknownPid` is the only real error: it means the
+/// binding pointed at a pid that never existed and the slot was left untouched.
+///
+/// A current binding that names an already-`Terminated` record is treated the
+/// same way: the record is destroyed, so the caller must never resume. This is
+/// why the raw binding is used instead of [`current_pid`], which deliberately
+/// refuses dead records for read-only calls.
 fn exit_current_with(
     table: &mut ProcessTable,
     release: impl FnMut(Resource) -> bool,
 ) -> Result<(), SyscallError> {
-    let pid = current_pid(table)?;
+    let pid = table.current_pid().ok_or(SyscallError::NoCurrentProcess)?;
     match table.terminate_with(pid, release) {
         Ok(_) | Err(ProcessError::ReleaseFailed) => Ok(()),
-        Err(_) => Err(SyscallError::ExitFailed),
+        Err(ProcessError::UnknownPid) => Err(SyscallError::ExitFailed),
+        Err(_) => {
+            if table.get(pid).is_none() {
+                Ok(())
+            } else {
+                Err(SyscallError::ExitFailed)
+            }
+        }
     }
 }
 
@@ -1052,5 +1071,35 @@ mod tests {
         assert_eq!(outcome, EntryOutcome::SwitchAway);
         assert!(refused);
         assert!(table.get(1).is_none());
+    }
+
+    #[test]
+    fn entry_exit_on_a_destroyed_current_switches_away() {
+        // REVIEW #928 HIGH: `terminate_with` clears the slot *before* it
+        // returns `Err(IllegalTransition)` for an already-`Terminated` current.
+        // Deciding by error kind would report `ExitFailed` and let the stub
+        // resume a process that no longer exists. The record is gone, so the
+        // only safe outcome is switch-away.
+        let mut table = table_with_current();
+        table.get_mut(1).unwrap().terminate().unwrap();
+        assert!(table.get(1).is_some(), "in-place terminate keeps the slot");
+        assert_eq!(table.current_pid(), Some(1));
+
+        let mut released = false;
+        let outcome = enter(
+            &mut table,
+            call(5, [0; 3]),
+            |_| Mem::with(b""),
+            |_resource| {
+                released = true;
+                true
+            },
+        );
+        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        assert!(table.get(1).is_none(), "the destroyed record must be gone");
+        assert_eq!(table.current_pid(), None);
+        // An already-terminal process owns no cleanup work, so no release is
+        // expected: the record still must not be resumed.
+        assert!(!released);
     }
 }
