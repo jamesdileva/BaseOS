@@ -6784,3 +6784,32 @@ Format per entry (per `implementation-guide.md` §31):
   freeing the active CR3 root until after switch-away, (c) ReleaseFailed
   leak-counter + idle/hlt instead of silent `Ok(())`, (d) Send validates
   identity/destination before `user.read`. #57 stays active.
+
+### slice 3b follow-up — guard-lifetime doc fix + switch-away contract (REVIEW #936)
+
+- **Decision:** Correct the overclaim in the `IrqGuard`/`enter` docs: the
+  token is a call-site convention, not proof that IF is 0 (`Copy` + free
+  `sti` allows `cli → enter → sti`). Document on `EntryOutcome::SwitchAway`
+  and `enter` that the caller must keep the guard alive through the switch-away
+  (`CR3` load + deferred root free, #58(b)), which both happen after `enter`
+  returns. Added a host test pinning that Exit drains the page-table root
+  through `release` *inside* `enter`, so a stub must defer the actual free
+  until after the switch.
+- **Why:** REVIEW #936 finding 1 (doc overclaim) and finding 2 (HIGH for #57):
+  dropping the guard before the switch-away re-opens the tick window where
+  `current`/`CR3` can be rebound, and the deferred root free lives exactly in
+  that window. The test makes the required ordering explicit rather than
+  comment-only.
+- **Alternatives:** drop `Copy`/`Clone` from `IrqGuard` to make it move-only
+  (rejected this slice: broad call-site churn for a token whose live `cli`
+  is already established once; revisit if a gated site ever needs it); leave
+  docs as-is (rejected: they assert a compile-time IF-off proof that does not
+  exist).
+- **Expected:** kernel 282 passed / 1 ignored (one new host test); fmt + host
+  and UEFI clippy clean; guest unchanged (docs + host test only).
+- **Measured (2026-10-30, Win11):** kernel 282 passed / 1 ignored; workspace
+  host 386 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
+  UEFI-target clippy `-D warnings` clean.
+- **Final:** REVIEW #936 findings 1 and 2 closed. Accept ordering: #58(b)
+  (defer root free) lands before (c) and together with the #57 stub. #57 and
+  #58 stay active.

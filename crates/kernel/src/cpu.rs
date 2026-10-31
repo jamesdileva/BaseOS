@@ -1366,11 +1366,15 @@ pub unsafe fn sti() {
 #[cfg(test)]
 pub unsafe fn sti() {}
 
-/// Preempt-IRQ gate token (S06 slice28 / task #19): proves the holder runs
-/// with maskable IRQs masked (`cli` in effect) across a scheduler
+/// Preempt-IRQ gate token (S06 slice28 / task #19): marks a scheduler
 /// pick-then-mark critical section (`dispatch` / `exit_current` pick the next
 /// `Ready` thread and flip states — two preempted picks without a gate can
 /// both observe the same `Ready` target and double-dispatch it).
+///
+/// This is a **call-site convention**, not proof that IF is 0: the token is
+/// `Copy` and [`sti`] is a free function, so `cli → enter → sti` still yields
+/// a usable `&IrqGuard`. Correctness relies on no `sti` (and no guard drop)
+/// while a guard is alive.
 ///
 /// Zero-cost proof token on ALL builds (host and guest): constructing it
 /// executes NO `cli` itself. The live `cli` is established ONCE in

@@ -43,8 +43,19 @@
 //! [`IrqGuard`], held across the snapshot → open → [`dispatch`] span. An
 //! interrupt gate clears IF on entry, so a timer tick cannot rebind the kernel
 //! current process between the address-space snapshot and delivery (which
-//! would copy for one root and route/deliver for another). The token is a
-//! compile-time requirement, mirroring `Scheduler::dispatch_gated`.
+//! would copy for one root and route/deliver for another). The reference is a
+//! **call-site convention**, not proof that IF is currently 0: the token is
+//! `Copy` and [`crate::cpu::sti`] is a free function, so a caller can
+//! `cli → enter → sti` and still pass `&guard`. Correctness relies on no
+//! `sti` (and no guard drop) while a guard is alive. It does mirror
+//! `Scheduler::dispatch_gated` in making an *ungated* call site a compile
+//! error.
+//!
+//! On [`EntryOutcome::SwitchAway`] the real `CR3` switch (and the page-table
+//! root free deferred by #58(b)) happen **after** `enter` returns. The caller
+//! must keep this guard alive across that whole switch-away: dropping it
+//! first re-opens the tick window where `current`/`CR3` can be rebound, so
+//! the stub would switch to a stale target or free a root still in `CR3`.
 
 use crate::cpu::IrqGuard;
 use crate::process::{
@@ -237,6 +248,13 @@ pub enum EntryOutcome {
     Return(Result<u64, SyscallError>),
     /// The current process was terminated by `Exit`. The stub must switch
     /// away; it must never resume (or `iret` to) the destroyed process.
+    ///
+    /// **Guard lifetime:** the caller must keep the [`IrqGuard`] passed to
+    /// [`enter`] alive until this switch-away completes — including the
+    /// `CR3` load and any deferred page-table root free (#58(b)). Both happen
+    /// after `enter` returns. Dropping the guard first lets a timer tick
+    /// rebind `current`/`CR3` in that window, so the stub could switch to a
+    /// stale target or free a root that is still loaded.
     SwitchAway,
 }
 
@@ -260,6 +278,12 @@ impl UserMemory for RefusingMemory {
 /// stay masked and a timer preemption cannot rebind the current process
 /// between the snapshot and its use. The reference type makes an ungated live
 /// call site a compile error (same contract as `Scheduler::dispatch_gated`).
+/// It is a call-site convention, not an IF-off proof: the token is `Copy`, so
+/// the caller must not `sti` (or drop the guard) while it is alive.
+///
+/// For [`EntryOutcome::SwitchAway`] the guard must outlive the **caller's**
+/// switch-away too: the `CR3` load and the deferred root free happen after
+/// this function returns (see [`EntryOutcome::SwitchAway`]).
 ///
 /// `open` receives the current root and returns the copy backend for it (the
 /// live gate will walk the page tables; host tests back it with a fake map).
@@ -1116,6 +1140,41 @@ mod tests {
         assert_eq!(outcome, EntryOutcome::SwitchAway);
         assert!(refused);
         assert!(table.get(1).is_none());
+    }
+
+    #[test]
+    fn entry_exit_release_fires_before_the_stub_switch_away() {
+        // REVIEW #936 finding 2 / #58(b): `enter` routes Exit through
+        // `terminate_with`, so the release callback drains the active
+        // page-table root *before* `enter` returns. The stub switches CR3
+        // (and frees that root) afterwards, and must hold the guard across
+        // that span. This pins the ordering the stub contract documents:
+        // the callback is where the root is offered, so a stub that must
+        // keep it mapped until the switch has to defer the actual free.
+        let mut table = table_with_current();
+        let gate = irq_gate();
+        table.get_mut(1).unwrap().own_address_space(ROOT_1).unwrap();
+
+        let mut deferred: Vec<Resource> = Vec::new();
+        let outcome = enter(
+            &mut table,
+            call(5, [0; 3]),
+            &gate,
+            |_| Mem::with(b""),
+            |resource| {
+                deferred.push(resource);
+                true
+            },
+        );
+        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        // The root left the table inside `enter`; the caller still owns it
+        // here and frees it only after the switch-away completes.
+        assert_eq!(deferred.len(), 1);
+        assert!(matches!(
+            deferred[0].kind(),
+            ResourceKind::PageTable { root } if root == ROOT_1
+        ));
+        assert!(table.current_pid().is_none());
     }
 
     #[test]
