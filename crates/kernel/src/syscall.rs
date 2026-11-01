@@ -442,6 +442,11 @@ pub fn dispatch(
             let to = call.args[0];
             let addr = call.args[1];
             let len = validate_user_buffer(addr, call.args[2])?;
+            // #58(d): reject an unknown/terminated sender or destination
+            // before copying, so a doomed message never touches user memory.
+            table
+                .validate_send_current(to)
+                .map_err(SyscallError::from_ipc)?;
             let mut payload = [0u8; MAX_MESSAGE_BYTES];
             let len = len as usize;
             if len != 0 && !user.read(addr, &mut payload[..len]) {
@@ -495,6 +500,7 @@ mod tests {
     struct Mem {
         bytes: Vec<u8>,
         refuse: bool,
+        reads: usize,
     }
 
     impl Mem {
@@ -502,6 +508,7 @@ mod tests {
             Self {
                 bytes: bytes.to_vec(),
                 refuse: false,
+                reads: 0,
             }
         }
 
@@ -509,6 +516,7 @@ mod tests {
             Self {
                 bytes: bytes.to_vec(),
                 refuse: true,
+                reads: 0,
             }
         }
 
@@ -516,12 +524,14 @@ mod tests {
             Self {
                 bytes: std::vec![0u8; cap],
                 refuse: false,
+                reads: 0,
             }
         }
     }
 
     impl UserMemory for Mem {
         fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+            self.reads += 1;
             if self.refuse {
                 return false;
             }
@@ -715,6 +725,50 @@ mod tests {
             Err(SyscallError::BadUserBuffer)
         );
         assert_eq!(table.get(2).unwrap().mailbox_len(), 0);
+    }
+
+    #[test]
+    fn send_validates_destination_before_reading_user_memory() {
+        // #58(d): an unknown or dead destination (or a dead sender) must be
+        // refused before the copy-in, so a doomed send never touches user
+        // memory (a real SMAP-backed read can fault there).
+        let mut table = table_with_current();
+        let mut mem = Mem::with(b"hello");
+
+        assert_eq!(
+            dispatch(&mut table, call(3, [99, BASE, 5]), &mut mem),
+            Err(SyscallError::UnknownPid)
+        );
+        assert_eq!(
+            mem.reads, 0,
+            "unknown destination must not read user memory"
+        );
+
+        let mut dead = ProcessTable::new();
+        dead.spawn(1).unwrap();
+        dead.spawn(2).unwrap();
+        dead.set_current(1).unwrap();
+        dead.get_mut(2).unwrap().terminate().unwrap();
+        assert_eq!(
+            dispatch(&mut dead, call(3, [2, BASE, 5]), &mut mem),
+            Err(SyscallError::ReceiverTerminated)
+        );
+        assert_eq!(mem.reads, 0, "dead receiver must not read user memory");
+
+        let mut dead_sender = ProcessTable::new();
+        dead_sender.spawn(1).unwrap();
+        dead_sender.spawn(2).unwrap();
+        dead_sender.set_current(1).unwrap();
+        dead_sender.get_mut(1).unwrap().terminate().unwrap();
+        assert_eq!(
+            dispatch(&mut dead_sender, call(3, [2, BASE, 5]), &mut mem),
+            Err(SyscallError::SenderTerminated)
+        );
+        assert_eq!(mem.reads, 0, "dead sender must not read user memory");
+
+        // Positive control: a deliverable send still copies exactly once.
+        assert_eq!(dispatch(&mut table, call(3, [2, BASE, 5]), &mut mem), Ok(5));
+        assert_eq!(mem.reads, 1);
     }
 
     #[test]

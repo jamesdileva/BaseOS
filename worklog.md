@@ -6813,3 +6813,34 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** REVIEW #936 findings 1 and 2 closed. Accept ordering: #58(b)
   (defer root free) lands before (c) and together with the #57 stub. #57 and
   #58 stay active.
+
+### slice 3c — Send validates identity before the copy-in (#58(d))
+
+- **Decision:** Split the `send` preconditions into `ProcessTable::send_target`
+  (sender/destination existence, self-send, sender/receiver terminated) and
+  expose `validate_send_current`. The `Send` syscall arm now validates the
+  kernel-derived sender and the destination **before** `user.read`; the raw
+  `send` reuses the same helper, so the two cannot drift. Also reverted an
+  uncommitted doc hunk that claimed `enter` consumed the `IrqGuard` and that
+  `SwitchAway` carried it back: neither is implemented, and `IrqGuard` is
+  `Copy`, so the guard stays a call-site convention (REVIEW #936 finding 1).
+- **Why:** #58(d): a send to an unknown/terminated process previously read the
+  user buffer first, then failed delivery. A real SMAP copy can fault on that
+  read, turning a clean `UnknownPid`/`ReceiverTerminated` into a page fault for
+  a message that could never be delivered. (b) stays deferred to the #57 stub,
+  which is where the CR3 switch and root free actually live.
+- **Alternatives:** check the mailbox inside `dispatch` only (rejected: the
+  kernel primitive would keep the unsafe ordering and drift); pre-fault the
+  payload before validating identity (rejected: same wasted/faulting copy);
+  keep the doc hunk and implement move-only `IrqGuard` now (rejected this
+  slice: broad churn, and the `Copy` token still permits duplicated use).
+- **Expected:** kernel 283 passed / 1 ignored (one new host test asserting
+  `reads == 0` for unknown/dead destinations and one copy on success); fmt +
+  host and UEFI-target clippy clean; no guest change (host-only path), so no
+  QEMU re-run.
+- **Measured (2026-10-31, Win11):** kernel 283 passed / 1 ignored; workspace
+  host 387 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
+  UEFI-target clippy `-D warnings` clean.
+- **Final:** #58(d) landed; #58(b), (c) stay open with the #57 stub. Cheapest
+  disconfirm: move `validate_send_current` after `user.read` and the new test
+  fails on `missing_reads`/`UnknownPid` ordering.

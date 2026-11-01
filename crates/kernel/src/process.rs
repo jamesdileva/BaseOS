@@ -748,6 +748,22 @@ impl ProcessTable {
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::MessageTooLarge);
         }
+        let to_slot = self.send_target(from, to)?;
+        self.slots[to_slot]
+            .as_mut()
+            .ok_or(IpcError::UnknownPid)?
+            .mailbox
+            .push(Message::new(from, payload))?;
+        Ok(payload.len())
+    }
+
+    /// Check the sender/destination of a send without touching a payload.
+    ///
+    /// Split out so the S11 syscall layer can reject an unknown/terminated
+    /// sender or destination *before* it reads user memory (#58(d)): a copy
+    /// that faults (or would fault under SMAP) must not happen for a message
+    /// that can never be delivered. Returns the destination slot.
+    fn send_target(&self, from: u64, to: u64) -> Result<usize, IpcError> {
         let from_slot = self.slot_of(from).ok_or(IpcError::UnknownPid)?;
         let to_slot = self.slot_of(to).ok_or(IpcError::UnknownPid)?;
         if from == to {
@@ -769,12 +785,15 @@ impl ProcessTable {
         {
             return Err(IpcError::ReceiverTerminated);
         }
-        self.slots[to_slot]
-            .as_mut()
-            .ok_or(IpcError::UnknownPid)?
-            .mailbox
-            .push(Message::new(from, payload))?;
-        Ok(payload.len())
+        Ok(to_slot)
+    }
+
+    /// Validate a [`Self::send_current`] destination without delivering or
+    /// reading any payload. Lets the syscall layer fail closed on identity
+    /// before it copies from user memory.
+    pub fn validate_send_current(&self, to: u64) -> Result<(), IpcError> {
+        let from = self.current.ok_or(IpcError::NoCurrentProcess)?;
+        self.send_target(from, to).map(|_| ())
     }
 
     /// ABI-facing send. Takes no sender argument at all: the sender pid is
