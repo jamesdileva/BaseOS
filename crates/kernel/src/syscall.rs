@@ -772,6 +772,27 @@ mod tests {
     }
 
     #[test]
+    fn send_refuses_full_mailbox_before_reading_user_memory() {
+        // REVIEW #940: a full mailbox is undeliverable too. The capacity check
+        // must run before copy-in, otherwise a faulting buffer turns the
+        // expected MailboxFull into BadUserBuffer after touching user memory.
+        let mut table = table_with_current();
+        for _ in 0..crate::process::MAX_MESSAGES {
+            table.send_current(2, b"x").unwrap();
+        }
+        let mut mem = Mem::refusing(b"hello");
+        assert_eq!(
+            dispatch(&mut table, call(3, [2, BASE, 5]), &mut mem),
+            Err(SyscallError::MailboxFull)
+        );
+        assert_eq!(mem.reads, 0, "full mailbox must not read user memory");
+        assert_eq!(
+            table.get(2).unwrap().mailbox_len(),
+            crate::process::MAX_MESSAGES
+        );
+    }
+
+    #[test]
     fn send_maps_ipc_refusals_to_stable_codes() {
         let mut mem = Mem::with(b"hello");
 

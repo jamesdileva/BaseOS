@@ -760,9 +760,10 @@ impl ProcessTable {
     /// Check the sender/destination of a send without touching a payload.
     ///
     /// Split out so the S11 syscall layer can reject an unknown/terminated
-    /// sender or destination *before* it reads user memory (#58(d)): a copy
-    /// that faults (or would fault under SMAP) must not happen for a message
-    /// that can never be delivered. Returns the destination slot.
+    /// sender or destination, or a full receiver mailbox, *before* it reads
+    /// user memory (#58(d)): a copy that faults (or would fault under SMAP)
+    /// must not happen for a message that can never be delivered. Returns the
+    /// destination slot.
     fn send_target(&self, from: u64, to: u64) -> Result<usize, IpcError> {
         let from_slot = self.slot_of(from).ok_or(IpcError::UnknownPid)?;
         let to_slot = self.slot_of(to).ok_or(IpcError::UnknownPid)?;
@@ -777,20 +778,22 @@ impl ProcessTable {
         {
             return Err(IpcError::SenderTerminated);
         }
-        if self.slots[to_slot]
-            .as_ref()
-            .ok_or(IpcError::UnknownPid)?
-            .state
-            == ProcessState::Terminated
-        {
+        let receiver = self.slots[to_slot].as_ref().ok_or(IpcError::UnknownPid)?;
+        if receiver.state == ProcessState::Terminated {
             return Err(IpcError::ReceiverTerminated);
+        }
+        // #58(d): a full mailbox is also undeliverable, so refuse it before the
+        // syscall layer copies the payload in. `Mailbox::push` re-checks this as
+        // a backstop for callers that skip `send_target`.
+        if receiver.mailbox.len() >= MAX_MESSAGES {
+            return Err(IpcError::MailboxFull);
         }
         Ok(to_slot)
     }
 
     /// Validate a [`Self::send_current`] destination without delivering or
-    /// reading any payload. Lets the syscall layer fail closed on identity
-    /// before it copies from user memory.
+    /// reading any payload. Lets the syscall layer fail closed on identity and
+    /// mailbox capacity before it copies from user memory.
     pub fn validate_send_current(&self, to: u64) -> Result<(), IpcError> {
         let from = self.current.ok_or(IpcError::NoCurrentProcess)?;
         self.send_target(from, to).map(|_| ())

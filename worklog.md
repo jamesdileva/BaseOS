@@ -6844,3 +6844,27 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #58(d) landed; #58(b), (c) stay open with the #57 stub. Cheapest
   disconfirm: move `validate_send_current` after `user.read` and the new test
   fails on `missing_reads`/`UnknownPid` ordering.
+
+### slice 3d — full mailbox refused before the copy-in (REVIEW #940)
+
+- **Decision:** `ProcessTable::send_target` now also rejects a receiver whose
+  mailbox already holds `MAX_MESSAGES`, after the sender/receiver state checks.
+  `Mailbox::push` keeps its capacity check as a backstop for callers that skip
+  `send_target`. `validate_send_current` therefore fails closed on capacity as
+  well as identity, and `Send` returns `MailboxFull` without calling `user.read`.
+- **Why:** REVIEW #940 found the #58(d) comment overstated the guarantee:
+  `MailboxFull` was only detected inside `push`, i.e. after the copy-in. With a
+  faulting/refusing buffer the ABI returned `BadUserBuffer` instead of
+  `MailboxFull`, contradicting the "doomed message never touches user memory"
+  rationale. The stated risk is faulting copies for undeliverable messages, not
+  just identity.
+- **Alternatives:** narrow the comment to identity-only (rejected: leaves the
+  faulting-copy hazard in place); check capacity only in `dispatch` (rejected:
+  the primitive would drift from the ABI path again).
+- **Expected:** kernel 284 passed / 1 ignored (one new host test: fill to
+  `MAX_MESSAGES`, dispatch with `Mem::refusing`, expect `MailboxFull` and
+  `reads == 0`); fmt + host and UEFI-target clippy clean; no guest change.
+- **Measured (2026-10-31, Win11):** kernel 284 passed / 1 ignored; workspace
+  host 388 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
+  UEFI-target clippy `-D warnings` clean.
+- **Final:** REVIEW #940 finding closed; #58(b)/(c) remain with the #57 stub.
