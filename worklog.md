@@ -6868,3 +6868,30 @@ Format per entry (per `implementation-guide.md` Â§31):
   host 388 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
   UEFI-target clippy `-D warnings` clean.
 - **Final:** REVIEW #940 finding closed; #58(b)/(c) remain with the #57 stub.
+
+### slice 3d nit — arm comments name the capacity refusal (REVIEW #942)
+
+- **Decision:** the `Send` arm comment and the
+  `send_validates_destination_before_reading_user_memory` comment now say that
+  `validate_send_current` rejects a full receiver mailbox as well as an
+  unknown/terminated sender or destination. Code unchanged.
+- **Why:** REVIEW #942 (non-blocking) found both comments still described only
+  the identity cases, understating what the gate actually rejects. The new
+  capacity behaviour was documented in `process.rs` but not at either call
+  site, so a future reader could re-introduce a post-copy capacity check.
+- **Alternatives:** leave the comments (rejected: they are the reader-facing
+  contract for the #58(d) ordering); reword only one site (rejected: the two
+  comments should agree).
+- **Expected:** no test or clippy change; comment-only, so kernel 284/1 and
+  workspace 388/1 should be unchanged.
+- **Measured (2026-10-31, Win11):** kernel 284 passed / 1 ignored; workspace
+  host 388 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
+  UEFI-target clippy `-D warnings` clean.
+- **Risk recorded with #58:** the "doomed message never touches user memory"
+  guarantee now depends on the IRQ gate being held across
+  `validate_send_current` -> `user.read` -> `send_current` (possession-only
+  call-site convention, #936). If a kernel path ever dispatches `Send`
+  ungated, or SMP arrives, a mailbox can refill after validation and the
+  payload is still read before `MailboxFull`. Tracked as a slice of #58, to be
+  closed together with #58(b) when #57 lands.
+- **Final:** REVIEW #942 nit closed; #58(b)/(c) and the gate dependency remain.

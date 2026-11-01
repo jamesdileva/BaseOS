@@ -442,8 +442,9 @@ pub fn dispatch(
             let to = call.args[0];
             let addr = call.args[1];
             let len = validate_user_buffer(addr, call.args[2])?;
-            // #58(d): reject an unknown/terminated sender or destination
-            // before copying, so a doomed message never touches user memory.
+            // #58(d): reject an unknown/terminated sender or destination, or a
+            // full receiver mailbox, before copying, so a doomed message never
+            // touches user memory.
             table
                 .validate_send_current(to)
                 .map_err(SyscallError::from_ipc)?;
@@ -729,9 +730,10 @@ mod tests {
 
     #[test]
     fn send_validates_destination_before_reading_user_memory() {
-        // #58(d): an unknown or dead destination (or a dead sender) must be
-        // refused before the copy-in, so a doomed send never touches user
-        // memory (a real SMAP-backed read can fault there).
+        // #58(d): an unknown or dead destination, a dead sender, or a full
+        // receiver mailbox must be refused before the copy-in, so a doomed
+        // send never touches user memory (a real SMAP-backed read can fault
+        // there).
         let mut table = table_with_current();
         let mut mem = Mem::with(b"hello");
 
