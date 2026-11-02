@@ -51,15 +51,19 @@
 //! `Scheduler::dispatch_gated` in making an *ungated* call site a compile
 //! error.
 //!
-//! On [`EntryOutcome::SwitchAway`] the real `CR3` switch (and the page-table
-//! root free deferred by #58(b)) happen **after** `enter` returns. The caller
-//! must keep this guard alive across that whole switch-away: dropping it
-//! first re-opens the tick window where `current`/`CR3` can be rebound, so
-//! the stub would switch to a stale target or free a root still in `CR3`.
+//! On [`EntryOutcome::SwitchAway`] the real `CR3` switch happens **after**
+//! `enter` returns. The active page-table root is the frame currently loaded
+//! in `CR3`, so #58(b) keeps it out of the `release` callback: `enter` hands it
+//! back in [`DeferredExit`] and the stub frees it only after loading the next
+//! address space. The caller must keep this guard alive across that whole
+//! switch-away: dropping it first re-opens the tick window where
+//! `current`/`CR3` can be rebound, so the stub would switch to a stale target
+//! or free a root still in `CR3`.
 
 use crate::cpu::IrqGuard;
 use crate::process::{
-    IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, MAX_MESSAGE_BYTES,
+    IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, ResourceKind,
+    MAX_MESSAGE_BYTES,
 };
 
 /// First published syscall ABI version. Increment on any breaking wire change.
@@ -249,13 +253,53 @@ pub enum EntryOutcome {
     /// The current process was terminated by `Exit`. The stub must switch
     /// away; it must never resume (or `iret` to) the destroyed process.
     ///
+    /// The payload's page-table root is the frame that is still loaded in
+    /// `CR3`; #58(b) keeps it out of the `release` callback so the stub can
+    /// free it only after loading the next address space, never before.
+    ///
     /// **Guard lifetime:** the caller must keep the [`IrqGuard`] passed to
     /// [`enter`] alive until this switch-away completes — including the
-    /// `CR3` load and any deferred page-table root free (#58(b)). Both happen
-    /// after `enter` returns. Dropping the guard first lets a timer tick
-    /// rebind `current`/`CR3` in that window, so the stub could switch to a
-    /// stale target or free a root that is still loaded.
-    SwitchAway,
+    /// `CR3` load and the deferred root free. Both happen after `enter`
+    /// returns. Dropping the guard first lets a timer tick rebind
+    /// `current`/`CR3` in that window, so the stub could switch to a stale
+    /// target or free a root that is still loaded.
+    SwitchAway(DeferredExit),
+}
+
+/// Resources an `Exit` could not free before the switch-away.
+///
+/// The only member is the active page-table root (#58(b)): freeing the frame
+/// the CPU is currently walking would pull the table out from under the
+/// running stub. [`enter`] detects it while draining the terminated record and
+/// returns it here instead of passing it to the `release` callback. Every
+/// other resource is still released inline through that callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredExit {
+    root: Option<Resource>,
+}
+
+impl DeferredExit {
+    /// No deferred root (the exiting process owned no address space).
+    pub const fn empty() -> Self {
+        Self { root: None }
+    }
+
+    /// The page-table root the caller still owns, if any.
+    pub const fn page_table_root(&self) -> Option<u64> {
+        match self.root {
+            Some(resource) => match resource.kind() {
+                ResourceKind::PageTable { root } => Some(root),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The deferred descriptor, to hand back to the allocator only after the
+    /// switch-away has loaded the next address space.
+    pub const fn resource(&self) -> Option<Resource> {
+        self.root
+    }
 }
 
 /// Refuses every copy; used for calls that never touch user memory.
@@ -288,9 +332,11 @@ impl UserMemory for RefusingMemory {
 /// `open` receives the current root and returns the copy backend for it (the
 /// live gate will walk the page tables; host tests back it with a fake map).
 /// It is only called for `Send`/`Recv`. `release` routes `Exit` through
-/// [`ProcessTable::terminate_with`] so owned frames/page-table roots go back
-/// to their allocator; a releaser returning `false` still switches away (the
-/// record is already destroyed) and must retain the refused descriptor.
+/// [`ProcessTable::terminate_with`] so owned frames go back to their
+/// allocator; the **active page-table root is withheld** from `release` and
+/// returned in [`EntryOutcome::SwitchAway`] instead (#58(b)). A releaser
+/// returning `false` still switches away (the record is already destroyed)
+/// and must retain the refused descriptor.
 pub fn enter<M: UserMemory>(
     table: &mut ProcessTable,
     call: RawSyscall,
@@ -308,7 +354,7 @@ pub fn enter<M: UserMemory>(
             EntryOutcome::Return(dispatch(table, call, &mut RefusingMemory))
         }
         SyscallNumber::Exit => match exit_current_with(table, release) {
-            Ok(()) => EntryOutcome::SwitchAway,
+            Ok(deferred) => EntryOutcome::SwitchAway(deferred),
             Err(error) => EntryOutcome::Return(Err(error)),
         },
         SyscallNumber::Send | SyscallNumber::Recv => {
@@ -323,7 +369,15 @@ pub fn enter<M: UserMemory>(
 }
 
 /// Terminate only the kernel current process, routing its resources through
-/// `release`.
+/// `release` **except** the active page-table root.
+///
+/// The active root is snapshotted from the record before termination and
+/// withheld from `release` (#58(b)), because that frame is still in `CR3`.
+/// Withdrawing it from the drain is safe here: the record is the sole owner
+/// (single-address-space invariant) and the caller receives the descriptor
+/// back in [`DeferredExit`] to free after the switch. All other resources,
+/// including frames mapped by those tables, keep the existing inline release
+/// ordering.
 ///
 /// The result is decided by **record presence** alone, never by the error
 /// kind: [`ProcessTable::terminate_with`] removes the slot (and clears the
@@ -339,13 +393,24 @@ pub fn enter<M: UserMemory>(
 /// as an invariant breach in debug builds while release builds still fail
 /// safe. A live record that somehow survives an error is *not* switch-away:
 /// returning `ExitFailed` then lets the stub resume a process that still
-/// exists.
+/// exists, and the deferred slot stays `None` because a record that was never
+/// drained still owns its root.
 fn exit_current_with(
     table: &mut ProcessTable,
-    release: impl FnMut(Resource) -> bool,
-) -> Result<(), SyscallError> {
+    mut release: impl FnMut(Resource) -> bool,
+) -> Result<DeferredExit, SyscallError> {
     let pid = table.current_pid().ok_or(SyscallError::NoCurrentProcess)?;
-    let result = table.terminate_with(pid, release);
+    let active_root = table.get(pid).and_then(|process| process.address_space());
+    let mut deferred = None;
+    let result = table.terminate_with(pid, |resource| {
+        if let ResourceKind::PageTable { root } = resource.kind() {
+            if Some(root) == active_root {
+                deferred = Some(resource);
+                return true;
+            }
+        }
+        release(resource)
+    });
     let present = table.get(pid).is_some();
     debug_assert!(
         present || !matches!(result, Err(ProcessError::UnknownPid)),
@@ -354,7 +419,7 @@ fn exit_current_with(
     if present {
         Err(SyscallError::ExitFailed)
     } else {
-        Ok(())
+        Ok(DeferredExit { root: deferred })
     }
 }
 
@@ -1156,8 +1221,9 @@ mod tests {
         let frame = Resource::frame(0x0000_0000_0010_0000, 2).unwrap();
         process.register(frame).unwrap();
 
-        // Criterion (3): Exit destroys the caller, releases its frames and
-        // page-table root through the allocator path, and never returns.
+        // Criterion (3): Exit destroys the caller, releases its frames through
+        // the allocator path, and never returns. The active page-table root is
+        // withheld from `release` and handed back for a post-switch free.
         let mut released = Vec::new();
         let outcome = enter(
             &mut table,
@@ -1169,19 +1235,24 @@ mod tests {
                 true
             },
         );
-        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert_eq!(deferred.page_table_root(), Some(ROOT_1));
+                assert!(matches!(
+                    deferred.resource().map(|resource| resource.kind()),
+                    Some(ResourceKind::PageTable { root }) if root == ROOT_1
+                ));
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
         assert!(table.get(1).is_none(), "the caller must not be resumed");
         assert_eq!(table.current_pid(), None);
-        assert_eq!(released.len(), 2);
-        assert!(released.iter().any(|kind| matches!(
-            kind,
-            ResourceKind::PageTable { root } if *root == ROOT_1
-        )));
-        assert!(released.iter().any(|kind| matches!(
-            kind,
+        assert_eq!(released.len(), 1, "only the frame is released inline");
+        assert!(matches!(
+            released[0],
             ResourceKind::Frame { base, pages }
-                if *base == 0x0000_0000_0010_0000 && *pages == 2
-        )));
+                if base == 0x0000_0000_0010_0000 && pages == 2
+        ));
 
         // The destroyed process is unreachable afterwards.
         let outcome = enter(
@@ -1214,42 +1285,54 @@ mod tests {
                 false
             },
         );
-        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert!(deferred.resource().is_none(), "no root was owned");
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
         assert!(refused);
         assert!(table.get(1).is_none());
     }
 
     #[test]
-    fn entry_exit_release_fires_before_the_stub_switch_away() {
-        // REVIEW #936 finding 2 / #58(b): `enter` routes Exit through
-        // `terminate_with`, so the release callback drains the active
-        // page-table root *before* `enter` returns. The stub switches CR3
-        // (and frees that root) afterwards, and must hold the guard across
-        // that span. This pins the ordering the stub contract documents:
-        // the callback is where the root is offered, so a stub that must
-        // keep it mapped until the switch has to defer the actual free.
+    fn entry_exit_defers_the_active_root_past_the_switch_away() {
+        // REVIEW #936 finding 2 / #58(b): the active page-table root is the
+        // frame still loaded in `CR3`, so `enter` must not route it through
+        // the release callback. It is returned in `DeferredExit` and the stub
+        // frees it only after loading the next address space, holding the IRQ
+        // guard across that span. Non-root resources keep releasing inline.
         let mut table = table_with_current();
         let gate = irq_gate();
-        table.get_mut(1).unwrap().own_address_space(ROOT_1).unwrap();
+        let process = table.get_mut(1).unwrap();
+        process.own_address_space(ROOT_1).unwrap();
+        process
+            .register(Resource::frame(0x0000_0000_0030_0000, 1).unwrap())
+            .unwrap();
 
-        let mut deferred: Vec<Resource> = Vec::new();
+        let mut released: Vec<ResourceKind> = Vec::new();
         let outcome = enter(
             &mut table,
             call(5, [0; 3]),
             &gate,
             |_| Mem::with(b""),
             |resource| {
-                deferred.push(resource);
+                released.push(resource.kind());
                 true
             },
         );
-        assert_eq!(outcome, EntryOutcome::SwitchAway);
-        // The root left the table inside `enter`; the caller still owns it
-        // here and frees it only after the switch-away completes.
-        assert_eq!(deferred.len(), 1);
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert_eq!(deferred.page_table_root(), Some(ROOT_1));
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
+        // The root never reached the callback; the frame still did.
+        assert_eq!(released.len(), 1);
         assert!(matches!(
-            deferred[0].kind(),
-            ResourceKind::PageTable { root } if root == ROOT_1
+            released[0],
+            ResourceKind::Frame { base, pages }
+                if base == 0x0000_0000_0030_0000 && pages == 1
         ));
         assert!(table.current_pid().is_none());
     }
@@ -1278,7 +1361,12 @@ mod tests {
                 true
             },
         );
-        assert_eq!(outcome, EntryOutcome::SwitchAway);
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert!(deferred.resource().is_none());
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
         assert!(table.get(1).is_none(), "the destroyed record must be gone");
         assert_eq!(table.current_pid(), None);
         // An already-terminal process owns no cleanup work, so no release is

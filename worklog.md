@@ -6869,7 +6869,7 @@ Format per entry (per `implementation-guide.md` §31):
   UEFI-target clippy `-D warnings` clean.
 - **Final:** REVIEW #940 finding closed; #58(b)/(c) remain with the #57 stub.
 
-### slice 3d nit � arm comments name the capacity refusal (REVIEW #942)
+### slice 3d nit � arm comments name the capacity refusal (REVIEW #942)
 
 - **Decision:** the `Send` arm comment and the
   `send_validates_destination_before_reading_user_memory` comment now say that
@@ -6895,3 +6895,42 @@ Format per entry (per `implementation-guide.md` §31):
   payload is still read before `MailboxFull`. Tracked as a slice of #58, to be
   closed together with #58(b) when #57 lands.
 - **Final:** REVIEW #942 nit closed; #58(b)/(c) and the gate dependency remain.
+
+### slice 3e - the active CR3 root is withheld from release until switch-away (#58(b))
+
+- **Decision:** `EntryOutcome::SwitchAway` now carries a `DeferredExit`. The
+  Exit path snapshots the current record's address-space root *before*
+  terminating and intercepts that exact `ResourceKind::PageTable { root }` in
+  the `terminate_with` drain: it is not offered to the caller's `release`
+  callback, and the stub receives it back to free only after loading the next
+  address space. Every other resource (frames) still releases inline. A record
+  that survives the call (`ExitFailed`) never drained, so `DeferredExit` stays
+  empty and no root is claimed.
+- **Why:** #58(b) / REVIEW #936 finding 2. The old model routed the active
+  root through `release` *inside* `enter`, before the stub had switched `CR3`.
+  That only worked because the one callback happened to stash the descriptor;
+  any direct free there would release the table the CPU is still walking. The
+  framework now enforces the ordering rather than relying on every future stub
+  to re-implement it.
+- **Alternatives:** keep the callback-deferral convention (rejected: one wrong
+  `release` implementation is a use-after-free in `CR3`); defer all resources,
+  including frames (rejected: larger surface, and only the active root is
+  architecture-unsafe; frames are not touched after `Exit` while IRQs stay
+  masked); return the root from `terminate_with` generally (rejected: the
+  syscall layer is the only caller that knows which root is live, so the
+  interception belongs there).
+- **Expected:** kernel 284/1 (one test rewritten:
+  `entry_exit_defers_the_active_root_past_the_switch_away` replaces the old
+  fires-before test; the
+  other Exit tests assert the deferred payload); workspace 388/1; fmt + host
+  and UEFI-target clippy clean; no guest change (`#57` stub not installed yet).
+- **Measured (2026-11-01, Win11):** kernel 284 passed / 1 ignored; workspace
+  host 388 passed / 1 ignored; `cargo fmt --all -- --check` clean; host and
+  UEFI-target clippy `-D warnings` clean.
+- **Risk recorded with #58:** the deferral is only as good as the stub's guard
+  lifetime. The `DeferredExit` root must be freed *after* the `CR3` load and
+  while the `IrqGuard` is still held; #57 owns that ordering and the #58(c)
+  `ReleaseFailed` leak counter still has to report a root the allocator refuses.
+- **Final:** #58(b) landed. Remaining for #58: (c) ReleaseFailed leak counter +
+  idle/hlt instead of a silent `Ok(())`; the gate-possession dependency noted
+  in slice 3d; #57 stays active.
