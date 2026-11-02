@@ -6934,3 +6934,30 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #58(b) landed. Remaining for #58: (c) ReleaseFailed leak counter +
   idle/hlt instead of a silent `Ok(())`; the gate-possession dependency noted
   in slice 3d; #57 stays active.
+
+### slice 3e nit -- `DeferredExit` is taken exactly once (REVIEW #945 finding 1)
+
+- **Decision:** drop `Copy` (and `Clone`) from `DeferredExit` and replace the
+  borrowing `resource() -> Option<Resource>` with consuming
+  `into_resource(self) -> Option<Resource>`. `page_table_root(&self)` stays as
+  the read-only reporting accessor. `EntryOutcome` loses `Copy` (and `Clone`)
+  accordingly, since it owns a `DeferredExit`.
+- **Why:** REVIEW #945 finding 1: a `Copy` payload with two value-returning
+  accessors cannot enforce exactly-once free — a stub could log via
+  `page_table_root`, drop `resource()` and leak the frame, or call `resource()`
+  twice and re-issue the same frame to the allocator. Making the descriptor
+  move-only turns both mistakes into compile errors before #57 installs the
+  live stub that performs the deferred free.
+- **Alternatives:** keep `Copy` but document the contract (rejected: the point
+  is to make the #57 stub misuse fail the build); keep `resource(&self)` plus
+  `into_resource` (rejected: the borrowing accessor would still allow a silent
+  duplicate); derive `Clone` only (rejected: an explicit `clone()` restores the
+  double-free path).
+- **Expected:** kernel 284/1 unchanged (no behaviour change; three Exit tests
+  switch to `into_resource`); workspace 388/1; fmt + host/UEFI clippy clean; no
+  guest change.
+- **Measured (2026-11-01, Win11):** kernel 284 passed / 0 failed / 1 ignored;
+  `cargo fmt --all -- --check` clean; host clippy
+  `-p baseos-kernel --lib --all-targets -D warnings` exit 0.
+- **Final:** REVIEW #945 finding 1 closed. Finding 2 (recording-fake-stub
+  ordering test) belongs to #57, where the stub lands; #58(c) remains next.

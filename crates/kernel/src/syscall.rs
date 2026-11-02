@@ -246,7 +246,7 @@ pub fn current_address_space(table: &ProcessTable) -> Result<CurrentAddressSpace
 }
 
 /// What the live entry stub must do after one call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum EntryOutcome {
     /// Return this `rax` value to the frame the stub entered from.
     Return(Result<u64, SyscallError>),
@@ -273,7 +273,10 @@ pub enum EntryOutcome {
 /// running stub. [`enter`] detects it while draining the terminated record and
 /// returns it here instead of passing it to the `release` callback. Every
 /// other resource is still released inline through that callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// REVIEW #945 finding 1: not `Copy` (and not `Clone`) so the deferred root can
+// be taken out exactly once — `into_resource` consumes the value, making a
+// second free or a silent leak a compile error before #57 installs the stub.
+#[derive(Debug, PartialEq, Eq)]
 pub struct DeferredExit {
     root: Option<Resource>,
 }
@@ -295,9 +298,12 @@ impl DeferredExit {
         }
     }
 
-    /// The deferred descriptor, to hand back to the allocator only after the
-    /// switch-away has loaded the next address space.
-    pub const fn resource(&self) -> Option<Resource> {
+    /// Take the deferred descriptor, to hand back to the allocator only after
+    /// the switch-away has loaded the next address space.
+    ///
+    /// Consuming (rather than borrowing) accessor: the root may be freed once,
+    /// so the value is moved out of this handle (REVIEW #945 finding 1).
+    pub const fn into_resource(self) -> Option<Resource> {
         self.root
     }
 }
@@ -1239,7 +1245,7 @@ mod tests {
             EntryOutcome::SwitchAway(deferred) => {
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
                 assert!(matches!(
-                    deferred.resource().map(|resource| resource.kind()),
+                    deferred.into_resource().map(|resource| resource.kind()),
                     Some(ResourceKind::PageTable { root }) if root == ROOT_1
                 ));
             }
@@ -1287,7 +1293,7 @@ mod tests {
         );
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
-                assert!(deferred.resource().is_none(), "no root was owned");
+                assert!(deferred.into_resource().is_none(), "no root was owned");
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1363,7 +1369,7 @@ mod tests {
         );
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
-                assert!(deferred.resource().is_none());
+                assert!(deferred.into_resource().is_none());
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
