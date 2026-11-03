@@ -7006,3 +7006,35 @@ Format per entry (per `implementation-guide.md` §31):
   finding 2) must assert all three.
 - **Final:** #58(c) landed; REVIEW #947 folded into #57's gate bullets. #57
   remains the live CPL3 entry stub.
+
+### slice 3g -- one unavoidable post-switch cleanup call (#58c, REVIEW #950)
+
+- **Decision:** replace `free_after_switch(self, ...) -> bool` with consuming
+  `finish(self, impl FnOnce(Resource) -> bool) -> Result<(), CleanupIncomplete>`.
+  `finish` frees the withheld root unconditionally (even when the drain already
+  leaked) and returns `Err(CleanupIncomplete { leaked, root_refused })` when
+  either the inline drain leaked or that root free was refused. Keep the
+  `leaked()` / `page_table_root()` getters for tests and telemetry.
+- **Why:** REVIEW #950 showed the two independent checks could disagree: a stub
+  could call `free_after_switch(|_| true)`, get `true`, and resume while
+  `leaked != 0`; a plain `bool` return could also be ignored silently. One
+  `#[must_use]` `Result` folds both signals into a single call the stub must
+  handle.
+- **Alternatives:** keep the `bool` and add `#[must_use]` (rejected: still two
+  independent checks, the exact #947 pattern); make `free_after_switch` also
+  take/return the leak count (rejected: `finish` is the smaller single path);
+  free the root before returning `Err` to the caller (rejected: `finish` is
+  already called after the next CR3 load with the guard held, per #58(b)).
+- **Expected:** kernel 285/1, workspace 389/1, fmt + host clippy clean; the
+  renamed `finish_folds_leaks_and_root_refusal_into_one_must_use_result` test
+  covers leaked-but-root-accepted and clean-but-root-refused.
+- **Measured (2026-11-02, Win11):** kernel 285 passed / 0 failed / 1 ignored;
+  workspace host 389 passed / 1 ignored (21+73+285+4+4+2); `cargo fmt --all --
+  --check` clean; host clippy `-p baseos-kernel --lib --all-targets -D warnings`
+  exit 0.
+- **Gate for #57 (supersedes the slice 3f bullets):** the stub must call
+  `finish` only *after* loading the next CR3 and while the `IrqGuard` is held,
+  and must idle/hlt on `Err`. The recording-fake-stub ordering test (REVIEW
+  #945 finding 2) belongs with the live stub wiring.
+- **Final:** REVIEW #950 findings 1+2 closed on the host model. #57 (live CPL3
+  entry stub) remains the next slice.

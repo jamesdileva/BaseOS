@@ -61,10 +61,11 @@
 //! or free a root still in `CR3`.
 //!
 //! Slice 3f closes #58(c): a release refused during the `Exit` drain is no
-//! longer folded into a silent success. [`DeferredExit::leaked`] reports the
-//! refused descriptors, so the #57 stub can idle/hlt (fail loud) instead of
-//! resuming or claiming a clean shutdown, and [`DeferredExit::free_after_switch`]
-//! performs the one deferred root free as a consuming call.
+//! longer folded into a silent success. [`DeferredExit::finish`] is the single
+//! post-switch cleanup call: it consumes the payload, frees the withheld root,
+//! and returns [`CleanupIncomplete`] if the drain leaked or that free was
+//! refused. The `Result` is `#[must_use]`, so a stub cannot ignore an incomplete
+//! shutdown and claim a clean exit (REVIEW #950) — it must idle/hlt instead.
 
 use crate::cpu::IrqGuard;
 use crate::process::{
@@ -262,9 +263,10 @@ pub enum EntryOutcome {
     /// The payload's page-table root is the frame that is still loaded in
     /// `CR3`; #58(b) keeps it out of the `release` callback so the stub can
     /// free it only after loading the next address space, never before.
-    /// [`DeferredExit::free_after_switch`] is the one consuming free; a
-    /// non-zero [`DeferredExit::leaked`] means cleanup was incomplete and the
-    /// stub must idle/hlt instead of reporting a clean exit (#58(c)).
+    /// [`DeferredExit::finish`] is the one consuming cleanup call: it frees
+    /// the root and returns [`CleanupIncomplete`] for any refused release
+    /// (#58(c), REVIEW #950). A stub must idle/hlt on `Err` instead of
+    /// reporting a clean exit.
     ///
     /// **Guard lifetime:** the caller must keep the [`IrqGuard`] passed to
     /// [`enter`] alive until this switch-away completes — including the
@@ -287,16 +289,40 @@ pub enum EntryOutcome {
 /// callback returned `false` and retained them). It is not a success field:
 /// #58(c) requires the stub to treat a non-zero count as an incomplete
 /// shutdown and idle/hlt (fail loud) rather than resume or claim a clean exit.
-// REVIEW #945 finding 1 / #947: not `Copy` (and not `Clone`) so the withheld
-// root can be offered to the allocator exactly once — `free_after_switch`
-// consumes the value and there is no raw descriptor escape hatch. Only the
-// *second take* is a compile error; ignoring `leaked` still compiles, so the
-// #57 stub must check it (same overclaim pattern as REVIEW #936, not repeated).
-#[must_use = "free the withheld root after loading the next CR3, or the frame leaks"]
+// REVIEW #945 finding 1 / #947 / #950: not `Copy` (and not `Clone`) so the
+// withheld root can be offered to the allocator exactly once — `finish`
+// consumes the value and there is no raw descriptor escape hatch. Neither the
+// getter nor the old bool return warned when ignored, so `finish` returns a
+// `#[must_use]` `Result` that folds the leaked count and the refused root free
+// into one unavoidable check.
+#[must_use = "call finish after loading the next CR3; the withheld root leaks otherwise"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeferredExit {
     root: Option<Resource>,
     leaked: u64,
+}
+
+/// Why the post-switch cleanup could not complete (REVIEW #950).
+///
+/// Returned by [`DeferredExit::finish`]. The stub must idle/hlt rather than
+/// resume or claim a clean exit whenever this is `Err`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupIncomplete {
+    leaked: u64,
+    root_refused: bool,
+}
+
+impl CleanupIncomplete {
+    /// Descriptors whose inline `release` was refused during the drain.
+    pub const fn leaked(&self) -> u64 {
+        self.leaked
+    }
+
+    /// Whether the post-switch root free was refused (the callback retained
+    /// the descriptor).
+    pub const fn root_refused(&self) -> bool {
+        self.root_refused
+    }
 }
 
 impl DeferredExit {
@@ -321,25 +347,39 @@ impl DeferredExit {
     }
 
     /// Descriptors whose inline `release` was refused while draining the
-    /// terminated record. Non-zero means cleanup was incomplete: the #57 stub
-    /// must idle/hlt rather than resume the destroyed process (#58(c)).
+    /// terminated record. Non-zero means cleanup was incomplete (#58(c)).
+    /// [`finish`](Self::finish) folds this into its `Err`; keep the getter for
+    /// tests and telemetry.
     pub const fn leaked(&self) -> u64 {
         self.leaked
     }
 
-    /// Free the withheld root now that the next address space is loaded.
+    /// Finish the switch-away cleanup: free the withheld root now that the
+    /// next address space is loaded, then report whether anything leaked.
     ///
-    /// Consuming form of the post-switch free (REVIEW #945 finding 1 /
-    /// REVIEW #947): the descriptor is offered to `release` exactly once and
+    /// Consuming form of the post-switch cleanup (REVIEW #945 finding 1 /
+    /// #947 / #950): the descriptor is offered to `release` exactly once and
     /// cannot be extracted as a raw (`Copy`) value first, so a second free is
-    /// a compile error. Returns `true` when there was nothing to free or the
-    /// allocator accepted it; `false` when `release` refused it (the callback
-    /// retains the descriptor, mirroring [`ProcessTable::terminate_with`]).
-    /// The stub must idle/hlt on `false`.
-    pub fn free_after_switch(self, release: impl FnOnce(Resource) -> bool) -> bool {
-        match self.root {
-            Some(root) => release(root),
-            None => true,
+    /// a compile error. `release` is always called for an owned root, even
+    /// when the drain already leaked, so no root is silently abandoned.
+    ///
+    /// Returns `Err(CleanupIncomplete)` when the `Exit` drain refused a
+    /// descriptor (`leaked != 0`) **or** this root free was refused. The
+    /// `Result` is `#[must_use]`: a stub that forgets to handle an incomplete
+    /// shutdown gets a compile warning instead of resuming a destroyed
+    /// process or reporting a clean exit. The stub must idle/hlt on `Err`.
+    pub fn finish(self, release: impl FnOnce(Resource) -> bool) -> Result<(), CleanupIncomplete> {
+        let root_refused = match self.root {
+            Some(root) => !release(root),
+            None => false,
+        };
+        if self.leaked != 0 || root_refused {
+            Err(CleanupIncomplete {
+                leaked: self.leaked,
+                root_refused,
+            })
+        } else {
+            Ok(())
         }
     }
 }
@@ -1298,10 +1338,12 @@ mod tests {
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
                 assert_eq!(deferred.leaked(), 0, "all inline releases were accepted");
                 assert!(
-                    deferred.free_after_switch(|resource| matches!(
-                        resource.kind(),
-                        ResourceKind::PageTable { root } if root == ROOT_1
-                    )),
+                    deferred
+                        .finish(|resource| matches!(
+                            resource.kind(),
+                            ResourceKind::PageTable { root } if root == ROOT_1
+                        ))
+                        .is_ok(),
                     "the deferred root is freed after the switch"
                 );
             }
@@ -1355,7 +1397,11 @@ mod tests {
                     1,
                     "the refused frame is counted, never silently dropped"
                 );
-                assert!(deferred.free_after_switch(|_| true), "nothing to free");
+                let error = deferred
+                    .finish(|_| true)
+                    .expect_err("the leaked descriptor must fail closed");
+                assert_eq!(error.leaked(), 1);
+                assert!(!error.root_refused(), "there was no root to free");
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1394,7 +1440,7 @@ mod tests {
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
                 assert_eq!(deferred.leaked(), 0);
                 assert!(
-                    deferred.free_after_switch(|_| true),
+                    deferred.finish(|_| true).is_ok(),
                     "the deferred root frees after the switch"
                 );
             }
@@ -1438,7 +1484,7 @@ mod tests {
             EntryOutcome::SwitchAway(deferred) => {
                 assert_eq!(deferred.page_table_root(), None);
                 assert_eq!(deferred.leaked(), 0);
-                assert!(deferred.free_after_switch(|_| true));
+                assert!(deferred.finish(|_| true).is_ok());
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1450,12 +1496,11 @@ mod tests {
     }
 
     #[test]
-    fn deferred_root_free_reports_refusal_and_leaks_stay_visible() {
-        // #58(c) / REVIEW #947: two separate failure signals must survive the
-        // switch-away. (1) A refused inline release is counted in `leaked`, so
-        // `Exit` cannot report a clean shutdown while a descriptor was
-        // retained. (2) A refused post-switch root free is reported by
-        // `free_after_switch` returning `false`, not dropped.
+    fn finish_folds_leaks_and_root_refusal_into_one_must_use_result() {
+        // #58(c) / REVIEW #947 / #950: two failure signals used to be
+        // independent (`leaked()` and a plain `bool`). `finish` is the single
+        // consuming path and reports both, so a stub cannot accept the root
+        // free while a refused inline release is still outstanding.
         let mut table = table_with_current();
         let gate = irq_gate();
         let process = table.get_mut(1).unwrap();
@@ -1464,6 +1509,7 @@ mod tests {
             .register(Resource::frame(0x0000_0000_0040_0000, 1).unwrap())
             .unwrap();
 
+        // (1) Inline release refused, root free accepted: still incomplete.
         let outcome = enter(
             &mut table,
             call(5, [0; 3]),
@@ -1475,10 +1521,37 @@ mod tests {
             EntryOutcome::SwitchAway(deferred) => {
                 assert_eq!(deferred.leaked(), 1, "refused inline release is counted");
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
+                let error = deferred
+                    .finish(|_resource| true)
+                    .expect_err("a leaked descriptor must not report a clean exit");
+                assert_eq!(error.leaked(), 1);
                 assert!(
-                    !deferred.free_after_switch(|_resource| false),
-                    "a refused root free is reported, never silently dropped"
+                    !error.root_refused(),
+                    "the root itself was accepted, but the leak still fails closed"
                 );
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
+        assert!(table.get(1).is_none());
+
+        // (2) Clean drain, post-switch root free refused: also incomplete.
+        let mut table = table_with_current();
+        table.get_mut(1).unwrap().own_address_space(ROOT_1).unwrap();
+        let outcome = enter(
+            &mut table,
+            call(5, [0; 3]),
+            &gate,
+            |_| Mem::with(b""),
+            |_resource| true,
+        );
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert_eq!(deferred.leaked(), 0);
+                let error = deferred
+                    .finish(|_resource| false)
+                    .expect_err("a refused root free is reported, never silently dropped");
+                assert_eq!(error.leaked(), 0);
+                assert!(error.root_refused());
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
