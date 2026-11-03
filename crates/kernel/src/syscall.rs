@@ -59,6 +59,12 @@
 //! switch-away: dropping it first re-opens the tick window where
 //! `current`/`CR3` can be rebound, so the stub would switch to a stale target
 //! or free a root still in `CR3`.
+//!
+//! Slice 3f closes #58(c): a release refused during the `Exit` drain is no
+//! longer folded into a silent success. [`DeferredExit::leaked`] reports the
+//! refused descriptors, so the #57 stub can idle/hlt (fail loud) instead of
+//! resuming or claiming a clean shutdown, and [`DeferredExit::free_after_switch`]
+//! performs the one deferred root free as a consuming call.
 
 use crate::cpu::IrqGuard;
 use crate::process::{
@@ -256,6 +262,9 @@ pub enum EntryOutcome {
     /// The payload's page-table root is the frame that is still loaded in
     /// `CR3`; #58(b) keeps it out of the `release` callback so the stub can
     /// free it only after loading the next address space, never before.
+    /// [`DeferredExit::free_after_switch`] is the one consuming free; a
+    /// non-zero [`DeferredExit::leaked`] means cleanup was incomplete and the
+    /// stub must idle/hlt instead of reporting a clean exit (#58(c)).
     ///
     /// **Guard lifetime:** the caller must keep the [`IrqGuard`] passed to
     /// [`enter`] alive until this switch-away completes — including the
@@ -268,23 +277,36 @@ pub enum EntryOutcome {
 
 /// Resources an `Exit` could not free before the switch-away.
 ///
-/// The only member is the active page-table root (#58(b)): freeing the frame
-/// the CPU is currently walking would pull the table out from under the
+/// The deferred member is the active page-table root (#58(b)): freeing the
+/// frame the CPU is currently walking would pull the table out from under the
 /// running stub. [`enter`] detects it while draining the terminated record and
 /// returns it here instead of passing it to the `release` callback. Every
 /// other resource is still released inline through that callback.
-// REVIEW #945 finding 1: not `Copy` (and not `Clone`) so the deferred root can
-// be taken out exactly once — `into_resource` consumes the value, making a
-// second free or a silent leak a compile error before #57 installs the stub.
+///
+/// `leaked` counts descriptors whose inline release was **refused** (the
+/// callback returned `false` and retained them). It is not a success field:
+/// #58(c) requires the stub to treat a non-zero count as an incomplete
+/// shutdown and idle/hlt (fail loud) rather than resume or claim a clean exit.
+// REVIEW #945 finding 1 / #947: not `Copy` (and not `Clone`) so the withheld
+// root can be offered to the allocator exactly once — `free_after_switch`
+// consumes the value and there is no raw descriptor escape hatch. Only the
+// *second take* is a compile error; ignoring `leaked` still compiles, so the
+// #57 stub must check it (same overclaim pattern as REVIEW #936, not repeated).
+#[must_use = "free the withheld root after loading the next CR3, or the frame leaks"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeferredExit {
     root: Option<Resource>,
+    leaked: u64,
 }
 
 impl DeferredExit {
-    /// No deferred root (the exiting process owned no address space).
+    /// No deferred root and no refused releases (the exiting process owned
+    /// nothing the drain had to refuse).
     pub const fn empty() -> Self {
-        Self { root: None }
+        Self {
+            root: None,
+            leaked: 0,
+        }
     }
 
     /// The page-table root the caller still owns, if any.
@@ -298,13 +320,27 @@ impl DeferredExit {
         }
     }
 
-    /// Take the deferred descriptor, to hand back to the allocator only after
-    /// the switch-away has loaded the next address space.
+    /// Descriptors whose inline `release` was refused while draining the
+    /// terminated record. Non-zero means cleanup was incomplete: the #57 stub
+    /// must idle/hlt rather than resume the destroyed process (#58(c)).
+    pub const fn leaked(&self) -> u64 {
+        self.leaked
+    }
+
+    /// Free the withheld root now that the next address space is loaded.
     ///
-    /// Consuming (rather than borrowing) accessor: the root may be freed once,
-    /// so the value is moved out of this handle (REVIEW #945 finding 1).
-    pub const fn into_resource(self) -> Option<Resource> {
-        self.root
+    /// Consuming form of the post-switch free (REVIEW #945 finding 1 /
+    /// REVIEW #947): the descriptor is offered to `release` exactly once and
+    /// cannot be extracted as a raw (`Copy`) value first, so a second free is
+    /// a compile error. Returns `true` when there was nothing to free or the
+    /// allocator accepted it; `false` when `release` refused it (the callback
+    /// retains the descriptor, mirroring [`ProcessTable::terminate_with`]).
+    /// The stub must idle/hlt on `false`.
+    pub fn free_after_switch(self, release: impl FnOnce(Resource) -> bool) -> bool {
+        match self.root {
+            Some(root) => release(root),
+            None => true,
+        }
     }
 }
 
@@ -341,8 +377,10 @@ impl UserMemory for RefusingMemory {
 /// [`ProcessTable::terminate_with`] so owned frames go back to their
 /// allocator; the **active page-table root is withheld** from `release` and
 /// returned in [`EntryOutcome::SwitchAway`] instead (#58(b)). A releaser
-/// returning `false` still switches away (the record is already destroyed)
-/// and must retain the refused descriptor.
+/// returning `false` still switches away (the record is already destroyed);
+/// the callback retains the refused descriptor and the count rides in
+/// [`DeferredExit::leaked`] so the stub idles/hlts instead of claiming a
+/// clean exit (#58(c)).
 pub fn enter<M: UserMemory>(
     table: &mut ProcessTable,
     call: RawSyscall,
@@ -401,6 +439,11 @@ pub fn enter<M: UserMemory>(
 /// returning `ExitFailed` then lets the stub resume a process that still
 /// exists, and the deferred slot stays `None` because a record that was never
 /// drained still owns its root.
+///
+/// A refused inline release (`terminate_with` reports `ReleaseFailed`) is not
+/// discarded into a silent success (#58(c)): the callback retains the
+/// descriptor, the refusal is counted, and the count rides in
+/// [`DeferredExit::leaked`] for the stub to idle/hlt on.
 fn exit_current_with(
     table: &mut ProcessTable,
     mut release: impl FnMut(Resource) -> bool,
@@ -408,6 +451,7 @@ fn exit_current_with(
     let pid = table.current_pid().ok_or(SyscallError::NoCurrentProcess)?;
     let active_root = table.get(pid).and_then(|process| process.address_space());
     let mut deferred = None;
+    let mut leaked = 0u64;
     let result = table.terminate_with(pid, |resource| {
         if let ResourceKind::PageTable { root } = resource.kind() {
             if Some(root) == active_root {
@@ -415,7 +459,12 @@ fn exit_current_with(
                 return true;
             }
         }
-        release(resource)
+        if release(resource) {
+            true
+        } else {
+            leaked = leaked.saturating_add(1);
+            false
+        }
     });
     let present = table.get(pid).is_some();
     debug_assert!(
@@ -425,7 +474,10 @@ fn exit_current_with(
     if present {
         Err(SyscallError::ExitFailed)
     } else {
-        Ok(DeferredExit { root: deferred })
+        Ok(DeferredExit {
+            root: deferred,
+            leaked,
+        })
     }
 }
 
@@ -1244,10 +1296,14 @@ mod tests {
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
-                assert!(matches!(
-                    deferred.into_resource().map(|resource| resource.kind()),
-                    Some(ResourceKind::PageTable { root }) if root == ROOT_1
-                ));
+                assert_eq!(deferred.leaked(), 0, "all inline releases were accepted");
+                assert!(
+                    deferred.free_after_switch(|resource| matches!(
+                        resource.kind(),
+                        ResourceKind::PageTable { root } if root == ROOT_1
+                    )),
+                    "the deferred root is freed after the switch"
+                );
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1293,7 +1349,13 @@ mod tests {
         );
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
-                assert!(deferred.into_resource().is_none(), "no root was owned");
+                assert_eq!(deferred.page_table_root(), None, "no root was owned");
+                assert_eq!(
+                    deferred.leaked(),
+                    1,
+                    "the refused frame is counted, never silently dropped"
+                );
+                assert!(deferred.free_after_switch(|_| true), "nothing to free");
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1330,6 +1392,11 @@ mod tests {
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
                 assert_eq!(deferred.page_table_root(), Some(ROOT_1));
+                assert_eq!(deferred.leaked(), 0);
+                assert!(
+                    deferred.free_after_switch(|_| true),
+                    "the deferred root frees after the switch"
+                );
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1369,7 +1436,9 @@ mod tests {
         );
         match outcome {
             EntryOutcome::SwitchAway(deferred) => {
-                assert!(deferred.into_resource().is_none());
+                assert_eq!(deferred.page_table_root(), None);
+                assert_eq!(deferred.leaked(), 0);
+                assert!(deferred.free_after_switch(|_| true));
             }
             other => panic!("expected switch-away, got {other:?}"),
         }
@@ -1378,5 +1447,41 @@ mod tests {
         // An already-terminal process owns no cleanup work, so no release is
         // expected: the record still must not be resumed.
         assert!(!released);
+    }
+
+    #[test]
+    fn deferred_root_free_reports_refusal_and_leaks_stay_visible() {
+        // #58(c) / REVIEW #947: two separate failure signals must survive the
+        // switch-away. (1) A refused inline release is counted in `leaked`, so
+        // `Exit` cannot report a clean shutdown while a descriptor was
+        // retained. (2) A refused post-switch root free is reported by
+        // `free_after_switch` returning `false`, not dropped.
+        let mut table = table_with_current();
+        let gate = irq_gate();
+        let process = table.get_mut(1).unwrap();
+        process.own_address_space(ROOT_1).unwrap();
+        process
+            .register(Resource::frame(0x0000_0000_0040_0000, 1).unwrap())
+            .unwrap();
+
+        let outcome = enter(
+            &mut table,
+            call(5, [0; 3]),
+            &gate,
+            |_| Mem::with(b""),
+            |_resource| false,
+        );
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => {
+                assert_eq!(deferred.leaked(), 1, "refused inline release is counted");
+                assert_eq!(deferred.page_table_root(), Some(ROOT_1));
+                assert!(
+                    !deferred.free_after_switch(|_resource| false),
+                    "a refused root free is reported, never silently dropped"
+                );
+            }
+            other => panic!("expected switch-away, got {other:?}"),
+        }
+        assert!(table.get(1).is_none());
     }
 }

@@ -6961,3 +6961,48 @@ Format per entry (per `implementation-guide.md` §31):
   `-p baseos-kernel --lib --all-targets -D warnings` exit 0.
 - **Final:** REVIEW #945 finding 1 closed. Finding 2 (recording-fake-stub
   ordering test) belongs to #57, where the stub lands; #58(c) remains next.
+- **Correction (REVIEW #947):** the claim above overstates the guarantee. Only
+  a *second take* is a compile error; because `Resource` is `Copy`, extracting
+  the descriptor and freeing it twice still compiled, and dropping it leaked
+  without a diagnostic. Slice 3f replaces the escape hatch (see below).
+
+### slice 3f -- refused releases are counted and the deferred root free is consuming (#58(c), REVIEW #947)
+
+- **Decision:** two changes to close #58(c) and the residual #945/#947 finding.
+  (1) `DeferredExit` gains `leaked: u64`; `exit_current_with` counts every
+  inline `release` that returns `false` (saturating) and exposes it through
+  `leaked(&self) -> u64`, so a refused descriptor is no longer folded into
+  `Ok`/clean shutdown. (2) replace the raw `into_resource(self) -> Option<Resource>`
+  escape hatch with consuming
+  `free_after_switch(self, impl FnOnce(Resource) -> bool) -> bool`, which offers
+  the withheld root to the allocator exactly once and reports refusal. Add
+  `#[must_use]` to `DeferredExit` so a #57 stub that drops the payload warns.
+- **Why:** #58(c) requires an incomplete cleanup (refused inline release or
+  refused post-switch root free) to drive the stub to idle/hlt rather than
+  resume the destroyed process or report a clean exit. REVIEW #947 showed the
+  previous `into_resource` still let a caller copy the `Resource`, double-free
+  it, or drop it silently; a consuming free that calls the allocator directly
+  removes the raw-value window, and the counter makes the remaining refusal
+  path observable.
+- **Alternatives:** return a non-`Copy` newtype wrapping the descriptor
+  (rejected: still lets the stub forget to free it, only the type is louder);
+  keep `into_resource` and document "free once" (rejected: that is exactly the
+  overclaim #947 flagged); free the root inside `enter` (rejected: the CPU is
+  still walking it until the stub loads the next CR3, #58(b)).
+- **Expected:** one new kernel test
+  (`deferred_root_free_reports_refusal_and_leaks_stay_visible`) covering both a
+  counted refused inline release and a refused post-switch free; kernel 285/1;
+  workspace 389/1; fmt + host clippy clean; no guest change (#57 stub still
+  not installed).
+- **Measured (2026-11-02, Win11):** kernel 285 passed / 0 failed / 1 ignored;
+  workspace host 389 passed / 1 ignored (21+73+285+4+4+2); `cargo fmt --all --
+  --check` clean; host clippy `-p baseos-kernel --lib --all-targets -D warnings`
+  exit 0.
+- **Gate for #57:** the stub must (a) call `leaked()` and idle/hlt when it is
+  non-zero, (b) call `free_after_switch` only *after* loading the next CR3 and
+  while the `IrqGuard` is held, and (c) idle/hlt when `free_after_switch`
+  returns `false`. `#[must_use]` only guards the drop case, not a forgotten
+  `leaked()` check; the recording-fake-stub ordering test (REVIEW #945
+  finding 2) must assert all three.
+- **Final:** #58(c) landed; REVIEW #947 folded into #57's gate bullets. #57
+  remains the live CPL3 entry stub.
