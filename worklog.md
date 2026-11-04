@@ -6976,7 +6976,8 @@ Format per entry (per `implementation-guide.md` §31):
   escape hatch with consuming
   `free_after_switch(self, impl FnOnce(Resource) -> bool) -> bool`, which offers
   the withheld root to the allocator exactly once and reports refusal. Add
-  `#[must_use]` to `DeferredExit` so a #57 stub that drops the payload warns.
+  `#[must_use]` to `DeferredExit` so a #57 stub that bare-statement drops the
+  payload warns (a `let _ =` binding does not; corrected by REVIEW #954).
 - **Why:** #58(c) requires an incomplete cleanup (refused inline release or
   refused post-switch root free) to drive the stub to idle/hlt rather than
   resume the destroyed process or report a clean exit. REVIEW #947 showed the
@@ -7044,15 +7045,18 @@ Format per entry (per `implementation-guide.md` §31):
 - **Decision:** add `complete_switch_away(deferred, &gate, load_next_cr3,
   release, idle)` as the one post-switch sequence (`CR3` load -> consuming
   `finish` -> `idle` on `Err`), and mark both `enter` and `EntryOutcome`
-  `#[must_use]` so discarding the whole outcome warns. `idle` returns
+  `#[must_use]` so a *bare-statement* discard (`enter(..);`) warns; `let _ =
+  enter(..)` does **not** warn (REVIEW #954 finding 3). `idle` returns
   `core::convert::Infallible` (the explicit `-> !` type is unstable here), so
   the helper cannot fall through to a resume after a refused cleanup.
 - **Why:** REVIEW #952 confirmed `#[must_use]` on `DeferredExit` does not
   propagate through `EntryOutcome`; `let _ = enter(..)` and
   `EntryOutcome::SwitchAway(_)`-binding drops were silent. The helper encodes
   the order the live stub must use, and the recording-fake-stub test is the
-  executable gate for the ordering and guard-lifetime claims the type system
-  cannot enforce.
+  executable gate for the ordering claims the type system cannot enforce. It
+  cannot see IF, so a stray `sti` between `enter` and the `CR3` load is
+  invisible to it; the `IrqGuard` borrow is convention, not enforcement
+  (REVIEW #954 finding 4).
 - **Alternatives:** keep only prose (rejected: #952 proved it is unenforced);
   make `EntryOutcome` non-`Copy`/consuming per variant (rejected: still legal
   to drop a binding); write the live CPL3 stub first (rejected: the ordering
@@ -7060,14 +7064,19 @@ Format per entry (per `implementation-guide.md` §31):
 - **Expected:** one new kernel test
   (`recording_stub_pins_cr3_before_finish_then_idle_on_err`) asserting
   `cr3` before any post-switch free, `finish` before `idle`, and idle on both
-  `leaked != 0` and a refused root free; kernel 286/1, workspace 390/1, fmt +
-  host clippy clean; no guest change.
+  `leaked != 0` and a refused root free; kernel 286/1, workspace 390/1
+  (the 390 includes `-p baseos-boot-uefi`; plain `cargo test --workspace` is
+  317), fmt + host clippy clean; no guest change.
 - **Measured (2026-11-03, Win11):** kernel 286 passed / 0 failed / 1 ignored;
-  workspace host 390 passed / 1 ignored (21+73+286+4+4+2); `cargo fmt --all`
-  clean; host `cargo clippy --all-targets -- -D warnings` exit 0.
+  workspace host 390 passed / 1 ignored (21+73+286+4+4+2; includes
+  `-p baseos-boot-uefi`, whereas default `cargo test --workspace` is 317);
+  `cargo fmt --all` clean; host `cargo clippy --all-targets -- -D warnings`
+  exit 0.
 - **Gate for #57:** the live stub must be built on `complete_switch_away`
   (or the identical order) with the same `IrqGuard` held across both calls.
-  The recording-stub test covers the `SwitchAway(_)` drop shape; live QEMU
-  proof of the actual CPL3 entry still rides with #57.
+  The recording-stub test pins the host ordering but cannot observe IF, so
+  live QEMU proof of the actual CPL3 entry still rides with #57. Cheapest
+  disconfirming experiment (REVIEW #954): have `load_next_cr3` read RFLAGS
+  (`pushfq`) and fail loud if `IF != 0`, then assert that in the QEMU trace.
 - **Final:** REVIEW #952 findings 1+2 closed on the host model. #57 (live CPL3
   entry stub) remains the next slice.

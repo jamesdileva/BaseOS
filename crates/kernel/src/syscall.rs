@@ -254,11 +254,12 @@ pub fn current_address_space(table: &ProcessTable) -> Result<CurrentAddressSpace
 
 /// What the live entry stub must do after one call.
 ///
-/// `#[must_use]`: discarding the whole outcome (for example `let _ = enter(..)`)
-/// warns, because an `Exit` would otherwise resume a destroyed process without
-/// running [`DeferredExit::finish`] (REVIEW #952 finding 1). Matching
-/// `SwitchAway(_)` and dropping the payload is still legal Rust; the ordering
-/// test below is the executable gate for that shape.
+/// `#[must_use]` only catches a *bare-statement* discard: `enter(..);` warns,
+/// but `let _ = enter(..)` does **not** (rustc literally suggests that form to
+/// silence the lint), and matching `SwitchAway(_)` then dropping the payload is
+/// silent too. So an `Exit` can still resume a destroyed process without
+/// running [`DeferredExit::finish`] (REVIEW #954 finding 3). The ordering test
+/// below is the executable gate for that shape; the attribute is not.
 #[must_use = "handle EntryOutcome; SwitchAway must load the next CR3 then call finish"]
 #[derive(Debug, PartialEq, Eq)]
 pub enum EntryOutcome {
@@ -473,10 +474,12 @@ pub fn enter<M: UserMemory>(
 /// this call cannot resume a destroyed process or report a clean exit on a
 /// refused cleanup (#58(c) / #950).
 ///
-/// `gate` must be the same [`IrqGuard`] held across [`enter`]; borrowing it for
-/// the whole load → finish span keeps the token alive across both steps. This
-/// remains a call-site convention (the token is `Copy` and `sti` is free), so
-/// the recording-fake-stub test is the executable ordering gate.
+/// `gate` should be the same [`IrqGuard`] held across [`enter`]. Borrowing it
+/// here only *records* that convention: the token is `Copy` and `Drop`-less
+/// (`cpu.rs`), so a shared reference keeps nothing alive and enforces no
+/// `cli`/`sti` ordering (REVIEW #954 finding 4). The recording-fake-stub test
+/// is the executable ordering gate; live IF-off proof belongs to the #57 QEMU
+/// trace.
 pub fn complete_switch_away(
     deferred: DeferredExit,
     _gate: &IrqGuard,
