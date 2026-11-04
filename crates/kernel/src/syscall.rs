@@ -253,6 +253,13 @@ pub fn current_address_space(table: &ProcessTable) -> Result<CurrentAddressSpace
 }
 
 /// What the live entry stub must do after one call.
+///
+/// `#[must_use]`: discarding the whole outcome (for example `let _ = enter(..)`)
+/// warns, because an `Exit` would otherwise resume a destroyed process without
+/// running [`DeferredExit::finish`] (REVIEW #952 finding 1). Matching
+/// `SwitchAway(_)` and dropping the payload is still legal Rust; the ordering
+/// test below is the executable gate for that shape.
+#[must_use = "handle EntryOutcome; SwitchAway must load the next CR3 then call finish"]
 #[derive(Debug, PartialEq, Eq)]
 pub enum EntryOutcome {
     /// Return this `rax` value to the frame the stub entered from.
@@ -421,6 +428,7 @@ impl UserMemory for RefusingMemory {
 /// the callback retains the refused descriptor and the count rides in
 /// [`DeferredExit::leaked`] so the stub idles/hlts instead of claiming a
 /// clean exit (#58(c)).
+#[must_use = "handle the EntryOutcome; Exit must switch away and finish cleanup"]
 pub fn enter<M: UserMemory>(
     table: &mut ProcessTable,
     call: RawSyscall,
@@ -449,6 +457,37 @@ pub fn enter<M: UserMemory>(
             let mut memory = open(space);
             EntryOutcome::Return(dispatch(table, call, &mut memory))
         }
+    }
+}
+
+/// Complete a [`EntryOutcome::SwitchAway`] in the one order the live stub may
+/// use (REVIEW #945 finding 2 / #952): load the next address space, then run
+/// the consuming [`DeferredExit::finish`] while `gate` is still borrowed, and
+/// diverge through `idle` on an incomplete shutdown.
+///
+/// `load_next_cr3` performs the real `CR3` load (host tests record it). It
+/// always runs **before** `release`, so the withheld root can never be freed
+/// while the CPU is still walking it (#58(b)). `idle` receives the
+/// [`CleanupIncomplete`] error and cannot return (`hlt` loop in the guest);
+/// returning [`Infallible`](core::convert::Infallible) means a stub built on
+/// this call cannot resume a destroyed process or report a clean exit on a
+/// refused cleanup (#58(c) / #950).
+///
+/// `gate` must be the same [`IrqGuard`] held across [`enter`]; borrowing it for
+/// the whole load → finish span keeps the token alive across both steps. This
+/// remains a call-site convention (the token is `Copy` and `sti` is free), so
+/// the recording-fake-stub test is the executable ordering gate.
+pub fn complete_switch_away(
+    deferred: DeferredExit,
+    _gate: &IrqGuard,
+    load_next_cr3: impl FnOnce(),
+    release: impl FnOnce(Resource) -> bool,
+    idle: impl FnOnce(CleanupIncomplete) -> core::convert::Infallible,
+) {
+    load_next_cr3();
+    if let Err(incomplete) = deferred.finish(release) {
+        // `idle` returns `Infallible`, so it cannot fall through to a resume.
+        idle(incomplete);
     }
 }
 
@@ -1493,6 +1532,134 @@ mod tests {
         // An already-terminal process owns no cleanup work, so no release is
         // expected: the record still must not be resumed.
         assert!(!released);
+    }
+
+    /// Recording fake of the live CPL3 stub (REVIEW #952 finding 2).
+    ///
+    /// It threads the same [`IrqGuard`] through [`enter`] and
+    /// [`complete_switch_away`] and records every observable side effect, so a
+    /// test can assert the only legal order: load the next `CR3` **before** any
+    /// post-switch free, then `finish`, then `idle` on `Err`. The guard
+    /// lifetime itself is a call-site convention (`IrqGuard` is a `Copy`
+    /// token); this fake keeps the token borrowed across both calls, which is
+    /// the shape the live stub must copy.
+    fn recording_stub(
+        table: &mut ProcessTable,
+        gate: &IrqGuard,
+        events: &std::cell::RefCell<Vec<&'static str>>,
+        idle_slot: &std::cell::RefCell<Option<CleanupIncomplete>>,
+        inline_accept: bool,
+        root_accept: bool,
+    ) {
+        let outcome = enter(
+            table,
+            call(5, [0; 3]),
+            gate,
+            |_| Mem::with(b""),
+            |resource| {
+                events.borrow_mut().push(match resource.kind() {
+                    ResourceKind::PageTable { .. } => "inline:root",
+                    ResourceKind::Frame { .. } => "inline:frame",
+                });
+                inline_accept
+            },
+        );
+        match outcome {
+            EntryOutcome::SwitchAway(deferred) => complete_switch_away(
+                deferred,
+                gate,
+                || events.borrow_mut().push("cr3"),
+                |resource| {
+                    events.borrow_mut().push(match resource.kind() {
+                        ResourceKind::PageTable { .. } => "free:root",
+                        ResourceKind::Frame { .. } => "free:frame",
+                    });
+                    root_accept
+                },
+                |incomplete| {
+                    events.borrow_mut().push("idle");
+                    *idle_slot.borrow_mut() = Some(incomplete);
+                    panic!("idle reached");
+                },
+            ),
+            other => panic!("expected switch-away, got {other:?}"),
+        }
+    }
+
+    fn run_recording_stub(
+        table: &mut ProcessTable,
+        inline_accept: bool,
+        root_accept: bool,
+    ) -> (Vec<&'static str>, Option<CleanupIncomplete>) {
+        let gate = irq_gate();
+        let events = std::cell::RefCell::new(Vec::new());
+        let idle_slot = std::cell::RefCell::new(None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            recording_stub(
+                table,
+                &gate,
+                &events,
+                &idle_slot,
+                inline_accept,
+                root_accept,
+            );
+        }));
+        let idle = idle_slot.into_inner();
+        match result {
+            Ok(()) => assert!(idle.is_none(), "the clean path must not idle"),
+            Err(_) => assert!(idle.is_some(), "only idle may panic"),
+        }
+        (events.into_inner(), idle)
+    }
+
+    #[test]
+    fn recording_stub_pins_cr3_before_finish_then_idle_on_err() {
+        // REVIEW #952 finding 2: `finish` cannot see the `CR3` load or the
+        // guard lifetime, so this ordering test is the executable gate for the
+        // live stub. It covers the shapes the type system cannot: binding
+        // `SwitchAway(_)` and dropping it is legal Rust, and `#[must_use]`
+        // only catches discarding the whole outcome.
+        //
+        // (1) Clean exit: the frame frees inline during `enter`; the withheld
+        // root frees only after the `CR3` load, and nothing idles.
+        let mut table = table_with_current();
+        let process = table.get_mut(1).unwrap();
+        process.own_address_space(ROOT_1).unwrap();
+        process
+            .register(Resource::frame(0x0000_0000_0050_0000, 1).unwrap())
+            .unwrap();
+        let (events, idle) = run_recording_stub(&mut table, true, true);
+        assert_eq!(
+            events,
+            std::vec!["inline:frame", "cr3", "free:root"],
+            "root free must come after the CR3 load"
+        );
+        assert!(idle.is_none(), "a clean shutdown must not idle");
+        assert!(table.get(1).is_none());
+
+        // (2) Refused post-switch root free: the free is attempted only after
+        // the `CR3` load, then the stub idles instead of resuming.
+        let mut table = table_with_current();
+        table.get_mut(1).unwrap().own_address_space(ROOT_1).unwrap();
+        let (events, idle) = run_recording_stub(&mut table, true, false);
+        assert_eq!(events, std::vec!["cr3", "free:root", "idle"]);
+        let idle = idle.expect("a refused root free must idle");
+        assert!(idle.root_refused());
+        assert_eq!(idle.leaked(), 0);
+
+        // (3) Leaked inline release: no root is owned, so no free runs, but
+        // the stub still loads the next `CR3` first and then idles.
+        let mut table = table_with_current();
+        table
+            .get_mut(1)
+            .unwrap()
+            .register(Resource::frame(0x0000_0000_0060_0000, 1).unwrap())
+            .unwrap();
+        let (events, idle) = run_recording_stub(&mut table, false, true);
+        assert_eq!(events, std::vec!["inline:frame", "cr3", "idle"]);
+        let idle = idle.expect("a leaked inline release must idle");
+        assert_eq!(idle.leaked(), 1);
+        assert!(!idle.root_refused());
     }
 
     #[test]

@@ -7038,3 +7038,36 @@ Format per entry (per `implementation-guide.md` §31):
   #945 finding 2) belongs with the live stub wiring.
 - **Final:** REVIEW #950 findings 1+2 closed on the host model. #57 (live CPL3
   entry stub) remains the next slice.
+
+### slice 3h -- ordered switch-away helper + recording-stub gate (REVIEW #952)
+
+- **Decision:** add `complete_switch_away(deferred, &gate, load_next_cr3,
+  release, idle)` as the one post-switch sequence (`CR3` load -> consuming
+  `finish` -> `idle` on `Err`), and mark both `enter` and `EntryOutcome`
+  `#[must_use]` so discarding the whole outcome warns. `idle` returns
+  `core::convert::Infallible` (the explicit `-> !` type is unstable here), so
+  the helper cannot fall through to a resume after a refused cleanup.
+- **Why:** REVIEW #952 confirmed `#[must_use]` on `DeferredExit` does not
+  propagate through `EntryOutcome`; `let _ = enter(..)` and
+  `EntryOutcome::SwitchAway(_)`-binding drops were silent. The helper encodes
+  the order the live stub must use, and the recording-fake-stub test is the
+  executable gate for the ordering and guard-lifetime claims the type system
+  cannot enforce.
+- **Alternatives:** keep only prose (rejected: #952 proved it is unenforced);
+  make `EntryOutcome` non-`Copy`/consuming per variant (rejected: still legal
+  to drop a binding); write the live CPL3 stub first (rejected: the ordering
+  test is the gate that must exist before/with the wiring).
+- **Expected:** one new kernel test
+  (`recording_stub_pins_cr3_before_finish_then_idle_on_err`) asserting
+  `cr3` before any post-switch free, `finish` before `idle`, and idle on both
+  `leaked != 0` and a refused root free; kernel 286/1, workspace 390/1, fmt +
+  host clippy clean; no guest change.
+- **Measured (2026-11-03, Win11):** kernel 286 passed / 0 failed / 1 ignored;
+  workspace host 390 passed / 1 ignored (21+73+286+4+4+2); `cargo fmt --all`
+  clean; host `cargo clippy --all-targets -- -D warnings` exit 0.
+- **Gate for #57:** the live stub must be built on `complete_switch_away`
+  (or the identical order) with the same `IrqGuard` held across both calls.
+  The recording-stub test covers the `SwitchAway(_)` drop shape; live QEMU
+  proof of the actual CPL3 entry still rides with #57.
+- **Final:** REVIEW #952 findings 1+2 closed on the host model. #57 (live CPL3
+  entry stub) remains the next slice.
