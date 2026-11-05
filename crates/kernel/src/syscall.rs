@@ -466,9 +466,12 @@ pub fn enter<M: UserMemory>(
 /// the consuming [`DeferredExit::finish`] while `gate` is still borrowed, and
 /// diverge through `idle` on an incomplete shutdown.
 ///
-/// `load_next_cr3` performs the real `CR3` load (host tests record it). It
-/// always runs **before** `release`, so the withheld root can never be freed
-/// while the CPU is still walking it (#58(b)). `idle` receives the
+/// `load_next_cr3` performs the real `CR3` load (host tests record it). The
+/// live stub must load through [`crate::cpu::write_cr3_raw`], **not** the
+/// gated bring-up [`crate::cpu::write_cr3`]: the latter emits a COM1 trace and
+/// can park, which must never ride a per-switch path (REVIEW #958). It always
+/// runs **before** `release`, so the withheld root can never be freed while
+/// the CPU is still walking it (#58(b)). `idle` receives the
 /// [`CleanupIncomplete`] error and cannot return (`hlt` loop in the guest);
 /// returning [`Infallible`](core::convert::Infallible) means a stub built on
 /// this call cannot resume a destroyed process or report a clean exit on a

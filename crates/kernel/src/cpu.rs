@@ -1448,6 +1448,12 @@ pub const fn interrupts_enabled(rflags: u64) -> bool {
 
 /// Load `CR3` (PML4 base) on the boot CPU (S09 #42 slice3b, board #44).
 ///
+/// **Bring-up only.** This primitive reads `RFLAGS`, emits a COM1 trace line,
+/// and can park the CPU, so it must never be used on a per-process or
+/// per-switch path (REVIEW #958): that would add a serial write + trace flood
+/// to every CR3 load. Runtime switches use [`write_cr3_raw`] instead; only the
+/// one-shot boot install of the kernel-owned root calls this gated form.
+///
 /// Used once at bring-up after the kernel-owned shadow chain is built: the
 /// firmware root is replaced by [`crate::page_table::KernelRoot::root`], so
 /// the probe path's PD frame is kernel-owned and writable with `CR0.WP=1`.
@@ -1482,6 +1488,38 @@ pub unsafe fn write_cr3(value: u64) {
     }
     core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
 }
+
+/// Load `CR3` without any trace or gate: the runtime address-space switch
+/// primitive (S11 slice3j, REVIEW #958).
+///
+/// Separate from [`write_cr3`] on purpose. The bring-up form asserts `IF=0`
+/// and emits `CR3GATE`; a per-process/per-switch load must be silent and
+/// cheap, so it uses this raw form and the caller holds the switch critical
+/// section (see [`crate::syscall::complete_switch_away`] and the `IrqGuard`
+/// convention). Keeping the two names distinct means a future runtime switch
+/// cannot silently inherit the serial trace cost.
+///
+/// Deliberately omits `options(nomem)` so the load orders against the page
+/// table stores that built `value` (same ordering rule as [`write_cr3`]).
+///
+/// # Safety
+/// Same contract as [`write_cr3`] minus the gate: CPL0 guest, post-`EBS`,
+/// with interrupts masked by the caller. `value` must be a 4 KiB-aligned
+/// physical PML4 base whose complete tree maps the executing code, stack,
+/// and all data touched before the next switch. Host tests never execute the
+/// real instruction (the `cfg(test)` arm is a no-op).
+#[cfg(not(test))]
+pub unsafe fn write_cr3_raw(value: u64) {
+    core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+}
+
+/// Host-test stub: never executes `mov cr3` (host `cargo test` is not the
+/// guest; only the call shape is pinned).
+///
+/// # Safety
+/// Host `cargo test` only: no-op.
+#[cfg(test)]
+pub unsafe fn write_cr3_raw(_value: u64) {}
 
 /// Read the live `EFER` (Extended Feature Enable Register) on the boot CPU
 /// (S05 slice 6).
@@ -1992,6 +2030,15 @@ mod tests {
         assert!(!interrupts_enabled(!RFLAGS_IF_BIT), "only IF clear");
         assert!(interrupts_enabled(u64::MAX));
         assert!(!interrupts_enabled(USER_RFLAGS & !RFLAGS_IF_BIT));
+    }
+
+    #[test]
+    fn runtime_cr3_load_is_a_separate_ungated_primitive() {
+        // S11 slice3j, REVIEW #958: bring-up `write_cr3` emits a COM1 line and
+        // can park, so a per-switch load must not reuse it. Pin that the raw
+        // runtime form exists and is host-callable (the `cfg(test)` arm is a
+        // no-op; the guest instruction shape is checked by the UEFI build).
+        unsafe { write_cr3_raw(0x1234_5000) };
     }
 
     #[test]

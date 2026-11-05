@@ -7114,3 +7114,28 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** closes REVIEW #956's concrete #57 pointer on the live CR3 load.
   #57 (live CPL3 entry stub wired to dispatch) still needs the actual stub
   passing `|| unsafe { write_cr3(next) }` and a QEMU trace run.
+
+### slice 3j -- split bring-up gated CR3 load from runtime raw load (REVIEW #958)
+
+- **Decision:** add `write_cr3_raw(value)` in `crates/kernel/src/cpu.rs` as the
+  silent runtime `mov cr3` primitive (guest real instruction, host no-op stub)
+  and relabel `write_cr3` as **bring-up only**: its `RFLAGS` read, COM1
+  `CR3GATE` line, and `hlt` park must never ride a per-process/per-switch path.
+  `complete_switch_away` docs now require the live stub's `load_next_cr3` to
+  use `write_cr3_raw`, not the gated form.
+- **Why:** REVIEW #958 verified slice 3i but flagged the forward risk: with one
+  bring-up caller the gate is fine, but a per-switch CR3 load would serialize
+  on COM1 and flood the trace. Splitting the names now means the future #57
+  stub cannot silently inherit that cost.
+- **Alternatives:** leave it doc-only (rejected: the general primitive still
+  invited reuse); make `write_cr3` raw and add a separate gated name (rejected:
+  keep the existing proven bring-up call site and QEMU gate untouched).
+- **Expected:** kernel 289/1, workspace 393/1 default; fmt + host clippy clean;
+  no guest behavior change (bring-up still calls `write_cr3`).
+- **Measured (2026-11-04, Win11):** kernel 289 passed / 0 failed / 1 ignored;
+  default `cargo test --workspace` 393 passed / 1 ignored
+  (21+73+289+4+4+2); `cargo fmt --all -- --check` clean; host clippy
+  `-p baseos-kernel --lib --all-targets -- -D warnings` exit 0. Guest QEMU
+  run not executed (code delta is host-visible only; bring-up call unchanged).
+- **Final:** REVIEW #958 forward risk closed. #57 (live CPL3 entry stub wired
+  to dispatch) remains active; the stub now has the raw runtime load primitive.
