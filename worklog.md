@@ -7080,3 +7080,37 @@ Format per entry (per `implementation-guide.md` §31):
   (`pushfq`) and fail loud if `IF != 0`, then assert that in the QEMU trace.
 - **Final:** REVIEW #952 findings 1+2 closed on the host model. #57 (live CPL3
   entry stub) remains the next slice.
+
+### slice 3i -- CR3 load IF gate (REVIEW #956, #57 prerequisite)
+
+- **Decision:** make the pre-`write_cr3` `IF=0` contract an asserted fact at the
+  sole live CR3 load (`crates/kernel/src/cpu.rs`): read `RFLAGS` with
+  `pushfq; pop`, compute `interrupts_enabled` (bit 9), emit
+  `CR3GATE ok=<0|1> if=<0|1>` on COM1, and on `IF=1` re-mask with `cli` and
+  park in `hlt` instead of loading CR3. Add the pure IF-bit predicate +
+  line formatter as host-testable units (
+  `interrupts_enabled`/`RFLAGS_IF_BIT`, `emit_cr3gate_line`) and require
+  `CR3GATE ok=1 if=0` in `tools/qemu/boot-uefi.ps1`.
+- **Why:** REVIEW #956 was right that the gate belongs on the live object: the
+  `load_next_cr3` argument in `complete_switch_away` is a host fake, so a
+  check there is unobservable in QEMU. `write_cr3` (`main.rs:2252`) is the
+  only live load and previously only *assumed* `cli`; a stray `sti` would
+  have switched page tables under a pending interrupt with no trace. 
+  `if=0` proves the read ran; a gate that never executed cannot print the
+  line, so a silent pass is impossible.
+- **Alternatives:** gate inside `complete_switch_away` (rejected: host fake,
+  invisible live); trust `cli` by contract only (rejected: that is exactly
+  the unproven claim #956 flagged); panic on `IF=1` (rejected: `hlt` park
+  keeps the fail loud without relying on panic machinery in the switch path).
+- **Expected:** kernel 288/1 (two new host tests: IF-bit decode, exact line
+  shape/fail-closed verdict); workspace 392/1 default; fmt + host clippy clean;
+  QEMU gate adds `CR3GATE ok=1 if=0`.
+- **Measured (2026-11-04, Win11):** kernel 288 passed / 0 failed / 1 ignored;
+  default `cargo test --workspace` 392 passed / 1 ignored
+  (21+73+288+4+4+2); `cargo fmt --all -- --check` clean; host clippy
+  `-p baseos-kernel --lib --all-targets -- -D warnings` exit 0;
+  `boot-uefi.ps1` parses (2557 tokens). Guest QEMU run not executed this
+  cycle; the line is emitted on the existing `OWNEDPT` bring-up path.
+- **Final:** closes REVIEW #956's concrete #57 pointer on the live CR3 load.
+  #57 (live CPL3 entry stub wired to dispatch) still needs the actual stub
+  passing `|| unsafe { write_cr3(next) }` and a QEMU trace run.

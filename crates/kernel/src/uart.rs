@@ -147,6 +147,42 @@ pub(crate) fn write_exc_line(ok: bool, vector: u64) {
     com1_write_byte(b'\n');
 }
 
+/// Pure `CR3GATE` line formatter shared by the guest writer and host tests
+/// (S11 #57, REVIEW #956: the `write_cr3` IF-off contract was assumed, not
+/// proven, so the gate needs an observable trace marker).
+///
+/// Emits `CR3GATE ok=<0|1> if=<0|1>\n` through a byte callback
+/// (`core`-only, no port I/O). `if_set` is the raw RFLAGS IF bit; `ok` is
+/// the caller-computed IF-off verdict. Both ride the line so a gate that
+/// never ran cannot masquerade as a pass, and a stray `sti` is visible as
+/// `ok=0 if=1` instead of a silent CR3 load under interrupts.
+pub(crate) fn emit_cr3gate_line<E>(
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+    ok: bool,
+    if_set: bool,
+) -> Result<(), E> {
+    use baseos_boot_info::{write_str, write_u64_dec};
+    write_str(emit, "CR3GATE ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " if=")?;
+    write_u64_dec(emit, u64::from(if_set))?;
+    write_str(emit, "\n")
+}
+
+/// Emit `CR3GATE ok=<0|1> if=<0|1>\n` directly on COM1 from the
+/// [`crate::cpu::write_cr3`] gate.
+///
+/// Safe wrapper: only calls [`com1_write_byte`] via [`emit_cr3gate_line`].
+/// Requires COM1 initialized; single-threaded switch/bring-up context owns
+/// the UART exclusively.
+pub(crate) fn write_cr3gate_line(ok: bool, if_set: bool) {
+    let mut out = |b: u8| {
+        com1_write_byte(b);
+        Ok::<(), core::convert::Infallible>(())
+    };
+    let _ = emit_cr3gate_line(&mut out, ok, if_set);
+}
+
 /// Emit `TICK ok=<0|1> ticks=<n>\n` directly on COM1 (S07 slice14 first-tick
 /// proof; slice30 cumulative: `ok` is 1 only when the gated cumulative total
 /// `pending + drained_total` is nonzero — the per-tick IRQ drain holds the
@@ -540,6 +576,20 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    fn run_cr3gate(ok: bool, if_set: bool) -> String {
+        let mut out = Vec::new();
+        emit_cr3gate_line::<core::convert::Infallible>(
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+            ok,
+            if_set,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     fn run_pfus(ok: bool, us: bool, w: bool, p: bool) -> String {
         let mut out = Vec::new();
         emit_pfus_line::<core::convert::Infallible>(
@@ -714,6 +764,19 @@ mod tests {
         let line = run_tr(true, 0x28);
         assert!(line.starts_with("TR ok="));
         assert!(line.contains(" sel=0x"));
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn cr3gate_line_pins_exact_shape_and_fail_closed_verdict() {
+        // S11 #57, REVIEW #956: the gate marker must distinguish a pass
+        // (`ok=1 if=0`) from a fail (`ok=0 if=1`) so a stray `sti` is
+        // observable instead of silently loading CR3 under interrupts.
+        assert_eq!(run_cr3gate(true, false), "CR3GATE ok=1 if=0\n");
+        assert_eq!(run_cr3gate(false, true), "CR3GATE ok=0 if=1\n");
+        let line = run_cr3gate(true, false);
+        assert!(line.starts_with("CR3GATE ok="));
+        assert!(line.find(" if=").unwrap() > line.find(" ok=").unwrap());
         assert!(line.ends_with('\n'));
     }
 

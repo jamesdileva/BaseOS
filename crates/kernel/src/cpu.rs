@@ -1433,6 +1433,19 @@ pub unsafe fn read_cr3() -> u64 {
     value
 }
 
+/// IF (interrupt-enable) flag bit in `RFLAGS` (bit 9): the bit `cli` clears
+/// and `sti` sets. Pure mask shared by the [`write_cr3`] gate and host tests.
+pub const RFLAGS_IF_BIT: u64 = 1 << 9;
+
+/// True when a `RFLAGS` image has maskable interrupts enabled (`IF=1`).
+///
+/// Pure decode only (no register access), so the host can pin the IF-bit
+/// rule while [`write_cr3`] consumes it in the guest (REVIEW #956).
+#[must_use]
+pub const fn interrupts_enabled(rflags: u64) -> bool {
+    rflags & RFLAGS_IF_BIT != 0
+}
+
 /// Load `CR3` (PML4 base) on the boot CPU (S09 #42 slice3b, board #44).
 ///
 /// Used once at bring-up after the kernel-owned shadow chain is built: the
@@ -1441,12 +1454,32 @@ pub unsafe fn read_cr3() -> u64 {
 /// Deliberately omits `options(nomem)` so the CR3 load orders against the
 /// preceding shadow-chain stores.
 ///
+/// The pre-call `IF=0` condition is **asserted, not assumed** (REVIEW #956):
+/// the gate reads `RFLAGS`, emits `CR3GATE ok=<0|1> if=<0|1>` on COM1, and
+/// if `IF` is set it re-masks (`cli`) and parks in `hlt` instead of loading
+/// CR3. A stray `sti` before a switch therefore fails loud in the QEMU trace
+/// rather than silently switching page tables under a pending interrupt.
+///
 /// # Safety
 /// Same contract as [`read_cr3`]: CPL0 guest, boot thread post-`EBS`, with
 /// interrupts masked (`cli`). `value` must be a 4 KiB-aligned physical PML4
 /// base whose complete table tree maps the executing code, stack, and all
 /// data touched before the next switch. Host tests never execute this.
 pub unsafe fn write_cr3(value: u64) {
+    let rflags: u64;
+    core::arch::asm!(
+        "pushfq; pop {0}",
+        out(reg) rflags,
+        options(nomem, nostack, preserves_flags),
+    );
+    let if_set = interrupts_enabled(rflags);
+    crate::uart::write_cr3gate_line(!if_set, if_set);
+    if if_set {
+        core::arch::asm!("cli", options(nomem, nostack));
+        loop {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
     core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
 }
 
@@ -1944,6 +1977,21 @@ mod tests {
         assert_eq!(core::mem::offset_of!(IretqFrame, rflags), 16);
         assert_eq!(core::mem::offset_of!(IretqFrame, rsp), 24);
         assert_eq!(core::mem::offset_of!(IretqFrame, ss), 32);
+    }
+
+    #[test]
+    fn interrupts_enabled_pins_rflags_if_bit() {
+        // S11 #57, REVIEW #956: the `write_cr3` gate is guest-only, so pin
+        // the pure IF-bit decode host-side. Bit 9 is IF; bit 1 is the
+        // always-1 reserved bit and must never be mistaken for IF.
+        assert_eq!(RFLAGS_IF_BIT, 1 << 9);
+        assert!(!interrupts_enabled(0));
+        assert!(!interrupts_enabled(0x2), "bit1 alone is not IF");
+        assert!(interrupts_enabled(0x202), "USER_RFLAGS has IF set");
+        assert!(interrupts_enabled(RFLAGS_IF_BIT));
+        assert!(!interrupts_enabled(!RFLAGS_IF_BIT), "only IF clear");
+        assert!(interrupts_enabled(u64::MAX));
+        assert!(!interrupts_enabled(USER_RFLAGS & !RFLAGS_IF_BIT));
     }
 
     #[test]
