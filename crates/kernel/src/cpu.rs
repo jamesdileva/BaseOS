@@ -1486,11 +1486,23 @@ pub unsafe fn write_cr3(value: u64) {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         }
     }
+    load_cr3_asm(value);
+}
+
+/// The single `mov cr3` body shared by the gated bring-up load and the raw
+/// runtime load (REVIEW #960 nit 3), so the ordering rule below cannot drift
+/// between them.
+///
+/// # Safety
+/// Caller has already enforced its own precondition (bring-up gate or runtime
+/// `IF=0` convention) and passes a valid 4 KiB-aligned PML4 base.
+#[inline]
+unsafe fn load_cr3_asm(value: u64) {
     core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
 }
 
-/// Load `CR3` without any trace or gate: the runtime address-space switch
-/// primitive (S11 slice3j, REVIEW #958).
+/// Load `CR3` without any trace: the runtime address-space switch primitive
+/// (S11 slice3j, REVIEW #958).
 ///
 /// Separate from [`write_cr3`] on purpose. The bring-up form asserts `IF=0`
 /// and emits `CR3GATE`; a per-process/per-switch load must be silent and
@@ -1499,18 +1511,34 @@ pub unsafe fn write_cr3(value: u64) {
 /// convention). Keeping the two names distinct means a future runtime switch
 /// cannot silently inherit the serial trace cost.
 ///
+/// The pre-call `IF=0` condition is **checked, not just documented** (REVIEW
+/// #960 nit 1): the guest arm reads `RFLAGS` and `debug_assert!`s that `IF` is
+/// clear. That is a no-op in release builds, but the QEMU guest is built in
+/// debug (`tools/qemu/boot-uefi.ps1`), so a stray `sti` before a switch traps
+/// there instead of silently loading page tables under a pending interrupt.
+///
 /// Deliberately omits `options(nomem)` so the load orders against the page
 /// table stores that built `value` (same ordering rule as [`write_cr3`]).
 ///
 /// # Safety
-/// Same contract as [`write_cr3`] minus the gate: CPL0 guest, post-`EBS`,
-/// with interrupts masked by the caller. `value` must be a 4 KiB-aligned
-/// physical PML4 base whose complete tree maps the executing code, stack,
-/// and all data touched before the next switch. Host tests never execute the
-/// real instruction (the `cfg(test)` arm is a no-op).
+/// Same contract as [`write_cr3`] minus the serial gate: CPL0 guest,
+/// post-`EBS`, with interrupts masked by the caller. `value` must be a 4
+/// KiB-aligned physical PML4 base whose complete tree maps the executing
+/// code, stack, and all data touched before the next switch. Host tests never
+/// execute the real instruction (the `cfg(test)` arm is a no-op).
 #[cfg(not(test))]
 pub unsafe fn write_cr3_raw(value: u64) {
-    core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+    let rflags: u64;
+    core::arch::asm!(
+        "pushfq; pop {0}",
+        out(reg) rflags,
+        options(nomem, nostack, preserves_flags),
+    );
+    debug_assert!(
+        !interrupts_enabled(rflags),
+        "write_cr3_raw called with IF=1: runtime CR3 load must run with IRQs masked"
+    );
+    load_cr3_asm(value);
 }
 
 /// Host-test stub: never executes `mov cr3` (host `cargo test` is not the
@@ -2039,6 +2067,38 @@ mod tests {
         // runtime form exists and is host-callable (the `cfg(test)` arm is a
         // no-op; the guest instruction shape is checked by the UEFI build).
         unsafe { write_cr3_raw(0x1234_5000) };
+
+        // REVIEW #960 nit 2: the host no-op call above cannot catch a guest
+        // arm that regains a trace/gate call, so pin the guest arm source-side
+        // too. Needles via `concat!` so this test cannot self-match through
+        // `include_str!` (same trick as `boot-uefi` main.rs:8356).
+        const SRC: &str = include_str!("cpu.rs");
+        let start = SRC
+            .find(concat!("pub unsafe fn write_cr3_", "raw(value: u64)"))
+            .expect("guest raw CR3 load must exist");
+        let rest = &SRC[start..];
+        let end = rest.find("\n}").expect("guest raw CR3 load must be a body");
+        let body = &rest[..end];
+        assert!(
+            !body.contains(concat!("uar", "t")),
+            "runtime CR3 load must stay silent (no COM1 trace): {body}"
+        );
+        assert!(
+            !body.contains(concat!("write_cr3", "gate_line")),
+            "runtime CR3 load must not emit the bring-up gate: {body}"
+        );
+        assert!(
+            !body.contains(concat!("hl", "t")),
+            "runtime CR3 load must never park: {body}"
+        );
+        assert!(
+            body.contains(concat!("interrupts_", "enabled")),
+            "runtime CR3 load must check IF=0 (REVIEW #960 nit 1): {body}"
+        );
+        assert!(
+            body.contains(concat!("load_cr3_", "asm")),
+            "both CR3 loads must share one `mov cr3` body: {body}"
+        );
     }
 
     #[test]

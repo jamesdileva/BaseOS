@@ -7139,3 +7139,31 @@ Format per entry (per `implementation-guide.md` §31):
   run not executed (code delta is host-visible only; bring-up call unchanged).
 - **Final:** REVIEW #958 forward risk closed. #57 (live CPL3 entry stub wired
   to dispatch) remains active; the stub now has the raw runtime load primitive.
+
+### slice 3k -- enforce and pin the silent runtime CR3 load (REVIEW #960)
+
+- **Decision:** close all three REVIEW #960 nits before the #57 stub consumes
+  `write_cr3_raw`: (1) the guest arm now reads `RFLAGS` and
+  `debug_assert!(!interrupts_enabled(rflags))` with no serial output; (2) the
+  host test pins the guest arm source (`include_str!` + `concat!` needles) so
+  it cannot regain `uart`/`write_cr3gate_line`/`hlt`; (3) extract one private
+  `load_cr3_asm` so the gated bring-up load and the raw runtime load share a
+  single `mov cr3` body.
+- **Why:** Nit 1 was a real forward risk: prose-only `IF=0` would let a future
+  stub switch page tables under a pending IRQ with no check. The QEMU guest is
+  built in **debug** (`tools/qemu/boot-uefi.ps1`), so `debug_assert!` is
+  enforced in the live trace while compiling out of release switches. Nit 2's
+  host-only no-op call could not detect a reintroduced trace, and Nit 3's
+  duplicated asm was free drift.
+- **Alternatives:** release fail-closed `cli`/`hlt` (rejected: adds a branch to
+  every switch now that the debug guest already asserts live); leave the split
+  bodies (rejected: they can drift on the ordering contract).
+- **Expected:** kernel 289/1, workspace 393/1; fmt + host clippy clean; no
+  guest behavior change (the bring-up call still uses `write_cr3`).
+- **Measured (2026-11-04, Win11):** kernel 289 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 393 passed / 1 ignored (21+73+289+4+4+2); fmt clean;
+  host clippy `-p baseos-kernel --lib --all-targets -- -D warnings` exit 0.
+  Guest QEMU run not executed this cycle (no live caller of the raw arm yet).
+- **Final:** REVIEW #960 nits 1-3 closed. #57 (live CPL3 entry stub wired to
+  dispatch) remains the next slice and now consumes a checked, silent,
+  single-body CR3 primitive.
