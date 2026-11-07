@@ -829,6 +829,10 @@ pub(crate) enum UserCodeMapError {
     /// `code_base` resolves to the same 4 KiB PTE as a stack page
     /// (REVIEW #969 condition 2).
     CodeAliasesStack,
+    /// The code PTE points at the same physical frame as a stack PTE
+    /// (REVIEW #973 finding 1). Distinct slots are not enough: one frame
+    /// simultaneously U+W (stack) and U+X (code) defeats the W^X rewrite.
+    CodeFrameAliasesStack,
     /// The code 4 KiB PTE is not present: never map a fresh frame silently
     /// (REVIEW #969 condition 5).
     CodePteNotPresent,
@@ -850,7 +854,9 @@ pub(crate) enum UserCodeMapError {
 ///    split leaf).
 /// 2. `code_base` resolves to a different 4 KiB PTE than every stack page
 ///    ("beside" is not enough: two statics can share one page, and U+X vs
-///    U+W cannot coexist).
+///    U+W cannot coexist). The code PTE must also map a different physical
+///    frame than every stack page (REVIEW #973 finding 1): distinct slots
+///    alone still allow one frame to be both U+W and U+X.
 /// 3. Only the code 4 KiB PTE is rewritten. The four stack PTEs are
 ///    captured before the store and asserted byte-identical afterwards.
 /// 4. The code PTE must already be present — no fresh frame is mapped.
@@ -911,6 +917,17 @@ pub(crate) fn map_user_code_beside_stack(
     }
     if old & PTE_PS_BIT != 0 {
         return Err(UserCodeMapError::CodePteHuge);
+    }
+    // Condition 2 (REVIEW #973 finding 1): slot distinctness is not frame
+    // distinctness. Refuse if the code frame is any stack page's frame, or a
+    // single frame would be mapped U+W (stack) and U+X (code) at once.
+    let code_frame = old & PTE_ADDR_MASK;
+    let mut k = 0usize;
+    while k < USER_STACK_PAGES {
+        if stack_pre[k] & PTE_ADDR_MASK == code_frame {
+            return Err(UserCodeMapError::CodeFrameAliasesStack);
+        }
+        k += 1;
     }
     // U+X: keep the frame + status bits, drop WRITABLE and clear NX.
     let new = (old & (PTE_ADDR_MASK | SPLIT_PRESERVED_STATUS_MASK))
@@ -2035,23 +2052,6 @@ pub(crate) unsafe fn load_gdt() {
     core::arch::asm!("ltr {sel:x}", sel = in(reg) TSS_SEL, options(nostack, preserves_flags));
 }
 
-/// Populate `#DE` (vector 0) + `#PF` (vector 14) + timer IRQ0 (vector 32)
-/// and `lidt` the table.
-///
-/// The timer gate is a present DPL0 interrupt gate (type `0xE`, same
-/// [`gate_for`] encoding as the exception gates): on delivery the CPU
-/// clears IF in hardware, which is what makes the
-/// [`crate::timer::timer_irq_rust`] `IrqGuard::enter()` proof true on
-/// entry. Still `cli` with no PIC/PIT programming this slice, so the timer
-/// gate never fires and QEMU behavior is unchanged.
-///
-/// # Safety
-/// Same guest-only contract as [`load_gdt`]: `IDT` static must outlive the
-/// CPU, gates target [`baseos_isr_div0`] / [`baseos_isr_pf`] /
-/// [`baseos_isr_timer`] in the kernel code segment (via [`gate_for`]), and
-/// `cli` is already in effect so unhandled vectors cannot fire this slice.
-/// Host builds are a no-op; e2e proves BOTH exception gates (`PF ok=1` via
-/// the live probe touch, then `EXC ok=1` via the chained `#DE`).
 /// Fill the IDT slots wired this slice: `#DE` (0), `#PF` (14) and timer
 /// IRQ0 (32), all via the DPL0 [`gate_for`] encoding. Every other slot keeps
 /// its [`IdtEntry::missing`] default, including [`super::VECTOR_SYSCALL`]
@@ -2073,6 +2073,23 @@ fn fill_idt(
     entries[VECTOR_TIMER] = gate_for(timer_handler);
 }
 
+/// Populate `#DE` (vector 0) + `#PF` (vector 14) + timer IRQ0 (vector 32)
+/// and `lidt` the table.
+///
+/// The timer gate is a present DPL0 interrupt gate (type `0xE`, same
+/// [`gate_for`] encoding as the exception gates): on delivery the CPU
+/// clears IF in hardware, which is what makes the
+/// [`crate::timer::timer_irq_rust`] `IrqGuard::enter()` proof true on
+/// entry. Still `cli` with no PIC/PIT programming this slice, so the timer
+/// gate never fires and QEMU behavior is unchanged.
+///
+/// # Safety
+/// Same guest-only contract as [`load_gdt`]: `IDT` static must outlive the
+/// CPU, gates target [`baseos_isr_div0`] / [`baseos_isr_pf`] /
+/// [`baseos_isr_timer`] in the kernel code segment (via [`gate_for`]), and
+/// `cli` is already in effect so unhandled vectors cannot fire this slice.
+/// Host builds are a no-op; e2e proves BOTH exception gates (`PF ok=1` via
+/// the live probe touch, then `EXC ok=1` via the chained `#DE`).
 #[cfg(not(test))]
 pub(crate) unsafe fn load_idt() {
     let de_handler = baseos_isr_div0 as *const () as u64;
@@ -3668,6 +3685,34 @@ mod tests {
             let idx = page_table_index(va, 0).unwrap() as usize;
             assert_eq!(pt[idx], *pre, "stack PTE {i} must be byte-identical");
         }
+    }
+
+    #[test]
+    fn map_user_code_beside_stack_refuses_code_frame_shared_with_stack() {
+        // REVIEW #973 finding 1: distinct 4 KiB slots are not enough. If the
+        // code PTE names a physical frame that a stack PTE also names, one
+        // frame is simultaneously U+W (stack) and U+X (code) — W^X broken.
+        use super::super::page_table::{page_table_index, PageFlags};
+        let stack_base = 0x4000_0000u64;
+        let code_base = 0x4000_5000u64;
+        let pd_split = 0x0030_0000u64 | 1;
+        let mut pt = [0u64; 512];
+        for i in 0..USER_STACK_PAGES {
+            let va = stack_base + (i as u64) * 4096;
+            let idx = page_table_index(va, 0).unwrap() as usize;
+            pt[idx] = (0x10_0000u64 + (i as u64) * 4096)
+                | PageFlags::PRESENT.bits()
+                | PageFlags::WRITABLE.bits()
+                | PageFlags::USER.bits()
+                | PageFlags::NO_EXEC.bits();
+        }
+        let code_idx = page_table_index(code_base, 0).unwrap() as usize;
+        // Same physical frame as stack page 1, but a different 4 KiB slot.
+        pt[code_idx] = (0x10_0000u64 + 4096) | PageFlags::PRESENT.bits();
+        assert_eq!(
+            map_user_code_beside_stack(&mut pt, pd_split, code_base, stack_base),
+            Err(UserCodeMapError::CodeFrameAliasesStack)
+        );
     }
 
     #[test]
