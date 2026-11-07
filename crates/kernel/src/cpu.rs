@@ -21,8 +21,7 @@ use super::page_table::PageFlags;
 use super::KERNEL_CODE_SEL;
 use super::{tss_desc_high, tss_desc_low, TSS_SEL, USER_CODE_SEL, USER_DATA_SEL};
 #[cfg(not(test))]
-use super::{GDT_CODE, GDT_DATA, GDT_NULL, GDT_USER_CODE, GDT_USER_DATA, VECTOR_DE, VECTOR_PF};
-#[cfg(not(test))]
+use super::{GDT_CODE, GDT_DATA, GDT_NULL, GDT_USER_CODE, GDT_USER_DATA};
 use crate::timer::VECTOR_TIMER;
 
 /// Number of GDT slots: null + kernel code/data + user code/data (S09
@@ -807,6 +806,126 @@ pub unsafe fn user_stack_install_store_flush(
     // SAFETY: post-EBS CPL0 contract + VAs sourced from the just-written
     // store set (store success implies the flush VA set holds).
     unsafe { user_stack_flush_tlb(stack_base) }
+}
+
+/// Failure modes for [`map_user_code_beside_stack`] (S11 slice3, #57;
+/// REVIEW #969 conditions 1-5). Every variant is a hard refusal — the guest
+/// caller fails loud rather than mapping unverified CPL3 code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserCodeMapError {
+    /// PD entry is not present: the stack 2 MiB leaf was never installed.
+    PdLeafNotPresent,
+    /// PD entry still has `PS=1`: the 2 MiB leaf was never split. Refuse to
+    /// re-split (REVIEW #969 condition 3); the code page must land in the
+    /// existing post-#37 PT.
+    PdLeafNotSplit,
+    /// `code_base` is not in the same 2 MiB region as `stack_base`
+    /// (REVIEW #969 condition 1).
+    NotSameSplitLeaf,
+    /// `code_base` is not 4 KiB-aligned (or has no level-0 index).
+    MisalignedCodeVa,
+    /// The stack span refuses (overflow or crosses a 2 MiB boundary).
+    StackSpanRefused,
+    /// `code_base` resolves to the same 4 KiB PTE as a stack page
+    /// (REVIEW #969 condition 2).
+    CodeAliasesStack,
+    /// The code 4 KiB PTE is not present: never map a fresh frame silently
+    /// (REVIEW #969 condition 5).
+    CodePteNotPresent,
+    /// The code PTE carries `PS` (reserved in a PT) — refuse instead of
+    /// treating it as a 4 KiB leaf.
+    CodePteHuge,
+    /// A stack PTE changed while only the code PTE was rewritten
+    /// (REVIEW #969 condition 4).
+    StackPteMutated,
+}
+
+/// Map the `USER_CODE` page beside `USER_STACK` in the already-split 2 MiB
+/// leaf (S11 slice3, #57; REVIEW #969 conditions 1-5).
+///
+/// Preconditions enforced here (all fail closed):
+/// 1. `code_base` and `stack_base` share one 2 MiB region, and the PD entry
+///    is already `PS=0` — the post-#37 split. `PS=1` refuses; this function
+///    never re-splits (`split_2m_leaf_fill` returns `None` on an already
+///    split leaf).
+/// 2. `code_base` resolves to a different 4 KiB PTE than every stack page
+///    ("beside" is not enough: two statics can share one page, and U+X vs
+///    U+W cannot coexist).
+/// 3. Only the code 4 KiB PTE is rewritten. The four stack PTEs are
+///    captured before the store and asserted byte-identical afterwards.
+/// 4. The code PTE must already be present — no fresh frame is mapped.
+///
+/// The code page is made U+X: `PRESENT|USER`, `WRITABLE` cleared, `NX`
+/// cleared, with the existing physical frame and the split's preserved
+/// caching/global/A-D status bits retained. Returns the new code PTE. No TLB
+/// flush here; the guest caller `invlpg`s `code_base` (and fails loud on
+/// `Err`).
+#[allow(dead_code)]
+pub(crate) fn map_user_code_beside_stack(
+    pt: &mut [u64; 512],
+    pd_entry: u64,
+    code_base: u64,
+    stack_base: u64,
+) -> Result<u64, UserCodeMapError> {
+    use super::page_table::{
+        page_table_index, PTE_ADDR_MASK, PTE_PS_BIT, SPLIT_PRESERVED_STATUS_MASK,
+    };
+    if pd_entry & 1 == 0 {
+        return Err(UserCodeMapError::PdLeafNotPresent);
+    }
+    if pd_entry & PTE_PS_BIT != 0 {
+        return Err(UserCodeMapError::PdLeafNotSplit);
+    }
+    if (code_base >> 21) != (stack_base >> 21) {
+        return Err(UserCodeMapError::NotSameSplitLeaf);
+    }
+    if code_base & super::page_table::PAGE_OFFSET_MASK != 0 {
+        return Err(UserCodeMapError::MisalignedCodeVa);
+    }
+    let Some(stack_vas) = user_stack_single_pt_vas(stack_base) else {
+        return Err(UserCodeMapError::StackSpanRefused);
+    };
+    let Some(code_slot) = page_table_index(code_base, 0) else {
+        return Err(UserCodeMapError::MisalignedCodeVa);
+    };
+    let code_idx = code_slot as usize;
+    // Condition 2 + 3: distinct slots, and capture the stack PTEs first.
+    let mut stack_idx = [0usize; USER_STACK_PAGES];
+    let mut stack_pre = [0u64; USER_STACK_PAGES];
+    let mut i = 0usize;
+    while i < USER_STACK_PAGES {
+        let Some(slot) = page_table_index(stack_vas[i], 0) else {
+            return Err(UserCodeMapError::StackSpanRefused);
+        };
+        let idx = slot as usize;
+        if idx == code_idx {
+            return Err(UserCodeMapError::CodeAliasesStack);
+        }
+        stack_idx[i] = idx;
+        stack_pre[i] = pt[idx];
+        i += 1;
+    }
+    let old = pt[code_idx];
+    if old & 1 == 0 {
+        return Err(UserCodeMapError::CodePteNotPresent);
+    }
+    if old & PTE_PS_BIT != 0 {
+        return Err(UserCodeMapError::CodePteHuge);
+    }
+    // U+X: keep the frame + status bits, drop WRITABLE and clear NX.
+    let new = (old & (PTE_ADDR_MASK | SPLIT_PRESERVED_STATUS_MASK))
+        | PageFlags::PRESENT.bits()
+        | PageFlags::USER.bits();
+    pt[code_idx] = new;
+    // Condition 4: the stack PTEs must be byte-identical after the rewrite.
+    let mut j = 0usize;
+    while j < USER_STACK_PAGES {
+        if pt[stack_idx[j]] != stack_pre[j] {
+            return Err(UserCodeMapError::StackPteMutated);
+        }
+        j += 1;
+    }
+    Ok(new)
 }
 
 /// TLB flush VA set (S09 slice2ag/2ah, #30 remainder, REVIEW #685 residual c,
@@ -1933,14 +2052,38 @@ pub(crate) unsafe fn load_gdt() {
 /// `cli` is already in effect so unhandled vectors cannot fire this slice.
 /// Host builds are a no-op; e2e proves BOTH exception gates (`PF ok=1` via
 /// the live probe touch, then `EXC ok=1` via the chained `#DE`).
+/// Fill the IDT slots wired this slice: `#DE` (0), `#PF` (14) and timer
+/// IRQ0 (32), all via the DPL0 [`gate_for`] encoding. Every other slot keeps
+/// its [`IdtEntry::missing`] default, including [`super::VECTOR_SYSCALL`]
+/// (`0x80`) until the live CPL3 entry slice wires it explicitly.
+///
+/// Extracted from [`load_idt`] so the host can pin the *real* fill routine
+/// rather than asserting on a fresh [`IdtEntry::missing`] value (REVIEW #969
+/// nit: the old `stays_unwired` test proved nothing about the table). Host
+/// tests build an `entries` array, call this with dummy handler addresses,
+/// and assert both the wired gates and that `0x80` is still absent.
+fn fill_idt(
+    entries: &mut [IdtEntry; IDT_VECTORS],
+    de_handler: u64,
+    pf_handler: u64,
+    timer_handler: u64,
+) {
+    entries[super::VECTOR_DE] = gate_for(de_handler);
+    entries[super::VECTOR_PF] = gate_for(pf_handler);
+    entries[VECTOR_TIMER] = gate_for(timer_handler);
+}
+
 #[cfg(not(test))]
 pub(crate) unsafe fn load_idt() {
     let de_handler = baseos_isr_div0 as *const () as u64;
-    (*core::ptr::addr_of_mut!(IDT)).entries[VECTOR_DE] = gate_for(de_handler);
     let pf_handler = baseos_isr_pf as *const () as u64;
-    (*core::ptr::addr_of_mut!(IDT)).entries[VECTOR_PF] = gate_for(pf_handler);
     let timer_handler = baseos_isr_timer as *const () as u64;
-    (*core::ptr::addr_of_mut!(IDT)).entries[VECTOR_TIMER] = gate_for(timer_handler);
+    fill_idt(
+        &mut (*core::ptr::addr_of_mut!(IDT)).entries,
+        de_handler,
+        pf_handler,
+        timer_handler,
+    );
     let ptr = DescriptorTablePointer {
         limit: (core::mem::size_of::<Idt>() - 1) as u16,
         base: core::ptr::addr_of!(IDT) as u64,
@@ -3461,14 +3604,120 @@ mod tests {
     }
 
     #[test]
-    fn syscall_vector_is_covered_and_stays_unwired() {
-        // Coverage gate: the table spans `VECTOR_SYSCALL`; the entry is still
-        // `missing` because `load_idt` writes only DE/PF/timer this slice, so
-        // an accidental `int 0x80` cannot reach an unverified CPL3 path.
+    fn fill_idt_wires_de_pf_timer_and_leaves_syscall_missing() {
+        // REVIEW #969 nit: exercise the REAL fill routine `load_idt` uses,
+        // not a fresh `IdtEntry::missing()` value. This proves the table the
+        // guest loads has DE/PF/timer present and `0x80` still absent, so an
+        // accidental CPL3 `int 0x80` cannot reach an unverified entry path
+        // before the same-commit e2e slice wires it.
+        let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
+        let (de, pf, timer) = (0x1111u64, 0x2222u64, 0x3333u64);
+        fill_idt(&mut entries, de, pf, timer);
+        for (vector, handler) in [
+            (super::super::VECTOR_DE, de),
+            (super::super::VECTOR_PF, pf),
+            (VECTOR_TIMER, timer),
+        ] {
+            assert_eq!(entries[vector].handler_offset(), handler);
+            assert_eq!(entries[vector].type_attr, 0x8E, "wired gate is DPL0");
+        }
         assert_eq!(super::super::VECTOR_SYSCALL, 0x80);
         assert!(core::hint::black_box(super::super::VECTOR_SYSCALL) < IDT_VECTORS);
-        let missing = super::super::IdtEntry::missing();
-        assert_eq!(missing.type_attr & 0x80, 0, "unwired slot must be absent");
+        assert_eq!(
+            entries[super::super::VECTOR_SYSCALL].type_attr & 0x80,
+            0,
+            "0x80 must stay absent until the live entry slice"
+        );
+    }
+
+    #[test]
+    fn map_user_code_beside_stack_rewrites_only_the_code_pte() {
+        use super::super::page_table::{page_table_index, PageFlags, PTE_ADDR_MASK};
+        let stack_base = 0x4000_0000u64;
+        let code_base = 0x4000_5000u64;
+        let pd_entry = 0x0030_0000u64 | 1; // present, PS=0 (already split)
+        let mut pt = [0u64; 512];
+        let mut stack_pre = [0u64; USER_STACK_PAGES];
+        for (i, pre) in stack_pre.iter_mut().enumerate() {
+            let va = stack_base + (i as u64) * 4096;
+            let idx = page_table_index(va, 0).unwrap() as usize;
+            let pte = (0x10_0000u64 + (i as u64) * 4096)
+                | PageFlags::PRESENT.bits()
+                | PageFlags::WRITABLE.bits()
+                | PageFlags::USER.bits()
+                | PageFlags::NO_EXEC.bits();
+            pt[idx] = pte;
+            *pre = pte;
+        }
+        let code_idx = page_table_index(code_base, 0).unwrap() as usize;
+        // Supervisor RW code PTE with A+D status bits set.
+        let code_old = 0x20_0000u64 | 1 | (1 << 1) | (1 << 5) | (1 << 6);
+        pt[code_idx] = code_old;
+
+        let new = map_user_code_beside_stack(&mut pt, pd_entry, code_base, stack_base)
+            .expect("same split leaf + distinct page must map");
+        assert_eq!(new & PTE_ADDR_MASK, 0x20_0000, "frame preserved");
+        assert_eq!(new & 1, 1, "present");
+        assert_eq!(new & (1 << 1), 0, "code is not writable");
+        assert_eq!(new & (1 << 2), 1 << 2, "code is user");
+        assert_eq!(new & PageFlags::NO_EXEC.bits(), 0, "code is executable");
+        assert_eq!(new & ((1 << 5) | (1 << 6)), (1 << 5) | (1 << 6), "A/D kept");
+        assert_eq!(pt[code_idx], new);
+        for (i, pre) in stack_pre.iter().enumerate() {
+            let va = stack_base + (i as u64) * 4096;
+            let idx = page_table_index(va, 0).unwrap() as usize;
+            assert_eq!(pt[idx], *pre, "stack PTE {i} must be byte-identical");
+        }
+    }
+
+    #[test]
+    fn map_user_code_beside_stack_refuses_every_unsafe_shape() {
+        use super::super::page_table::{page_table_index, PTE_PS_BIT};
+        let stack_base = 0x4000_0000u64;
+        let good_code = 0x4000_5000u64;
+        let pd_split = 0x0030_0000u64 | 1;
+        let code_idx = page_table_index(good_code, 0).unwrap() as usize;
+        let fresh = || {
+            let mut pt = [0u64; 512];
+            pt[code_idx] = 0x20_0000u64 | 1;
+            pt
+        };
+        // Condition 1: PS=1 (not split) refuses; not-present PD refuses;
+        // different 2 MiB region refuses.
+        assert_eq!(
+            map_user_code_beside_stack(&mut fresh(), pd_split | PTE_PS_BIT, good_code, stack_base),
+            Err(UserCodeMapError::PdLeafNotSplit)
+        );
+        assert_eq!(
+            map_user_code_beside_stack(&mut fresh(), 0, good_code, stack_base),
+            Err(UserCodeMapError::PdLeafNotPresent)
+        );
+        assert_eq!(
+            map_user_code_beside_stack(&mut fresh(), pd_split, 0x4020_0000, stack_base),
+            Err(UserCodeMapError::NotSameSplitLeaf)
+        );
+        assert_eq!(
+            map_user_code_beside_stack(&mut fresh(), pd_split, good_code + 1, stack_base),
+            Err(UserCodeMapError::MisalignedCodeVa)
+        );
+        // Condition 2: code sharing a stack page refuses.
+        assert_eq!(
+            map_user_code_beside_stack(&mut fresh(), pd_split, stack_base, stack_base),
+            Err(UserCodeMapError::CodeAliasesStack)
+        );
+        // Condition 5: absent code PTE refuses rather than mapping a frame.
+        let mut absent = [0u64; 512];
+        assert_eq!(
+            map_user_code_beside_stack(&mut absent, pd_split, good_code, stack_base),
+            Err(UserCodeMapError::CodePteNotPresent)
+        );
+        // Reserved PS on a PT entry refuses (would be a huge-page leaf).
+        let mut huge = fresh();
+        huge[code_idx] |= PTE_PS_BIT;
+        assert_eq!(
+            map_user_code_beside_stack(&mut huge, pd_split, good_code, stack_base),
+            Err(UserCodeMapError::CodePteHuge)
+        );
     }
 
     #[test]
