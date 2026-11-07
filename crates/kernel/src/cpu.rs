@@ -1223,11 +1223,23 @@ impl IdtEntry {
     /// compiler-enforced, not convention — `lib.rs` tests reach encoding
     /// via `gate_for`).
     const fn from_handler(handler: u64, selector: u16) -> Self {
+        Self::with_type_attr(handler, selector, 0x8E)
+    }
+
+    /// DPL3 present interrupt gate: identical encoding except the
+    /// descriptor privilege level, so a CPL3 `int n` is allowed through
+    /// instead of raising `#GP` (S11 slice3 #57).
+    #[allow(dead_code)]
+    const fn from_handler_dpl3(handler: u64, selector: u16) -> Self {
+        Self::with_type_attr(handler, selector, 0xEE)
+    }
+
+    const fn with_type_attr(handler: u64, selector: u16, type_attr: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector,
             ist: 0,
-            type_attr: 0x8E,
+            type_attr,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             reserved: 0,
@@ -1271,6 +1283,22 @@ static mut IDT: Idt = Idt {
 /// Pure encoding — no hardware touched; [`load_idt`] consumes the result.
 pub(crate) const fn gate_for(handler: u64) -> IdtEntry {
     IdtEntry::from_handler(handler, KERNEL_CODE_SEL)
+}
+
+/// Build a present **DPL3** interrupt gate for `handler` in the kernel code
+/// segment (S11 slice3 #57).
+///
+/// A software `int 0x80` from CPL3 checks the gate's DPL: only a DPL3 gate
+/// is permitted (a DPL0 exception-style gate would raise `#GP`). The stub
+/// still runs at CPL0 because the selector [`KERNEL_CODE_SEL`] has DPL0 and
+/// the gate type is an interrupt gate, so the CPU clears IF on entry.
+///
+/// Pure encoding, host-pinned by tests. The live wiring (entry stub +
+/// `USER_CODE`) stays gated until the same-commit e2e slice, so landing this
+/// constructor cannot make unverified CPL3 code executable (REVIEW #967).
+#[allow(dead_code)]
+pub(crate) const fn syscall_gate_for(handler: u64) -> IdtEntry {
+    IdtEntry::from_handler_dpl3(handler, KERNEL_CODE_SEL)
 }
 
 /// Check the live-`#PF` probe-guard contract without touching hardware:
@@ -1815,15 +1843,20 @@ extern "C" {
     fn baseos_isr_timer();
 }
 
-/// Number of IDT vectors the guest table covers (S07 slice13).
+/// Number of IDT vectors the guest table covers (S07 slice13, extended by
+/// S11 slice3 #57).
 ///
-/// 32 exception vectors (0..=31) plus the timer IRQ0 vector 32
-/// ([`crate::timer::VECTOR_TIMER`]). The timer gate is wired but never
-/// fires this slice (guest keeps `cli`, no PIC/PIT programming yet), so
-/// QEMU behavior is unchanged. Un-gated (all builds) so host tests pin the
-/// coverage without instantiating the guest-only table. Single-sourced off
-/// [`super::EXCEPTION_VECTORS`] (32 exception vectors + timer vector 32).
-const IDT_VECTORS: usize = super::EXCEPTION_VECTORS + 1;
+/// Must span the 32 exception vectors (0..=31), the timer IRQ0 vector 32
+/// ([`crate::timer::VECTOR_TIMER`]) and the software syscall vector
+/// [`super::VECTOR_SYSCALL`] (0x80), so the table ends at `0x81`. Sizing the
+/// whole span (rather than only the wired vectors) is what lets the live
+/// entry slice wire `0x80` without touching table layout again; unwired
+/// slots stay [`IdtEntry::missing`] and `#GP` if hit, so boot behavior is
+/// unchanged. Un-gated (all builds) so host tests pin coverage without
+/// instantiating the guest-only table.
+const IDT_VECTORS: usize = super::VECTOR_SYSCALL + 1;
+const _: () = assert!(IDT_VECTORS > super::EXCEPTION_VECTORS);
+const _: () = assert!(IDT_VECTORS > crate::timer::VECTOR_TIMER);
 
 /// Load the S02 GDT, wire the TSS descriptor + ring-0 stack top, load `TR`,
 /// and reload visible segment registers + CS.
@@ -3405,6 +3438,40 @@ mod tests {
     }
 
     #[test]
+    fn syscall_gate_is_dpl3_present_interrupt_gate_in_kernel_segment() {
+        // S11 slice3 #57: a CPL3 `int 0x80` only passes the IDT when the
+        // gate DPL is 3 (`0xEE`). The handler still runs at CPL0 because the
+        // selector is the DPL0 kernel code segment and the gate is an
+        // interrupt gate (IF cleared on entry). Host-pinned encoding only:
+        // `load_idt` does not wire this gate until the e2e slice.
+        let handler = 0x0000_0000_FEED_FACE_u64;
+        let e = syscall_gate_for(handler);
+        assert_eq!(e.handler_offset(), handler);
+        let (selector, type_attr, ist, reserved) = (e.selector, e.type_attr, e.ist, e.reserved);
+        assert_eq!(selector, KERNEL_CODE_SEL);
+        assert_eq!(selector, 0x08, "handler selector must be ring 0");
+        assert_eq!(type_attr, 0xEE, "present interrupt gate DPL3");
+        assert_eq!(type_attr & 0x0F, 0x0E, "gate type must be 0xE");
+        assert_eq!(type_attr >> 5 & 0b11, 3, "DPL must be 3 for CPL3 int");
+        assert_eq!(ist, 0);
+        assert_eq!(reserved, 0);
+        // Exception gates keep DPL0: a DPL3 syscall gate must not leak the
+        // wider privilege to `#DE`/`#PF` (they are not software vectors).
+        assert_eq!(gate_for(handler).type_attr, 0x8E);
+    }
+
+    #[test]
+    fn syscall_vector_is_covered_and_stays_unwired() {
+        // Coverage gate: the table spans `VECTOR_SYSCALL`; the entry is still
+        // `missing` because `load_idt` writes only DE/PF/timer this slice, so
+        // an accidental `int 0x80` cannot reach an unverified CPL3 path.
+        assert_eq!(super::super::VECTOR_SYSCALL, 0x80);
+        assert!(core::hint::black_box(super::super::VECTOR_SYSCALL) < IDT_VECTORS);
+        let missing = super::super::IdtEntry::missing();
+        assert_eq!(missing.type_attr & 0x80, 0, "unwired slot must be absent");
+    }
+
+    #[test]
     fn timer_gate_uses_interrupt_gate_covering_vector_32() {
         // S07 slice13: the wiring slice wires VECTOR_TIMER through the same
         // `gate_for` path as the exception gates — a present DPL0 interrupt
@@ -3413,7 +3480,7 @@ mod tests {
         // vector. Still `cli` + no PIC/PIT this slice, so QEMU is unchanged.
         use super::super::timer::VECTOR_TIMER;
         assert_eq!(VECTOR_TIMER, 32);
-        assert_eq!(IDT_VECTORS, 33);
+        assert_eq!(IDT_VECTORS, 0x81, "table must span the 0x80 syscall vector");
         // `black_box` keeps the coverage assert runtime (not
         // const-evaluable) so `clippy -D warnings`
         // (`assertions_on_constants`) stays clean — same pattern as the

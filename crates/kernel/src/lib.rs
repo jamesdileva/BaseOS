@@ -160,6 +160,12 @@ const VECTOR_DE: usize = 0;
 /// this slice only pins the error-code contract host-side (guest IDT still
 /// `#DE`-only, so QEMU behavior is unchanged).
 pub const VECTOR_PF: usize = 14;
+/// Software-invoked syscall vector (`int 0x80`, S11 slice3 #57). Unlike
+/// `#PF`, this gate MUST be present with DPL3 (`0xEE`) so a CPL3 `int 0x80`
+/// is allowed through the IDT; a DPL0 gate would `#GP` instead. The table is
+/// sized to cover it (`cpu::IDT_VECTORS == VECTOR_SYSCALL + 1`), but the
+/// entry stub / user-code mapping stay gated until the live e2e slice.
+pub const VECTOR_SYSCALL: usize = 0x80;
 /// Live-`#PF` probe address for the S04 `#168n6` slice: a canonical low-half
 /// address far above any firmware-mapped RAM (`0x0000_5000_0000_0000` =
 /// 80 TiB) so a volatile read deterministically faults not-present
