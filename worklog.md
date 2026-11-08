@@ -7167,3 +7167,44 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** REVIEW #960 nits 1-3 closed. #57 (live CPL3 entry stub wired to
   dispatch) remains the next slice and now consumes a checked, silent,
   single-body CR3 primitive.
+
+### slice 3o -- bind code-page PT provenance to one live-root walk (#59, REVIEW #973 finding 2)
+
+- **Decision:** add `cpu::bind_user_code_pd_entry(root: &KernelRoot,
+  code_base, stack_base, pt_phys, lookup)` returning the PD entry that
+  governs `code_base` in the live root, plus `UserCodeProvenanceError`
+  (`RootWalk`, `PdLeafNotPresent`, `PdLeafNotSplit`,
+  `CodeProvenanceMismatch`). The helper walks `PML4 -> PDPT -> PD` exactly
+  once, derives the PT frame base from that PD entry, and refuses unless the
+  caller's `pt_phys` (the frame it resolved the mutable table from) equals
+  it. It also refuses when `code_base`/`stack_base` are not in the same
+  2 MiB leaf. Callers must pass THIS `pd_entry` to
+  `map_user_code_beside_stack` alongside the PT resolved from the same
+  `pt_phys`, so the two arguments can no longer come from different roots.
+- **Why:** REVIEW #973 finding 2: `map_user_code_beside_stack` takes
+  `pd_entry` and `pt` independently, so "same split leaf" was caller-trusted.
+  A mismatched pair would let the U+X rewrite land in a PT the live PD entry
+  does not describe. The one-walk binding makes the pair structural at the
+  only place it is consumed.
+- **Alternatives:** derive `pd_entry` and `pt` both from one walk and return
+  the pair (rejected: no observable disagreement path to pin; the caller
+  would still resolve a table independently); compare only the VA 2 MiB
+  region (rejected: catches different leaves, not a PD entry from a
+  different root); take raw `root_base: u64` (rejected: `&KernelRoot` keeps
+  the single-root type invariant at the signature).
+- **Expected:** kernel 296/0/1; workspace 400/0/1 (21+73+296+4+4+2); fmt
+  clean; host clippy `-p baseos-kernel --lib --all-targets -- -D warnings`
+  clean; guest clippy `-p baseos-boot-uefi --target x86_64-unknown-uefi`
+  clean; no guest behavior change (helper uncalled until the #57 e2e slice).
+- **Measured (2026-11-07, Win11):** kernel 296 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 400 passed / 1 ignored (21+73+296+4+4+2);
+  `cargo fmt --all -- --check` clean; host + guest clippy clean. Added
+  `bind_user_code_pd_entry_pins_one_walk_of_the_live_root` (agree + three
+  disagree/refusal shapes) and
+  `bind_then_map_user_code_beside_stack_uses_live_root_frames` (bound
+  `pd_entry` feeds the mapper and only the code PTE changes). Guest QEMU not
+  re-run: no live caller yet.
+- **Final:** REVIEW #973 finding 2 closed host-side; #59 moves to done.
+  #57 still needs the same-commit e2e (USER_CODE static + helper + invlpg +
+  IDT 0x80 gate/stub -> `syscall::enter` -> supervisor-fetch fault + script
+  gate).

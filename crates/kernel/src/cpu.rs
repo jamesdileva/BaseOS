@@ -945,6 +945,96 @@ pub(crate) fn map_user_code_beside_stack(
     Ok(new)
 }
 
+/// Failure modes for [`bind_user_code_pd_entry`] (S11 #59, REVIEW #973
+/// finding 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserCodeProvenanceError {
+    /// The live-root walk refused before reaching the code page's PD entry
+    /// (misaligned root, next-table lookup miss, cleared `PRESENT`, `PS`
+    /// leaf at an upper level, non-canonical VA, invalid level).
+    RootWalk(super::page_table::WalkerError),
+    /// The code page's PD entry is not present: there is no split leaf.
+    PdLeafNotPresent,
+    /// The code page's PD entry still maps a 2 MiB leaf (`PS=1`); the
+    /// provenance helper never re-splits (REVIEW #969 condition 3).
+    PdLeafNotSplit,
+    /// The caller's PT frame base disagrees with the frame the live PD entry
+    /// names, or the two VAs are not in the same 2 MiB leaf. `pd_entry` and
+    /// `pt` were not derived from one walk of the live root.
+    CodeProvenanceMismatch,
+}
+
+/// Bind a code-page PT frame to the PD entry that governs it in the live
+/// kernel root (S11 #59, REVIEW #973 finding 2).
+///
+/// [`map_user_code_beside_stack`] takes `pd_entry` and the PT table as
+/// independent arguments, so "this PD entry describes this PT" is caller
+/// trust: a caller could pass the split-leaf PD entry from root A with a PT
+/// table resolved from root B and the `PS=0` check would still pass. This
+/// helper removes that trust. It walks `root` **once** (`PML4 -> PDPT -> PD`)
+/// for `code_base`, derives the PT physical base that PD entry names, and
+/// refuses unless the caller's `pt_phys` — the frame it resolved the mutable
+/// PT table from — is exactly that base (`CodeProvenanceMismatch`). It also
+/// requires `stack_base` to share the same 2 MiB leaf, so the two VAs the
+/// mapper receives are governed by one PD entry.
+///
+/// The returned `pd_entry` is the only value a caller may pass on to
+/// [`map_user_code_beside_stack`], together with the PT it resolved from the
+/// same `pt_phys`. `pt_phys` must be the physical base the caller fed to its
+/// table resolver (`phys_to_table_ptr_mut` in the guest), not a value derived
+/// from a second walk.
+///
+/// Fail closed: every refusal returns before any table is touched, so the
+/// caller cannot mutate a PT on a mismatched binding.
+#[allow(dead_code)]
+pub(crate) fn bind_user_code_pd_entry<'a, F>(
+    root: &super::page_table::KernelRoot,
+    code_base: u64,
+    stack_base: u64,
+    pt_phys: u64,
+    lookup: F,
+) -> Result<u64, UserCodeProvenanceError>
+where
+    F: Fn(u64) -> Option<&'a [u64; 512]>,
+{
+    use super::page_table::{
+        page_table_index, pte_decoded_phys, walk_step, WalkerError, PAGE_OFFSET_MASK,
+        PTE_ADDR_MASK, PTE_PS_BIT,
+    };
+    let missing = || UserCodeProvenanceError::RootWalk(WalkerError::MissingTable);
+    let root_base = root.root();
+    if root_base & PAGE_OFFSET_MASK != 0 {
+        return Err(UserCodeProvenanceError::RootWalk(
+            WalkerError::MisalignedPhys,
+        ));
+    }
+    let pml4 = lookup(root_base).ok_or_else(missing)?;
+    let pdpt_base = walk_step(pml4, code_base, 3).map_err(UserCodeProvenanceError::RootWalk)?;
+    let pdpt = lookup(pdpt_base).ok_or_else(missing)?;
+    let pd_base = walk_step(pdpt, code_base, 2).map_err(UserCodeProvenanceError::RootWalk)?;
+    let pd = lookup(pd_base).ok_or_else(missing)?;
+    let Some(pd_idx) = page_table_index(code_base, 1) else {
+        return Err(UserCodeProvenanceError::RootWalk(WalkerError::InvalidLevel));
+    };
+    let pd_entry = pd[pd_idx as usize];
+    if pd_entry & 1 == 0 {
+        return Err(UserCodeProvenanceError::PdLeafNotPresent);
+    }
+    if pd_entry & PTE_PS_BIT != 0 {
+        return Err(UserCodeProvenanceError::PdLeafNotSplit);
+    }
+    // Same split leaf: the mapper's store pair must share one PD entry.
+    if (code_base >> 21) != (stack_base >> 21) {
+        return Err(UserCodeProvenanceError::CodeProvenanceMismatch);
+    }
+    // The caller's PT frame must be exactly the frame this PD entry names.
+    let derived_pt = pte_decoded_phys(pd_entry);
+    if pt_phys & PAGE_OFFSET_MASK != 0 || pt_phys & !PTE_ADDR_MASK != 0 || pt_phys != derived_pt {
+        return Err(UserCodeProvenanceError::CodeProvenanceMismatch);
+    }
+    Ok(pd_entry)
+}
+
 /// TLB flush VA set (S09 slice2ag/2ah, #30 remainder, REVIEW #685 residual c,
 /// REVIEW #686 residuals 1-3): the exact per-page VAs the guest `invlpg`
 /// loop must flush after the bound install+store writes one PT. Thin wrapper
@@ -3763,6 +3853,144 @@ mod tests {
             map_user_code_beside_stack(&mut huge, pd_split, good_code, stack_base),
             Err(UserCodeMapError::CodePteHuge)
         );
+    }
+
+    #[test]
+    fn bind_user_code_pd_entry_pins_one_walk_of_the_live_root() {
+        // S11 #59 (REVIEW #973 finding 2): `pd_entry` and the PT table must
+        // come from one walk of the live root. The agree path returns the
+        // exact PD entry; every disagreeing input refuses before any store.
+        use super::super::page_table::{page_table_index, KernelRoot, PTE_PS_BIT};
+        let code_base = 0x4000_5000u64;
+        let stack_base = 0x4000_0000u64;
+        let other_leaf = 0x4020_0000u64;
+        let (root_base, pdpt_base, pd_base, pt_base) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
+        fn lk<'a>(
+            root_base: u64,
+            pdpt_base: u64,
+            pd_base: u64,
+            pml4: &'a [u64; 512],
+            pdpt: &'a [u64; 512],
+            pd: &'a [u64; 512],
+        ) -> impl Fn(u64) -> Option<&'a [u64; 512]> {
+            move |base| match base {
+                b if b == root_base => Some(pml4),
+                b if b == pdpt_base => Some(pdpt),
+                b if b == pd_base => Some(pd),
+                _ => None,
+            }
+        }
+        let mut pml4 = [0u64; 512];
+        let mut pdpt = [0u64; 512];
+        let mut pd = [0u64; 512];
+        pml4[page_table_index(code_base, 3).unwrap() as usize] = pdpt_base | 1;
+        pdpt[page_table_index(code_base, 2).unwrap() as usize] = pd_base | 1;
+        let pd_idx = page_table_index(code_base, 1).unwrap() as usize;
+        pd[pd_idx] = pt_base | 1;
+        let root = KernelRoot::new(root_base);
+        let lookup = lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd);
+        // Agree: the caller resolved the PT from the live PD's own frame.
+        assert_eq!(
+            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, &lookup),
+            Ok(pt_base | 1)
+        );
+        // Disagree: same live PD entry, different PT frame claim.
+        assert_eq!(
+            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base + 0x1000, &lookup),
+            Err(UserCodeProvenanceError::CodeProvenanceMismatch)
+        );
+        // Disagree: stack VA in a different 2 MiB leaf.
+        assert_eq!(
+            bind_user_code_pd_entry(&root, code_base, other_leaf, pt_base, &lookup),
+            Err(UserCodeProvenanceError::CodeProvenanceMismatch)
+        );
+        // Fail closed on a missing / unsplit PD leaf.
+        drop(lookup);
+        pd[pd_idx] = 0;
+        assert_eq!(
+            bind_user_code_pd_entry(
+                &root,
+                code_base,
+                stack_base,
+                pt_base,
+                lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd)
+            ),
+            Err(UserCodeProvenanceError::PdLeafNotPresent)
+        );
+        pd[pd_idx] = pt_base | 1 | PTE_PS_BIT;
+        assert_eq!(
+            bind_user_code_pd_entry(
+                &root,
+                code_base,
+                stack_base,
+                pt_base,
+                lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd)
+            ),
+            Err(UserCodeProvenanceError::PdLeafNotSplit)
+        );
+        // Fail closed when an upper table is unreachable.
+        assert_eq!(
+            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, |_| None),
+            Err(UserCodeProvenanceError::RootWalk(
+                super::super::page_table::WalkerError::MissingTable
+            ))
+        );
+    }
+
+    #[test]
+    fn bind_then_map_user_code_beside_stack_uses_live_root_frames() {
+        // S11 #59 integration: the PD entry derived from the live root is
+        // passed with the PT resolved from the same frame, and the existing
+        // mapper then rewrites only the code PTE.
+        use super::super::page_table::{page_table_index, KernelRoot, PageFlags, PTE_ADDR_MASK};
+        let code_base = 0x4000_5000u64;
+        let stack_base = 0x4000_0000u64;
+        let (root_base, pdpt_base, pd_base, pt_base) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
+        let mut pml4 = [0u64; 512];
+        let mut pdpt = [0u64; 512];
+        let mut pd = [0u64; 512];
+        pml4[page_table_index(code_base, 3).unwrap() as usize] = pdpt_base | 1;
+        pdpt[page_table_index(code_base, 2).unwrap() as usize] = pd_base | 1;
+        pd[page_table_index(code_base, 1).unwrap() as usize] = pt_base | 1;
+        let root = KernelRoot::new(root_base);
+        let mut pt = [0u64; 512];
+        let mut stack_pre = [0u64; USER_STACK_PAGES];
+        for (i, pre) in stack_pre.iter_mut().enumerate() {
+            let va = stack_base + (i as u64) * 4096;
+            let idx = page_table_index(va, 0).unwrap() as usize;
+            let pte = (0x10_0000u64 + (i as u64) * 4096)
+                | PageFlags::PRESENT.bits()
+                | PageFlags::WRITABLE.bits()
+                | PageFlags::USER.bits()
+                | PageFlags::NO_EXEC.bits();
+            pt[idx] = pte;
+            *pre = pte;
+        }
+        let code_idx = page_table_index(code_base, 0).unwrap() as usize;
+        pt[code_idx] = 0x20_0000u64 | 1;
+        let pd_entry = {
+            let lookup = |base: u64| -> Option<&[u64; 512]> {
+                match base {
+                    b if b == root_base => Some(&pml4),
+                    b if b == pdpt_base => Some(&pdpt),
+                    b if b == pd_base => Some(&pd),
+                    _ => None,
+                }
+            };
+            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, lookup)
+                .expect("live-root binding must agree")
+        };
+        let new = map_user_code_beside_stack(&mut pt, pd_entry, code_base, stack_base)
+            .expect("bound PD entry + PT must map");
+        assert_eq!(new & PTE_ADDR_MASK, 0x20_0000);
+        assert_eq!(new & (1 << 1), 0, "code is not writable");
+        assert_eq!(new & (1 << 2), 1 << 2, "code is user");
+        assert_eq!(pt[code_idx], new);
+        for (i, pre) in stack_pre.iter().enumerate() {
+            let va = stack_base + (i as u64) * 4096;
+            let idx = page_table_index(va, 0).unwrap() as usize;
+            assert_eq!(pt[idx], *pre, "stack PTE {i} must be byte-identical");
+        }
     }
 
     #[test]
