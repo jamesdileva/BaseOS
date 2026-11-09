@@ -7208,3 +7208,40 @@ Format per entry (per `implementation-guide.md` §31):
   #57 still needs the same-commit e2e (USER_CODE static + helper + invlpg +
   IDT 0x80 gate/stub -> `syscall::enter` -> supervisor-fetch fault + script
   gate).
+
+### slice 3p -- fold code-page binding into one resolve-and-map entry (REVIEW #978)
+
+- **Decision:** replace the caller-supplied pair with one public operation.
+  `cpu::map_user_code_beside_stack_from_root(root, code_base, stack_base,
+  lookup, table_mut)` walks the live root once, derives `pd_entry` and the PT
+  frame together, calls `table_mut` with **that** frame, then runs the
+  existing mapper. The mapper (`map_user_code_beside_stack`) and the one-walk
+  binding (`resolve_user_code_binding`, returning `UserCodeBinding { pd_entry,
+  pt_phys }`) are now private; the combined function is the only `pub` path.
+  New `UserCodeEntryError` (`Provenance` / `TableResolveMiss` / `Map`).
+  `UserCodeProvenanceError::CodeProvenanceMismatch` is replaced by
+  `NotSameSplitLeaf` because there is no caller PT frame left to disagree.
+- **Why:** REVIEW #978 findings 1+2. The guest is another crate and can only
+  reach `pub` items, so making the mapper private and the combined function
+  the sole `pub` path removes the bypass structurally, not by convention.
+  Removing the caller `pt_phys` also closes the residual trust where bind
+  tied `pd_entry<->pt_phys` but map still accepted a separate `&mut pt`.
+  A source-pin test (`combined_resolve_and_map_is_the_only_guest_visible_
+  entry_point`) makes a reintroduced public mapper/bind fail the host suite.
+- **Alternatives:** keep `bind` and add a guest `phys(pt)==pt_phys`
+  assertion (rejected: still two caller steps, the exact #978 gap); return a
+  combined handle (rejected: larger surface than one call); leave the pair
+  `pub(crate)` (rejected: future guest wrapper could still call either).
+- **Expected:** kernel 297/0/1 (two replaced tests become three: one-walk
+  binding, combined resolve-and-map, public-surface gate); workspace 401/0/1;
+  fmt clean; host + guest clippy clean. No guest behavior change (uncalled).
+- **Measured (2026-11-08, Win11):** kernel 297 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 401 passed / 1 ignored (21+73+297+4+4+2);
+  `cargo fmt --all -- --check` clean; host clippy `-p baseos-kernel --lib
+  --all-targets -- -D warnings` exit 0; guest clippy `-p baseos-boot-uefi
+  --target x86_64-unknown-uefi -- -D warnings` exit 0. Guest QEMU not run:
+  no live caller yet.
+- **Final:** REVIEW #978 findings 1+2 closed host-side. #57 remains the one
+  live e2e slice (USER_CODE static + `invlpg` + IDT 0x80 DPL3 stub ->
+  `syscall::enter` -> supervisor-fetch fault + `boot-uefi.ps1` gate + QEMU).
+  The guest call site now has exactly one function to call.

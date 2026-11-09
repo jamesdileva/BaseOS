@@ -812,7 +812,7 @@ pub unsafe fn user_stack_install_store_flush(
 /// REVIEW #969 conditions 1-5). Every variant is a hard refusal — the guest
 /// caller fails loud rather than mapping unverified CPL3 code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserCodeMapError {
+pub enum UserCodeMapError {
     /// PD entry is not present: the stack 2 MiB leaf was never installed.
     PdLeafNotPresent,
     /// PD entry still has `PS=1`: the 2 MiB leaf was never split. Refuse to
@@ -866,8 +866,7 @@ pub(crate) enum UserCodeMapError {
 /// caching/global/A-D status bits retained. Returns the new code PTE. No TLB
 /// flush here; the guest caller `invlpg`s `code_base` (and fails loud on
 /// `Err`).
-#[allow(dead_code)]
-pub(crate) fn map_user_code_beside_stack(
+fn map_user_code_beside_stack(
     pt: &mut [u64; 512],
     pd_entry: u64,
     code_base: u64,
@@ -945,10 +944,11 @@ pub(crate) fn map_user_code_beside_stack(
     Ok(new)
 }
 
-/// Failure modes for [`bind_user_code_pd_entry`] (S11 #59, REVIEW #973
-/// finding 2).
+/// Failure modes for the live-root binding step of
+/// [`map_user_code_beside_stack_from_root`] (S11 #59, REVIEW #973 finding 2;
+/// REVIEW #978 findings 1+2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserCodeProvenanceError {
+pub enum UserCodeProvenanceError {
     /// The live-root walk refused before reaching the code page's PD entry
     /// (misaligned root, next-table lookup miss, cleared `PRESENT`, `PS`
     /// leaf at an upper level, non-canonical VA, invalid level).
@@ -956,50 +956,39 @@ pub(crate) enum UserCodeProvenanceError {
     /// The code page's PD entry is not present: there is no split leaf.
     PdLeafNotPresent,
     /// The code page's PD entry still maps a 2 MiB leaf (`PS=1`); the
-    /// provenance helper never re-splits (REVIEW #969 condition 3).
+    /// binding step never re-splits (REVIEW #969 condition 3).
     PdLeafNotSplit,
-    /// The caller's PT frame base disagrees with the frame the live PD entry
-    /// names, or the two VAs are not in the same 2 MiB leaf. `pd_entry` and
-    /// `pt` were not derived from one walk of the live root.
-    CodeProvenanceMismatch,
+    /// `code_base` and `stack_base` are not in the same 2 MiB leaf, so the
+    /// mapper's store pair is not governed by one PD entry.
+    NotSameSplitLeaf,
 }
 
-/// Bind a code-page PT frame to the PD entry that governs it in the live
-/// kernel root (S11 #59, REVIEW #973 finding 2).
+/// One live-root walk's code binding: the split PD entry that governs the
+/// code page and the physical base of the PT that entry names. Both values
+/// come from the same walk, so a caller can never pair a PD entry from one
+/// root with a PT resolved from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UserCodeBinding {
+    pd_entry: u64,
+    pt_phys: u64,
+}
+
+/// Walk the live kernel root **once** (`PML4 -> PDPT -> PD`) for
+/// `code_base` and return the split PD entry together with the PT frame it
+/// names (S11 #59, REVIEW #973 finding 2).
 ///
-/// [`map_user_code_beside_stack`] takes `pd_entry` and the PT table as
-/// independent arguments, so "this PD entry describes this PT" is caller
-/// trust: a caller could pass the split-leaf PD entry from root A with a PT
-/// table resolved from root B and the `PS=0` check would still pass. This
-/// helper removes that trust. It walks `root` **once** (`PML4 -> PDPT -> PD`)
-/// for `code_base`, derives the PT physical base that PD entry names, and
-/// refuses unless the caller's `pt_phys` — the frame it resolved the mutable
-/// PT table from — is exactly that base (`CodeProvenanceMismatch`). It also
-/// requires `stack_base` to share the same 2 MiB leaf, so the two VAs the
-/// mapper receives are governed by one PD entry.
-///
-/// The returned `pd_entry` is the only value a caller may pass on to
-/// [`map_user_code_beside_stack`], together with the PT it resolved from the
-/// same `pt_phys`. `pt_phys` must be the physical base the caller fed to its
-/// table resolver (`phys_to_table_ptr_mut` in the guest), not a value derived
-/// from a second walk.
-///
-/// Fail closed: every refusal returns before any table is touched, so the
-/// caller cannot mutate a PT on a mismatched binding.
-#[allow(dead_code)]
-pub(crate) fn bind_user_code_pd_entry<'a, F>(
+/// Fail closed: every refusal returns before any table is touched.
+fn resolve_user_code_binding<'a, F>(
     root: &super::page_table::KernelRoot,
     code_base: u64,
     stack_base: u64,
-    pt_phys: u64,
     lookup: F,
-) -> Result<u64, UserCodeProvenanceError>
+) -> Result<UserCodeBinding, UserCodeProvenanceError>
 where
     F: Fn(u64) -> Option<&'a [u64; 512]>,
 {
     use super::page_table::{
-        page_table_index, pte_decoded_phys, walk_step, WalkerError, PAGE_OFFSET_MASK,
-        PTE_ADDR_MASK, PTE_PS_BIT,
+        page_table_index, pte_decoded_phys, walk_step, WalkerError, PAGE_OFFSET_MASK, PTE_PS_BIT,
     };
     let missing = || UserCodeProvenanceError::RootWalk(WalkerError::MissingTable);
     let root_base = root.root();
@@ -1025,14 +1014,59 @@ where
     }
     // Same split leaf: the mapper's store pair must share one PD entry.
     if (code_base >> 21) != (stack_base >> 21) {
-        return Err(UserCodeProvenanceError::CodeProvenanceMismatch);
+        return Err(UserCodeProvenanceError::NotSameSplitLeaf);
     }
-    // The caller's PT frame must be exactly the frame this PD entry names.
-    let derived_pt = pte_decoded_phys(pd_entry);
-    if pt_phys & PAGE_OFFSET_MASK != 0 || pt_phys & !PTE_ADDR_MASK != 0 || pt_phys != derived_pt {
-        return Err(UserCodeProvenanceError::CodeProvenanceMismatch);
-    }
-    Ok(pd_entry)
+    Ok(UserCodeBinding {
+        pd_entry,
+        pt_phys: pte_decoded_phys(pd_entry),
+    })
+}
+
+/// Failure modes for [`map_user_code_beside_stack_from_root`] (S11 #59,
+/// REVIEW #978 findings 1+2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserCodeEntryError {
+    /// The one live-root walk or split-leaf check refused.
+    Provenance(UserCodeProvenanceError),
+    /// The caller's mutable resolver could not produce the PT table named by
+    /// the live PD entry (bounds refusal). No table was touched.
+    TableResolveMiss,
+    /// The mapper refused (see [`UserCodeMapError`]). No code PTE written.
+    Map(UserCodeMapError),
+}
+
+/// Map the `USER_CODE` page beside `USER_STACK` in the split leaf of the live
+/// kernel root as one resolve-and-map operation (S11 #59, REVIEW #978
+/// findings 1+2).
+///
+/// This is the **only** guest-visible entry point. The caller cannot supply
+/// `pd_entry` or a PT table independently: the root is walked once, the PD
+/// entry and the PT frame are derived together, and `table_mut` is called
+/// with **that derived frame**. A caller therefore cannot pair a split-leaf
+/// PD entry from one root with a table resolved from another, and cannot
+/// bypass the binding by calling the mapper directly (it stays private).
+///
+/// `lookup` must map a physical page-table frame to its identity-mapped
+/// table; `table_mut` must resolve the same frame mutably (guest:
+/// `phys_to_table_ptr` / `phys_to_table_ptr_mut`). Conditions 1-4 of
+/// [`map_user_code_beside_stack`] still apply and fail closed. No TLB flush
+/// here; the guest caller `invlpg`s `code_base`.
+pub fn map_user_code_beside_stack_from_root<'a, 'b, F, M>(
+    root: &super::page_table::KernelRoot,
+    code_base: u64,
+    stack_base: u64,
+    lookup: F,
+    table_mut: M,
+) -> Result<u64, UserCodeEntryError>
+where
+    F: Fn(u64) -> Option<&'a [u64; 512]>,
+    M: FnOnce(u64) -> Option<&'b mut [u64; 512]>,
+{
+    let binding = resolve_user_code_binding(root, code_base, stack_base, lookup)
+        .map_err(UserCodeEntryError::Provenance)?;
+    let pt = table_mut(binding.pt_phys).ok_or(UserCodeEntryError::TableResolveMiss)?;
+    map_user_code_beside_stack(pt, binding.pd_entry, code_base, stack_base)
+        .map_err(UserCodeEntryError::Map)
 }
 
 /// TLB flush VA set (S09 slice2ag/2ah, #30 remainder, REVIEW #685 residual c,
@@ -3856,10 +3890,10 @@ mod tests {
     }
 
     #[test]
-    fn bind_user_code_pd_entry_pins_one_walk_of_the_live_root() {
-        // S11 #59 (REVIEW #973 finding 2): `pd_entry` and the PT table must
-        // come from one walk of the live root. The agree path returns the
-        // exact PD entry; every disagreeing input refuses before any store.
+    fn resolve_user_code_binding_pins_one_walk_of_the_live_root() {
+        // S11 #59 (REVIEW #973 finding 2): `pd_entry` and the PT frame must
+        // come from one walk of the live root. The binding returns both
+        // together; every refusal happens before any table is touched.
         use super::super::page_table::{page_table_index, KernelRoot, PTE_PS_BIT};
         let code_base = 0x4000_5000u64;
         let stack_base = 0x4000_0000u64;
@@ -3889,48 +3923,45 @@ mod tests {
         pd[pd_idx] = pt_base | 1;
         let root = KernelRoot::new(root_base);
         let lookup = lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd);
-        // Agree: the caller resolved the PT from the live PD's own frame.
+        // Agree: one walk names both the PD entry and its PT frame.
         assert_eq!(
-            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, &lookup),
-            Ok(pt_base | 1)
+            resolve_user_code_binding(&root, code_base, stack_base, &lookup),
+            Ok(UserCodeBinding {
+                pd_entry: pt_base | 1,
+                pt_phys: pt_base,
+            })
         );
-        // Disagree: same live PD entry, different PT frame claim.
+        // Different 2 MiB leaf refuses: the store pair would not share one
+        // PD entry.
         assert_eq!(
-            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base + 0x1000, &lookup),
-            Err(UserCodeProvenanceError::CodeProvenanceMismatch)
-        );
-        // Disagree: stack VA in a different 2 MiB leaf.
-        assert_eq!(
-            bind_user_code_pd_entry(&root, code_base, other_leaf, pt_base, &lookup),
-            Err(UserCodeProvenanceError::CodeProvenanceMismatch)
+            resolve_user_code_binding(&root, code_base, other_leaf, &lookup),
+            Err(UserCodeProvenanceError::NotSameSplitLeaf)
         );
         // Fail closed on a missing / unsplit PD leaf.
         drop(lookup);
         pd[pd_idx] = 0;
         assert_eq!(
-            bind_user_code_pd_entry(
+            resolve_user_code_binding(
                 &root,
                 code_base,
                 stack_base,
-                pt_base,
                 lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd)
             ),
             Err(UserCodeProvenanceError::PdLeafNotPresent)
         );
         pd[pd_idx] = pt_base | 1 | PTE_PS_BIT;
         assert_eq!(
-            bind_user_code_pd_entry(
+            resolve_user_code_binding(
                 &root,
                 code_base,
                 stack_base,
-                pt_base,
                 lk(root_base, pdpt_base, pd_base, &pml4, &pdpt, &pd)
             ),
             Err(UserCodeProvenanceError::PdLeafNotSplit)
         );
         // Fail closed when an upper table is unreachable.
         assert_eq!(
-            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, |_| None),
+            resolve_user_code_binding(&root, code_base, stack_base, |_| None),
             Err(UserCodeProvenanceError::RootWalk(
                 super::super::page_table::WalkerError::MissingTable
             ))
@@ -3938,10 +3969,11 @@ mod tests {
     }
 
     #[test]
-    fn bind_then_map_user_code_beside_stack_uses_live_root_frames() {
-        // S11 #59 integration: the PD entry derived from the live root is
-        // passed with the PT resolved from the same frame, and the existing
-        // mapper then rewrites only the code PTE.
+    fn combined_entry_drives_table_resolution_from_the_live_pd_frame() {
+        // S11 #59 (REVIEW #978 findings 1+2): the one public entry point
+        // resolves the mutable table from the frame the live PD entry names;
+        // the caller cannot pass an independent table. A resolver miss
+        // refuses before any PTE is written.
         use super::super::page_table::{page_table_index, KernelRoot, PageFlags, PTE_ADDR_MASK};
         let code_base = 0x4000_5000u64;
         let stack_base = 0x4000_0000u64;
@@ -3953,6 +3985,14 @@ mod tests {
         pdpt[page_table_index(code_base, 2).unwrap() as usize] = pd_base | 1;
         pd[page_table_index(code_base, 1).unwrap() as usize] = pt_base | 1;
         let root = KernelRoot::new(root_base);
+        let lookup = |base: u64| -> Option<&[u64; 512]> {
+            match base {
+                b if b == root_base => Some(&pml4),
+                b if b == pdpt_base => Some(&pdpt),
+                b if b == pd_base => Some(&pd),
+                _ => None,
+            }
+        };
         let mut pt = [0u64; 512];
         let mut stack_pre = [0u64; USER_STACK_PAGES];
         for (i, pre) in stack_pre.iter_mut().enumerate() {
@@ -3968,20 +4008,24 @@ mod tests {
         }
         let code_idx = page_table_index(code_base, 0).unwrap() as usize;
         pt[code_idx] = 0x20_0000u64 | 1;
-        let pd_entry = {
-            let lookup = |base: u64| -> Option<&[u64; 512]> {
-                match base {
-                    b if b == root_base => Some(&pml4),
-                    b if b == pdpt_base => Some(&pdpt),
-                    b if b == pd_base => Some(&pd),
-                    _ => None,
+        // The mutable resolver receives EXACTLY the frame the live PD entry
+        // names; any other frame is a miss, not a silent alternative table.
+        let captured = core::cell::Cell::new(u64::MAX);
+        let new =
+            map_user_code_beside_stack_from_root(&root, code_base, stack_base, lookup, |frame| {
+                captured.set(frame);
+                if frame == pt_base {
+                    Some(&mut pt)
+                } else {
+                    None
                 }
-            };
-            bind_user_code_pd_entry(&root, code_base, stack_base, pt_base, lookup)
-                .expect("live-root binding must agree")
-        };
-        let new = map_user_code_beside_stack(&mut pt, pd_entry, code_base, stack_base)
-            .expect("bound PD entry + PT must map");
+            })
+            .expect("one-walk binding + map must succeed");
+        assert_eq!(
+            captured.get(),
+            pt_base,
+            "resolver must receive the live PD's PT frame"
+        );
         assert_eq!(new & PTE_ADDR_MASK, 0x20_0000);
         assert_eq!(new & (1 << 1), 0, "code is not writable");
         assert_eq!(new & (1 << 2), 1 << 2, "code is user");
@@ -3991,6 +4035,49 @@ mod tests {
             let idx = page_table_index(va, 0).unwrap() as usize;
             assert_eq!(pt[idx], *pre, "stack PTE {i} must be byte-identical");
         }
+        // A resolver miss refuses and never touches the table.
+        let after = pt;
+        assert_eq!(
+            map_user_code_beside_stack_from_root(&root, code_base, stack_base, lookup, |_| None),
+            Err(UserCodeEntryError::TableResolveMiss)
+        );
+        assert_eq!(pt, after, "a resolve miss must not write a PTE");
+    }
+
+    #[test]
+    fn combined_resolve_and_map_is_the_only_guest_visible_entry_point() {
+        // REVIEW #978 finding 1: the guest lives in another crate and can
+        // only reach `pub` items, so the mapper and the one-walk binding stay
+        // private while the combined resolve-and-map is the sole public path.
+        // This source gate makes the bypass impossible to reintroduce.
+        const SRC: &str = include_str!("cpu.rs");
+        assert!(
+            SRC.contains(concat!("pub fn map_user_code_beside_stack_", "from_root")),
+            "combined entry must stay public for the guest"
+        );
+        assert!(
+            !SRC.contains(concat!("pub(crate) fn map_user_code_beside_stack", "(")),
+            "the raw mapper must not be crate-public"
+        );
+        assert!(
+            !SRC.contains(concat!(
+                "pub(crate) fn map_user_code_beside_stack_",
+                "from_root"
+            )),
+            "the combined entry must be `pub`, not just crate-public"
+        );
+        assert!(
+            SRC.contains(concat!("fn resolve_user_code_", "binding<")),
+            "the one-walk binding must exist"
+        );
+        assert!(
+            !SRC.contains(concat!("pub fn resolve_user_code_", "binding")),
+            "the one-walk binding must stay private"
+        );
+        assert!(
+            !SRC.contains(concat!("bind_user_code_", "pd_entry")),
+            "the old caller-supplied PT binding must not return"
+        );
     }
 
     #[test]
