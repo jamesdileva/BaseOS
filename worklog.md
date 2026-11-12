@@ -7168,6 +7168,84 @@ Format per entry (per `implementation-guide.md` §31):
   dispatch) remains the next slice and now consumes a checked, silent,
   single-body CR3 primitive.
 
+### slice 3l -- host-pin the DPL3 syscall gate + IDT coverage (REVIEW #967)
+
+- **Decision:** add the DPL3 gate constructor host-side only.
+  `IdtEntry::from_handler_dpl3` (via a shared `with_type_attr`) encodes
+  `0xEE`, and `syscall_gate_for` pins the DPL0 `KERNEL_CODE_SEL` selector.
+  Widen `IDT_VECTORS` from 33 to `VECTOR_SYSCALL + 1` (`0x81`) with compile
+  asserts that it spans both the exception and timer vectors, and add
+  `pub const VECTOR_SYSCALL = 0x80`. Two host pins: the gate is a present
+  interrupt gate with DPL3 while exception gates stay `0x8E`, and `0x80` is
+  covered by the table but still `missing`. No live wiring.
+- **Why:** REVIEW #967 required the encoding to be pinned before the #57
+  e2e. A CPL3 `int n` checks the gate DPL: a DPL0 gate raises `#GP`, but the
+  handler must still run at CPL0, so the selector stays the DPL0 kernel code
+  segment and the interrupt-gate type clears IF on entry. Sizing the table to
+  the whole span now means the e2e slice only has to fill slots, not relayout.
+- **Alternatives:** encode the gate inline in `load_idt` (rejected: not
+  host-pinnable without instantiating the guest-only table); make the
+  exception gates DPL3 too (rejected: widens software `int` access to
+  `#DE`/`#PF`); wire `0x80` immediately (rejected: exposes an unverified
+  CPL3 path before the same-commit e2e, the exact #967 risk).
+- **Expected:** kernel 291/0/1; workspace 395/0/1; fmt + host/guest clippy
+  clean; QEMU behavior unchanged (the `0x80` slot stays absent).
+- **Measured (backfilled 2026-11-11):** counts reconciled from the recorded
+  slice 3k baseline (kernel 289/1, workspace 393/1) plus the two added host
+  tests; the guest path and table fill are untouched. Not re-executed at
+  `331376f` during backfill.
+- **Final:** REVIEW #967 encoding + coverage closed host-side. #57 still
+  needs the live fill, user mapping and the CPL3 e2e.
+
+### slice 3m -- host-pin code-page surgery + real IDT fill (REVIEW #969)
+
+- **Decision:** (1) add `map_user_code_beside_stack` with a fail-closed
+  `UserCodeMapError` covering REVIEW #969 conditions 1-5: same 2 MiB region,
+  PD entry already split (`PS=0`, never re-split), `code_base` aligned and in
+  a distinct 4 KiB slot from all four stack pages, code PTE already present
+  (never map a fresh frame), and the four stack PTEs captured then asserted
+  byte-identical after the rewrite. The code PTE becomes U+X (frame and
+  preserved status bits kept, `WRITABLE` dropped, `NX` cleared). (2) Extract
+  `fill_idt(entries, de, pf, timer)` from `load_idt` and test the real fill
+  routine instead of a fresh `missing()` value, asserting `0x80` stays absent.
+- **Why:** REVIEW #969 found the `stays_unwired` test proved nothing about
+  the table the guest actually loads, and required the code-page rewrite to
+  refuse every unsafe shape rather than trust the caller. A mapper that can
+  re-split or silently map a fresh frame could place CPL3 code on an
+  unverified frame.
+- **Alternatives:** keep the fill inline (rejected: untestable host-side);
+  re-split the leaf when `PS=1` (rejected: #969 condition 3); assert only on
+  the final table contents (rejected: cannot distinguish which PTE changed).
+- **Expected:** kernel 293/0/1; workspace 397/0/1; fmt + host/guest clippy
+  clean; QEMU unchanged (mapper uncalled, `0x80` still missing).
+- **Measured (backfilled 2026-11-11):** counts reconciled from the slice 3l
+  entry (291/395) net +2 (one test replaced by three); not re-executed at
+  `e60193b` during backfill.
+- **Final:** mapper + real fill host-pinned. #57 remains the single live e2e.
+
+### slice 3n -- refuse code/stack frame aliasing + restore load_idt doc (REVIEW #973 finding 1)
+
+- **Decision:** add `UserCodeMapError::CodeFrameAliasesStack`: after the
+  slot-distinctness check, compare the code PTE's physical frame against every
+  captured stack PTE frame and refuse on a match. Also restore the `load_idt`
+  safety/doc paragraph that the slice 3m extraction had left attached to
+  `fill_idt`.
+- **Why:** REVIEW #973 finding 1: distinct 4 KiB slots are not frame
+  distinctness. If the code PTE names a frame a stack PTE also names, one
+  frame is simultaneously U+W (stack) and U+X (code), defeating the W^X
+  rewrite. The displaced doc mislabelled `fill_idt` as the guest-only unsafe
+  entry point.
+- **Alternatives:** compare VAs only (rejected: misses physical aliasing);
+  downgrade to `debug_assert!` (rejected: the boundary wants a hard refusal);
+  leave the doc where 3m put it (rejected: wrong safety contract location).
+- **Expected:** kernel 294/0/1; workspace 398/0/1; fmt + host/guest clippy
+  clean; QEMU unchanged (mapper uncalled).
+- **Measured (backfilled 2026-11-11):** counts reconciled from the slice 3m
+  entry (293/397) net +1; not re-executed at `6873ce5` during backfill.
+- **Final:** frame aliasing closed and the `load_idt` doc restored. The
+  following slices 3o/3p then removed the caller-supplied `pd_entry`/PT pair
+  trust.
+
 ### slice 3o -- bind code-page PT provenance to one live-root walk (#59, REVIEW #973 finding 2)
 
 - **Decision:** add `cpu::bind_user_code_pd_entry(root: &KernelRoot,
