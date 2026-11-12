@@ -1186,10 +1186,20 @@ where
     let idx1 = page_table_index(probe_va, 1).ok_or(WalkerError::InvalidLevel)? as usize;
     let pd_leaf_before = pd.table[idx1];
     // Re-link the two upper pointers; every other entry stays firmware-backed.
-    pml4.table[idx3] =
-        retarget_table_entry(pml4_pte, pdpt.base).ok_or(WalkerError::MisalignedPhys)?;
-    pdpt.table[idx2] =
-        retarget_table_entry(pdpt_pte, pd.base).ok_or(WalkerError::MisalignedPhys)?;
+    // The probe path is the future CPL3 window, so both table-pointer entries
+    // are promoted to USER: x86 requires U/S=1 at *every* level for a CPL3
+    // access, and OVMF identity maps the kernel BSS supervisor-only. Upper-
+    // level USER never grants access by itself (the PD/PT leaf still decides),
+    // but a supervisor upper entry would mask the USER leaves installed below
+    // and make the first CPL3 fetch fault (S11 #57 live evidence: `ec=0x15`
+    // at the mapped `USER_CODE` page). Decoys and non-probe entries keep the
+    // firmware flags untouched.
+    pml4.table[idx3] = retarget_table_entry(pml4_pte, pdpt.base)
+        .ok_or(WalkerError::MisalignedPhys)?
+        | PageFlags::USER.bits();
+    pdpt.table[idx2] = retarget_table_entry(pdpt_pte, pd.base)
+        .ok_or(WalkerError::MisalignedPhys)?
+        | PageFlags::USER.bits();
     Ok(ShadowChain {
         pml4_base: pml4.base,
         pdpt_base: pdpt.base,
@@ -3071,8 +3081,19 @@ mod tests {
         // identical flags (only the address field changed).
         assert_eq!(pte_decoded_phys(new_pml4[i3]), 0x9000);
         assert_eq!(pte_decoded_phys(new_pdpt[i2]), 0xA000);
-        assert_eq!(new_pml4[i3] & !PTE_ADDR_MASK, pml4[i3] & !PTE_ADDR_MASK);
-        assert_eq!(new_pdpt[i2] & !PTE_ADDR_MASK, pdpt[i2] & !PTE_ADDR_MASK);
+        // S11 #57: the probe path promotes both table pointers to USER so a
+        // CPL3 access to the USER leaves below is not masked at an upper
+        // level. Every other flag is preserved verbatim.
+        assert_eq!(
+            new_pml4[i3] & !PTE_ADDR_MASK,
+            (pml4[i3] & !PTE_ADDR_MASK) | PageFlags::USER.bits()
+        );
+        assert_eq!(
+            new_pdpt[i2] & !PTE_ADDR_MASK,
+            (pdpt[i2] & !PTE_ADDR_MASK) | PageFlags::USER.bits()
+        );
+        assert_ne!(new_pml4[i3] & PageFlags::USER.bits(), 0);
+        assert_ne!(new_pdpt[i2] & PageFlags::USER.bits(), 0);
         // The PD leaf (2 MiB PS + USER) is preserved verbatim; decoys too.
         assert_eq!(new_pd[i1], pd[i1]);
         assert_eq!(new_pml4[5], pml4[5]);

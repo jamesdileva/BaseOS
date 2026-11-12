@@ -44,9 +44,12 @@ use baseos_kernel::cpu::{
     empty_tsc_pair, read_tsc_fenced, switch_sample_delta, tsc_delta, warm_tsc,
 };
 use baseos_kernel::cpu::{
-    user_stack_alloc_frames, user_stack_install_store_flush, USER_STACK_MAP_FLAGS, USER_STACK_PAGES,
+    install_user_code_program, map_user_code_beside_stack_from_root, user_stack_alloc_frames,
+    user_stack_install_store_flush, UserCodeEntryError, USER_STACK_MAP_FLAGS, USER_STACK_PAGES,
 };
-use baseos_kernel::cpu::{user_stack_base, user_stack_walk_report, UserStackWalkOutcome};
+use baseos_kernel::cpu::{
+    user_code_base, user_stack_base, user_stack_walk_report, UserStackWalkOutcome,
+};
 use baseos_kernel::frame_alloc::FrameAllocator;
 use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
@@ -77,6 +80,7 @@ use baseos_kernel::thread::{
 };
 use baseos_kernel::thread::{run_on_thread_stack, swap_target, Thread, ThreadState};
 use baseos_kernel::uart::{com1_write_byte, uart_init, write_ustack_report};
+use baseos_kernel::user_supervisor_fetch_target;
 use baseos_serial_marker::write_marker;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
@@ -732,16 +736,24 @@ where
 }
 
 /// PD table-pointer encoder for the split swap (S09 slice2bi, #30,
-/// REVIEW #743 risks 3+5; REVIEW #745 risk 3 fix): `(pt_phys & ADDR) |
-/// PRESENT | WRITABLE | (leaf PCD/PWT) | (leaf NX)`. Drops `PS` (table
-/// pointer never carries it), `USER=0` (only the 4 stack PT slots become
-/// user via the later U-map install; the other 508 stay supervisor),
-/// `G/A/D` (leaf history; A+D fan-out over-mark is safe-conservative,
-/// recorded in worklog), and bit 9. Preserves leaf NX so an NX=1 2M leaf
-/// never becomes executable during the swap window (the later install
-/// sets NX via USER_STACK_MAP_FLAGS on the 4 slots; the other 508 inherit
-/// the leaf NX through this pointer). `None` on misaligned/unrepresentable
-/// `pt_phys`.
+/// REVIEW #743 risks 3+5; REVIEW #745 risk 3 fix; S11 #57 permission fix):
+/// `(pt_phys & ADDR) | PRESENT | WRITABLE | USER | (leaf PCD/PWT) |
+/// (leaf NX)`. Drops `PS` (table pointer never carries it), `G/A/D` (leaf
+/// history; A+D fan-out over-mark is safe-conservative, recorded in
+/// worklog), and bit 9.
+///
+/// `USER` is set on the table pointer (not left to the leaves) because x86
+/// requires U/S=1 at *every* level for a CPL3 access. OVMF maps the kernel
+/// BSS 2 MiB leaf supervisor-only, so dropping `USER` here masked the four
+/// U+W stack PTEs and the U+X code PTE installed below: the first CPL3 fetch
+/// faulted with `ec=0x15` at the present, USER code page (S11 #57 live
+/// evidence). The leaf entries still decide final access, so the 508
+/// untouched slots stay supervisor (their PTEs are U/S=0).
+///
+/// Preserves leaf NX so an NX=1 2M leaf never becomes executable during the
+/// swap window (the later install sets NX via USER_STACK_MAP_FLAGS on the 4
+/// slots; the other 508 inherit the leaf NX through this pointer). `None` on
+/// misaligned/unrepresentable `pt_phys`.
 fn encode_pd_table_entry(pt_phys: u64, leaf_pte: u64) -> Option<u64> {
     if pt_phys & PAGE_OFFSET_MASK != 0 {
         return None;
@@ -749,7 +761,7 @@ fn encode_pd_table_entry(pt_phys: u64, leaf_pte: u64) -> Option<u64> {
     if pt_phys & !PTE_ADDR_MASK != 0 {
         return None;
     }
-    let mut pte = (pt_phys & PTE_ADDR_MASK) | 0x3;
+    let mut pte = (pt_phys & PTE_ADDR_MASK) | 0x7;
     pte |= leaf_pte & ((1 << 3) | (1 << 4));
     pte |= leaf_pte & (1 << 63);
     Some(pte)
@@ -2741,6 +2753,80 @@ unsafe fn install_user_stack_mapping_diag(
             PtDump::empty(),
         )
     }
+}
+
+/// `UCODE` stage tag for a failed `USER_CODE` program write (S11 #57): the
+/// probe bytes never landed, so mapping the page would only execute zeros.
+const UCODE_STAGE_PROGRAM_WRITE: u8 = 4;
+
+/// Stage tag for the `UCODE` line (S11 #57): 0 = code page mapped, 1 =
+/// provenance refusal, 2 = PT resolve miss, 3 = mapper refusal. Pure so the
+/// guest call site and host tests share one mapping.
+fn ucode_stage(result: &Result<u64, UserCodeEntryError>) -> u8 {
+    match result {
+        Ok(_) => 0,
+        Err(UserCodeEntryError::Provenance(_)) => 1,
+        Err(UserCodeEntryError::TableResolveMiss) => 2,
+        Err(UserCodeEntryError::Map(_)) => 3,
+    }
+}
+
+/// Live `USER_CODE` map (S11 #57): walk the live kernel root **once** through
+/// [`map_user_code_beside_stack_from_root`], rewriting the `USER_CODE` BSS
+/// leaf to U+X beside the already-installed `USER_STACK` split leaf, then
+/// `invlpg` the code VA. Returns `(ok, stage, pte)` for the `UCODE` line.
+///
+/// The mutable table is reached with `*mut [u64; 512]::as_mut` under the
+/// post-EBS single-threaded contract; the combined resolver derives the PT
+/// frame from the same walk, so the guest cannot pair a foreign table.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread, after
+/// [`install_user_stack_mapping_diag`] split the leaf and loaded the
+/// kernel-owned root (`USTACK ok=1`); dereferences identity-mapped tables and
+/// executes `invlpg`.
+unsafe fn install_user_code_mapping(info: &BootInfo) -> (bool, u8, u64) {
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let code_base = user_code_base();
+    let stack_base = user_stack_base();
+    let lookup = |base| phys_to_table_ptr(info, base);
+    let table_mut = |frame| -> Option<&mut [u64; 512]> {
+        unsafe { phys_to_table_ptr_mut(info, frame).and_then(|ptr| ptr.as_mut()) }
+    };
+    let result =
+        map_user_code_beside_stack_from_root(&root, code_base, stack_base, lookup, table_mut);
+    let stage = ucode_stage(&result);
+    match result {
+        Ok(pte) => {
+            unsafe { invlpg_split_page(code_base) };
+            (true, 0, pte)
+        }
+        Err(_) => (false, stage, STRUCTURAL_FAIL as u64),
+    }
+}
+
+/// Emit the one-line `UCODE` diag (S11 #57): `UCODE ok=<0|1> stage=<n>
+/// code=0x... stack=0x... pte=0x...`. `ok=1` proves the live-root walk bound
+/// the split PD entry and the code page became a present U+X 4 KiB leaf.
+fn write_ucode_line<E>(
+    ok: bool,
+    stage: u8,
+    code_base: u64,
+    stack_base: u64,
+    pte: u64,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "UCODE ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " stage=")?;
+    write_u64_dec(emit, u64::from(stage))?;
+    write_str(emit, " code=")?;
+    write_u64_hex(emit, code_base)?;
+    write_str(emit, " stack=")?;
+    write_u64_hex(emit, stack_base)?;
+    write_str(emit, " pte=")?;
+    write_u64_hex(emit, pte)?;
+    write_str(emit, "\n")
 }
 
 /// Live USTACK probe (S09 slice2av, #30 remainder; slice2bb re-walks after
@@ -5175,6 +5261,14 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             #[cfg(all(not(test), feature = "nmi-inject"))]
             nmi_inject_probe(&info);
             kernel_entry::<Infallible>(&info, &mut emit).unwrap();
+            // S11 #57: write the CPL3 `int 0x80` probe program into the
+            // `USER_CODE` BSS page while the firmware identity mapping is
+            // still writable. This MUST precede the U-map/split install below
+            // (D14: the split rewrites the leaf read-only), so the program
+            // bytes are present before the `iretq` can execute the page. A
+            // failed write fails the `UCODE` gate closed below instead of
+            // mapping a page of zeros.
+            let user_program_written = install_user_code_program(user_supervisor_fetch_target());
             // S03 #5: post-EBS, COM1-only frame-allocator stress proof
             // (`FRAMEALLOC ok=1` hard-required by boot-uefi.ps1) before
             // the GDT/IDT/#DE bring-up parks the guest.
@@ -5228,6 +5322,26 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 umap_ok, umap_stage, umap_rsn, umap_nxe, umap_base, umap_pt, umap_pd, &mut emit,
             );
             let _ = write_ptdump_line::<Infallible>(umap_dump, &mut emit);
+            // S11 #57: map the executable USER_CODE page beside the stack in
+            // the same split leaf through the sole combined resolver. Gated on
+            // the stack split/owned-root proof so a failed UMAP never maps
+            // code into a leaf that was not established. Fail-closed: a
+            // refusal prints `UCODE ok=0 stage=<n>` and maps nothing.
+            let (ucode_ok, ucode_stage_n, ucode_pte) = if !user_program_written {
+                (false, UCODE_STAGE_PROGRAM_WRITE, STRUCTURAL_FAIL as u64)
+            } else if umap_ok {
+                install_user_code_mapping(&info)
+            } else {
+                (false, 0, STRUCTURAL_FAIL as u64)
+            };
+            let _ = write_ucode_line::<Infallible>(
+                ucode_ok,
+                ucode_stage_n,
+                user_code_base(),
+                user_stack_base(),
+                ucode_pte,
+                &mut emit,
+            );
             // S09 slice2bo (#30, REVIEW #757): bounded #PF-catch try-store
             // right after PTDUMP — low-RAM expect-success vs high-RAM
             // expect-fault on the same boot; reporting-only, e2e ungated.
@@ -7202,6 +7316,43 @@ mod tests {
     }
 
     #[test]
+    fn ucode_line_and_stage_pin_exact_shape() {
+        // S11 #57: the guest writer/stage mapper are shared with the live
+        // call site, so a format or stage drift fails here first.
+        assert_eq!(ucode_stage(&Ok(0x87)), 0);
+        assert_eq!(
+            ucode_stage(&Err(UserCodeEntryError::Provenance(
+                baseos_kernel::cpu::UserCodeProvenanceError::PdLeafNotPresent
+            ))),
+            1
+        );
+        assert_eq!(ucode_stage(&Err(UserCodeEntryError::TableResolveMiss)), 2);
+        assert_eq!(
+            ucode_stage(&Err(UserCodeEntryError::Map(
+                baseos_kernel::cpu::UserCodeMapError::PdLeafNotPresent
+            ))),
+            3
+        );
+        let mut out = Vec::new();
+        write_ucode_line::<core::convert::Infallible>(
+            true,
+            0,
+            0x1234_0000,
+            0x1235_0000,
+            0x87,
+            &mut |b| {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "UCODE ok=1 stage=0 code=0x12340000 stack=0x12350000 pte=0x87\n"
+        );
+    }
+
+    #[test]
     fn ownedpt_line_pins_exact_shape() {
         // S09 #42 slice3b (board #44): host backstop for the live OWNEDPT
         // gate shape. The guest writer shares this body, so format drift
@@ -8226,9 +8377,10 @@ mod tests {
     #[test]
     #[allow(clippy::needless_borrows_for_generic_args)]
     fn split_swap_preserves_user_scoping_and_pd_encoding() {
-        // S09 slice2bi (#30, REVIEW #743 risks 3+5; REVIEW #745 risks 3+4):
-        // split preserves flags with USER=0 everywhere; PD swap drops
-        // USER/PS/G/A/D, keeps PCD/PWT, preserves leaf NX; the bound
+        // S09 slice2bi (#30, REVIEW #743 risks 3+5; REVIEW #745 risks 3+4;
+        // S11 #57): split preserves flags with USER=0 everywhere; PD swap
+        // keeps PRESENT+W and sets USER (x86 needs U/S=1 at every level for
+        // CPL3), drops PS/G/A/D, keeps PCD/PWT, preserves leaf NX; the bound
         // install then sets USER+NX on exactly the 4 stack slots.
         use baseos_kernel::page_table::pte_encode;
         use baseos_kernel::page_table::PageFlags;
@@ -8241,11 +8393,11 @@ mod tests {
         assert_eq!(base, 0xde00_0000);
         // USER scoping: all 508+4 start supervisor (leaf has no USER).
         assert!(pt.iter().all(|e| e & (1 << 2) == 0));
-        // PD swap encoding: PRESENT+W set, PS/USER/G/A/D clear, PCD/PWT kept.
+        // PD swap encoding: PRESENT+W+USER set, PS/G/A/D clear, PCD/PWT kept.
         let new_pd = encode_pd_table_entry(0x9000, leaf).expect("encodable PT frame");
-        assert_eq!(new_pd & 0x3, 0x3);
+        assert_eq!(new_pd & 0x7, 0x7);
         assert_eq!(new_pd & PTE_PS_BIT, 0);
-        assert_eq!(new_pd & (1 << 2), 0);
+        assert_ne!(new_pd & (1 << 2), 0, "S11 #57: PD pointer must be USER");
         assert_eq!(new_pd & (1 << 63), 0);
         assert_eq!(new_pd & PTE_ADDR_MASK, 0x9000);
         // REVIEW #745 risk 3: leaf NX=1 is preserved through the PD pointer

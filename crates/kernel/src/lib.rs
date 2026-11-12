@@ -266,6 +266,111 @@ extern "C" fn exception_handler_rust(vector: u64) -> ! {
     }
 }
 
+/// Guest process table backing the one live CPL3 `int 0x80` proof (S11 #57).
+///
+/// `AbiVersion` never binds a current process or touches user memory, so the
+/// handshake proves the full entry path (`DPL3 gate -> stub -> syscall::enter
+/// -> dispatch -> rax`) without a live address space. Single-threaded,
+/// post-EBS, IF clear on the interrupt gate.
+#[cfg(not(test))]
+static mut SYSCALL_TABLE: crate::process::ProcessTable = crate::process::ProcessTable::new();
+
+/// Refuses every copy; unused by `AbiVersion` but required by [`enter`]'s
+/// generic shape (a `Send`/`Recv` from this probe would fail closed).
+struct RefusingUserMemory;
+
+impl syscall::UserMemory for RefusingUserMemory {
+    fn read(&mut self, _addr: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    fn write(&mut self, _addr: u64, _src: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Emit `SYSCALL ok=<0|1> n=<number> ret=<ret>` through `emit`.
+///
+/// Pure so host tests pin the shape; the guest handler passes COM1. `ret` is
+/// the dispatched `rax` on success and the published negative error code on
+/// refusal.
+pub fn write_syscall_line<E>(
+    ok: bool,
+    number: u64,
+    ret: u64,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "SYSCALL ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " n=")?;
+    write_u64_dec(emit, number)?;
+    write_str(emit, " ret=")?;
+    write_u64_dec(emit, ret)?;
+    write_str(emit, "\n")
+}
+
+/// Address of a present, supervisor-only executable page used as the CPL3
+/// supervisor-fetch fault target after the live syscall returns (S11 #57).
+///
+/// A CPL3 `jmp` here raises `#PF` with `P=1 U/S=1 I/D=1` (`0x15`) and pushed
+/// `CS=USER_CODE_SEL`, exactly the frame `pf_cpl3_frame_verdict` pins.
+#[must_use]
+pub fn user_supervisor_fetch_target() -> u64 {
+    exception_handler_rust as *const () as usize as u64
+}
+
+/// Rust body of the CPL3 `int 0x80` entry stub (S11 #57).
+///
+/// The asm stub maps the syscall ABI `rax`/`rdi`/`rsi`/`rdx` onto the Win64
+/// argument registers, calls this function, and `iretq`s the returned `rax`
+/// back to CPL3. Dispatch goes through [`syscall::enter`] (the one live
+/// entry, with an IRQ guard), so the gate, identity source, and switch-away
+/// contract are the same ones host tests pin. `AbiVersion` is the proof call
+/// (`rax = 1 -> rax = 1`); `Exit` is out of scope here and fails loud with
+/// `SYSCALL ok=0`, returning a negative code instead of resuming.
+#[no_mangle]
+pub extern "C" fn syscall_handler_rust(number: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    let mut emit = |byte: u8| -> Result<(), core::convert::Infallible> {
+        uart::com1_write_byte(byte);
+        Ok(())
+    };
+    #[cfg(not(test))]
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
+    #[cfg(test)]
+    let mut owned_table = crate::process::ProcessTable::new();
+    #[cfg(test)]
+    let table = &mut owned_table;
+    // SAFETY: post-EBS single-threaded interrupt-gate context (IF=0); the
+    // token is asm-free and records the existing `cli` contract.
+    let gate = unsafe { cpu::IrqGuard::enter() };
+    let call = syscall::RawSyscall::new(number, [a0, a1, a2]);
+    let outcome = syscall::enter(
+        table,
+        call,
+        &gate,
+        |_space| RefusingUserMemory,
+        |_resource| false,
+    );
+    match outcome {
+        syscall::EntryOutcome::Return(Ok(ret)) => {
+            let _ = write_syscall_line(true, number, ret, &mut emit);
+            ret
+        }
+        syscall::EntryOutcome::Return(Err(error)) => {
+            let code = error.code() as u64;
+            let _ = write_syscall_line(false, number, code, &mut emit);
+            code
+        }
+        syscall::EntryOutcome::SwitchAway(_deferred) => {
+            // Out of scope for the ABI handshake probe: fail closed rather
+            // than resume a process this table never owned. `Exit` cannot be
+            // dispatched by `AbiVersion`, so this arm is unreachable live.
+            let _ = write_syscall_line(false, number, 0, &mut emit);
+            0
+        }
+    }
+}
+
 /// Fail-closed live-`#PF` U/S verdict (S09 slice2b, REVIEW #622 risk 3).
 ///
 /// The S09 `USER` line is classifier-only (`classify_access` `Err` returns),
@@ -413,17 +518,19 @@ pub fn pf_branch_is_cpl3(cs_raw: u64) -> bool {
 ///    [`PF_PROBE_ADDR`] guard, so this arm emits `PFUS ok=<0|1> us=0 w=0
 ///    p=0` via the combined [`pf_cpl0_probe_verdict`] (vector + U/S=0 +
 ///    CR2 + CPL0 — REVIEW #803 residual 1 now live), then `iretq`s to
-///    CPL3 at the supervisor `772` RIP (S09 slice2cg entry).
-/// 2. **Live CPL3** (`cs & 3 == 3`): the CPL3 fetch of that S-bit page
-///    faults U/S=1, P=1 with no PTE surgery, so this arm emits
-///    `PFCPL ok=1 us=1 cpl=3` via [`pf_cpl_verdict`] and chains into an
-///    intentional `#DE`.
+///    CPL3 at the mapped U+X `USER_CODE` page (S11 #57; S09 slice2cg entry).
+/// 2. **Live CPL3** (`cs & 3 == 3`): the live user program runs `int 0x80`
+///    (ABI version -> `SYSCALL ok=1`) and then jumps to a supervisor-only
+///    page, whose CPL3 fetch faults U/S=1, P=1 with no PTE surgery. This
+///    arm emits `PFCPL ok=1 us=1 cpl=3` via [`pf_cpl_verdict`] and chains
+///    into an intentional `#DE`.
 ///
 /// REVIEW #803 residual (2): the `iretq` user stack is now the mapped
 /// `USER_STACK` (`USTACK ok=1` valid after S09 #37 re-enabled the live
 /// PD-split swap) — the S-bit supervisor fetch still faults before any
-/// stack use, so this arm stays one-way. True CPL3 entry (executing user
-/// code) needs the owed user-mode code mapping.
+/// user instruction runs, so this arm stays one-way. The RIP is the mapped
+/// `USER_CODE` page: this one boot proves real CPL3 execution, the DPL3
+/// syscall path, and the S-bit supervisor-fetch containment.
 #[no_mangle]
 pub extern "C" fn exception_handler_pf_rust(vector: u64, code: u64, cr2: u64, cs_raw: u64) -> ! {
     // Port I/O is a safe wrapper now (`uart::write_pf_line`); only the
@@ -466,34 +573,36 @@ pub extern "C" fn exception_handler_pf_rust(vector: u64, code: u64, cr2: u64, cs
         let (cpl0_ok, us, _cpl) = pf_cpl0_probe_verdict(vector, code, cr2, cs);
         let (_us_ok, _us, w, p) = pf_us_verdict(code, cr2);
         write_pfus_line(cpl0_ok, us, w, p);
-        // CPL3 entry (S09 slice2cg, moved here from `bring_up`): `iretq` to
+        // CPL3 entry (S09 slice2cg, moved here from `bring_up`; S11 #57
+        // retargets the RIP to the executable `USER_CODE` page): `iretq` to
         // CPL3 (CS 0x1B / SS 0x23, RFLAGS 0x202, user-stack top) at the
-        // supervisor `772` RIP below. CPL3 fetch of the S-bit page faults
-        // U/S=1, P=1 before a single user instruction runs, so the CPL3 arm
-        // above emits `PFCPL ok=1 us=1 cpl=3` and chains #DE -> park.
+        // mapped U+X code page. The user program runs `int 0x80` (ABI
+        // version) and then jumps to a supervisor-only page, so the second
+        // fault is still the S-bit fetch this arm pins (`PFCPL ok=1 us=1
+        // cpl=3`, `PFFRAME cs=0x1b ec=0x15`) and chains #DE -> park. If the
+        // code page was never mapped/executable the program cannot run, the
+        // `SYSCALL` hard-require goes missing, and e2e fails loudly.
         // SAFETY: post-EBS guest, `cli` in effect; `TSS.rsp0` wired in
         // `load_gdt` absorbs the CPL3->0 push; selectors/RFLAGS pin the
         // host-tested `iretq_frame_for` shape (CS 0x1B, SS 0x23, 0x202).
-        // `rax` MUST be plain `out`, never `lateout`: the `lea` writes
-        // `rax` BEFORE `push {u_ss}` reads its input, so `lateout` lets the
-        // compiler stash SS in `rax` and the `lea` clobbers it (pushed SS
-        // became the RIP with garbage RPL -> silent triple-fault; found via
-        // objdump on slice2cg).
+        // The RIP is a plain `in` operand; `rax` stays an `out` clobber
+        // because the pushes may use it (the slice2cg `lea`/`lateout` bug
+        // no longer applies).
+        let user_rip = cpu::user_code_base();
         let user_rsp = cpu::user_stack_top_for(cpu::user_stack_base());
         unsafe {
             core::arch::asm!(
-                "lea rax, [rip + 772f]",
                 "push {u_ss}",
                 "push {u_rsp}",
                 "push {u_rflags}",
                 "push {u_cs}",
-                "push rax",
+                "push {u_rip}",
                 "iretq",
-                "772:",
                 u_ss = in(reg) u64::from(USER_DATA_SEL),
                 u_rsp = in(reg) user_rsp,
                 u_rflags = in(reg) cpu::USER_RFLAGS,
                 u_cs = in(reg) u64::from(USER_CODE_SEL),
+                u_rip = in(reg) user_rip,
                 out("rax") _,
             );
             loop {
@@ -554,12 +663,57 @@ macro_rules! pf_isr_stub_asm {
     };
 }
 
+/// Shared CPL3 `int 0x80` entry stub source (AT&T, S11 #57).
+///
+/// On a privilege-changing `int`, the CPU pushes
+/// `SS, RSP, RFLAGS, CS, RIP` on `TSS.rsp0` and enters at CPL0 with IF
+/// cleared (interrupt gate). The stub saves the caller-saved registers it
+/// re-purposes for the Win64 call, maps the syscall ABI
+/// (`rax/rdi/rsi/rdx`) onto `RCX/RDX/R8/R9`, calls the Rust handler, restores
+/// every user register except `RAX` (the returned value), and `iretq`s.
+///
+/// Alignment: `rsp0` is 16-byte aligned and the CPU pushed 5 qwords (40), so
+/// the entry RSP is `8 mod 16`; six saved registers keep it at `8 mod 16`,
+/// and `sub rsp, 40` makes it 16-byte aligned with the 32-byte shadow space
+/// the Microsoft x64 ABI requires. Host tests assert these instructions.
+macro_rules! syscall_isr_stub_asm {
+    () => {
+        r#"
+    .global baseos_isr_syscall
+    baseos_isr_syscall:
+        push rcx
+        push rdx
+        push r8
+        push r9
+        push r10
+        push r11
+        mov r10, rdx
+        mov rcx, rax
+        mov rdx, rdi
+        mov r8, rsi
+        mov r9, r10
+        sub rsp, 40
+        call syscall_handler_rust
+        add rsp, 40
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rdx
+        pop rcx
+        iretq
+    "#
+    };
+}
+
 // Guest-only asm: never linked into host `cargo test` builds (the host
 // harness links std and must not emit `lidt`/`lgdt`/`div` traps).
 #[cfg(not(test))]
 core::arch::global_asm!(de_isr_stub_asm!());
 #[cfg(not(test))]
 core::arch::global_asm!(pf_isr_stub_asm!());
+#[cfg(not(test))]
+core::arch::global_asm!(syscall_isr_stub_asm!());
 
 /// Guest-only CPU bring-up + timer multi-tick + scheduler quantum feed +
 /// live `#PF` proof (S07 slice15; slice19: IRQ-owned static scheduler;
@@ -1041,6 +1195,75 @@ mod tests {
     }
 
     #[test]
+    fn syscall_isr_stub_maps_abi_to_win64_and_returns_via_iretq() {
+        // S11 #57: the entry stub must (a) preserve every caller-saved
+        // register the user did not route through the ABI, (b) map
+        // `rax/rdi/rsi/rdx` onto Win64 `RCX/RDX/R8/R9`, (c) reserve the
+        // 32-byte shadow space with 16-byte alignment (entry is 8 mod 16
+        // after the CPU's five-qword frame plus six pushes), and (d) return
+        // with `iretq` so `rax` resumes the user program.
+        let stub = syscall_isr_stub_asm!();
+        for line in [
+            "push rcx", "push rdx", "push r8", "push r9", "push r10", "push r11",
+        ] {
+            assert!(stub.contains(line), "stub must save {line}: {stub}");
+        }
+        for line in [
+            "mov r10, rdx",
+            "mov rcx, rax",
+            "mov rdx, rdi",
+            "mov r8, rsi",
+        ] {
+            assert!(stub.contains(line), "stub must map {line}: {stub}");
+        }
+        assert!(
+            stub.contains("mov r9, r10"),
+            "third ABI arg (rsi) must reach the fourth Win64 arg: {stub}"
+        );
+        assert!(
+            stub.contains("sub rsp, 40"),
+            "32B shadow space + 8B realign required (entry is 8 mod 16): {stub}"
+        );
+        assert!(
+            stub.contains("call syscall_handler_rust"),
+            "stub must call the dispatch body: {stub}"
+        );
+        assert!(
+            stub.contains("iretq"),
+            "stub must resume CPL3 via iretq: {stub}"
+        );
+        assert_eq!(stub.matches("push ").count(), 6, "unbalanced saves: {stub}");
+        assert_eq!(
+            stub.matches("pop ").count(),
+            6,
+            "unbalanced restores: {stub}"
+        );
+    }
+
+    #[test]
+    fn write_syscall_line_pins_gate_shape() {
+        // e2e gate: `SYSCALL ok=1 n=1 ret=1`. The guest writer must emit
+        // exactly this shape so `boot-uefi.ps1` cannot match a partial line.
+        let mut bytes = std::string::String::new();
+        write_syscall_line(true, 1, 1, &mut |b| -> Result<(), ()> {
+            bytes.push(b as char);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bytes, "SYSCALL ok=1 n=1 ret=1\n");
+        let mut refused = std::string::String::new();
+        write_syscall_line(false, 3, (-22_i64) as u64, &mut |b| -> Result<(), ()> {
+            refused.push(b as char);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            refused,
+            format!("SYSCALL ok=0 n=3 ret={}\n", (-22_i64) as u64)
+        );
+    }
+
+    #[test]
     fn idt_pf_gate_round_trips_handler_address() {
         // Same encoding contract as the `#DE` gate, for vector 14: split
         // offset fields reassemble, present interrupt gate, kernel code
@@ -1415,13 +1638,18 @@ mod tests {
             "bring_up_cpu_and_prove_exception",
             "baseos_isr_div0",
             "baseos_isr_pf",
+            "baseos_isr_syscall",
+            "install_user_code_program",
+            "syscall_handler_rust",
+            "SYSCALL_TABLE",
         ] {
             assert!(DOC.contains(site), "inventory must document {site}");
         }
         for row in [
             "| A1 |", "| A2 |", "| A3 |", "| A4 |", "| A5 |", "| A6 |", "| A7 |", "| A8 |",
             "| A9 |", "| A10 |", "| A11 |", "| D1 |", "| D2 |", "| D3 |", "| D4 |", "| D5 |",
-            "| D6 |", "| D7 |", "| D8 |", "| D9 |", "| D10 |", "| D11 |", "| D12 |",
+            "| D6 |", "| D7 |", "| D8 |", "| D9 |", "| D10 |", "| D11 |", "| D12 |", "| D13 |",
+            "| D14 |", "| D15 |",
         ] {
             assert!(DOC.contains(row), "inventory must keep row {row}");
         }

@@ -7245,3 +7245,55 @@ Format per entry (per `implementation-guide.md` §31):
   live e2e slice (USER_CODE static + `invlpg` + IDT 0x80 DPL3 stub ->
   `syscall::enter` -> supervisor-fetch fault + `boot-uefi.ps1` gate + QEMU).
   The guest call site now has exactly one function to call.
+
+### slice 3q -- live CPL3 `int 0x80` e2e; USER at every paging level (#57, REVIEW #982/#983)
+
+- **Decision:** land the whole #57 proof in one commit. `USER_IMAGE` is one
+  `align(4096)` BSS blob; `user_stack_base()` aligns it up to a 2 MiB firmware
+  leaf and `user_code_base()` is the next 4 KiB page, so stack+code share one
+  split leaf. `install_user_code_program()` writes the 19-byte
+  `mov eax,1; int 0x80; mov rax,<supervisor target>; jmp rax` program **before**
+  the U-map split (firmware identity map still writable), then
+  `install_user_code_mapping()` rewrites only the code PTE to U+X through the
+  sole `map_user_code_beside_stack_from_root` entry and `invlpg`s the VA.
+  `fill_idt` wires vector `0x80` to a DPL3 interrupt gate whose stub
+  (`baseos_isr_syscall`) maps `rax/rdi/rsi/rdx` to Win64 and calls
+  `syscall_handler_rust` -> `syscall::enter`; `AbiVersion` returns `rax=1`,
+  `iretq` resumes CPL3, then the program jumps to a supervisor-only page and
+  the existing `PFFRAME cs=0x1b ec=0x15` containment fires. `UCODE ok=1
+  stage=0` and `SYSCALL ok=1 n=1 ret=1` are now hard-required by
+  `boot-uefi.ps1` (with ok=0/nonzero-stage/missing-pte/ret=0 negatives in
+  `test-boot-uefi-gates.ps1`, 130/130).
+- **Why:** REVIEW #982 found no guest call site and a gate gap; REVIEW #983
+  measured the first CPL3 fetch faulting (`ec=0x15`) at the mapped code page
+  with no `SYSCALL` line. `UCODE pte=0xdc04065` proved the *leaf* was
+  P+U+A+D, so the fault came from a supervisor upper-level entry: x86 requires
+  `U/S=1` at every paging level. `encode_pd_table_entry` hardcoded
+  `USER=0` and `build_shadow_chain` preserved OVMF's supervisor PML4/PDPT
+  entries, so the USER leaves were unreachable at CPL3. The software
+  `USTACK` walker only decodes the leaf, which is why it reported `valid`.
+- **Alternatives:** change only the split-PD entry (rejected: PML4/PDPT may
+  still be supervisor — the live fault cannot distinguish which level);
+  weaken the CPL3 proof back to a supervisor fetch target (rejected: does not
+  prove real CPL3 execution or the DPL3 gate); map a fresh user frame for the
+  code page (rejected: #969 condition 5 forbids silent fresh frames); gate on
+  `UCODE` alone (rejected: a mapped page of zeros still passes).
+- **Expected:** kernel 301/0/1; workspace 406/0/1 (21+74+301+4+4+2); gate
+  test 130/130; fmt + host/guest clippy clean; QEMU `UEFI BOOT PASS` with
+  `UCODE ok=1 stage=0`, `SYSCALL ok=1 n=1 ret=1`, then
+  `PFFRAME ok=1 cs=0x1b ec=0x15` and `EXC ok=1`.
+- **Measured (2026-11-11, Win11):** kernel 301 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 406 passed / 0 failed / 1 ignored
+  (21+74+301+4+4+2); gate test `GATE TEST PASS (130/130)`; fmt clean; host
+  clippy `-p baseos-kernel --all-targets` clean; guest clippy
+  `-p baseos-boot-uefi --target x86_64-unknown-uefi` clean. QEMU serial:
+  `UCODE ok=1 stage=0 code=0xdc04000 stack=0xdc00000 pte=0xdc04065`,
+  `SYSCALL ok=1 n=1 ret=1`, `PF ... code=0x15 addr=0xdbb5e60`,
+  `PFCPL ok=1 us=1 cpl=3`, `PFFRAME ok=1 cs=0x1b ec=0x15`, `EXC ok=1`,
+  `UEFI BOOT PASS`.
+- **Final:** #57 live CPL3 syscall entry proven end-to-end. The first CPL3
+  instruction executes real user bytes, `int 0x80` reaches dispatch and
+  returns `rax=1`, and the post-return supervisor fetch is contained. New
+  host pins: `split_swap_preserves_user_scoping_and_pd_encoding` (PD pointer
+  USER) and `build_shadow_chain_relinks_one_path_preserving_translation`
+  (PML4/PDPT USER promotion, decoys untouched).

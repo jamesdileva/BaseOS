@@ -135,10 +135,30 @@ struct Ring0Stack([u8; RING0_STACK_LEN]);
 /// boundary if firmware places BSS unluckily — the store refuses fail-closed
 /// (`ok=0`, nothing written) and e2e fails loudly; measured OVMF placement
 /// is single-PT (this slice's QEMU proof).
+/// Encoded length of the executable `USER_CODE` page for the CPL3
+/// `int 0x80` e2e (S11 #57). One 4 KiB leaf.
+pub const USER_CODE_LEN: usize = 4096;
+
+/// Firmware identity-map leaf size the split-leaf resolver keys on.
+pub const USER_IMAGE_LEAF: u64 = 2 * 1024 * 1024;
+
+/// Combined CPL3 user image capacity (S11 #57): one 2 MiB leaf plus 64 KiB of
+/// slack. The stack base is aligned **up** to the next 2 MiB boundary at
+/// runtime ([`user_stack_base`]), so the 16 KiB stack + 4 KiB code always land
+/// inside the same firmware leaf and inside this blob. Separate statics can
+/// straddle the boundary (measured live: stack `0xddf9000`, code `0xde02000`
+/// landed in different leaves and the resolver refused fail-closed).
+///
+/// The blob is only `align(4096)`: aligning the *struct* to 2 MiB makes the
+/// pinned rustc/LLVM (1.98.0) codegen die with `STATUS_ILLEGAL_INSTRUCTION`
+/// (any `repr(align)` above 4 KiB reproduces), so the alignment is done on
+/// the address instead of the type.
+pub const USER_IMAGE_LEN: usize = (2 * 1024 * 1024) as usize + 64 * 1024;
+
 #[cfg(not(test))]
 #[allow(dead_code)]
 #[repr(C, align(4096))]
-struct UserStack([u8; USER_STACK_LEN]);
+struct UserImage([u8; USER_IMAGE_LEN]);
 
 /// RFLAGS image for a future `iretq` to CPL3 (S09 slice2m, #30 remainder):
 /// bit 1 always-1 + IF (bit 9) set, everything else clear (IOPL 0, VM 0,
@@ -1286,7 +1306,7 @@ where
     F: Fn(u64) -> Option<&'a [u64; 512]>,
 {
     let nxe_enabled = efer_nxe_enabled(read_efer());
-    let base = core::ptr::addr_of!(USER_STACK) as u64;
+    let base = user_stack_base();
     user_stack_walk_ok(user_stack_walk_report(pml4_base, base, lookup, nxe_enabled))
 }
 
@@ -1412,21 +1432,24 @@ const _: () = {
 #[cfg(not(test))]
 static mut RING0_STACK: Ring0Stack = Ring0Stack([0; RING0_STACK_LEN]);
 
-/// Future CPL3 user stack (S09 slice2t, #30 remainder): 16 KiB zero blob.
-/// Not wired anywhere this slice (no page-table mapping, no `iretq` RSP),
-/// so the bytes are pure BSS growth with no guest behavior change.
+/// Combined CPL3 user stack + code BSS blob (S11 #57): `USER_IMAGE_LEN` zero
+/// bytes; [`user_stack_base`] aligns the base up to a 2 MiB leaf boundary and
+/// the 16 KiB stack + 4 KiB code live in the first 20 KiB of that leaf.
 #[cfg(not(test))]
 #[allow(dead_code)]
-static mut USER_STACK: UserStack = UserStack([0; USER_STACK_LEN]);
+static mut USER_IMAGE: UserImage = UserImage([0; USER_IMAGE_LEN]);
 
 /// Live base of the future CPL3 user stack (S09 slice2av, #30 remainder):
-/// the guest-only `USER_STACK` BSS address the live `USTACK` probe walks.
-/// Guest-only (`cfg(not(test))` — the host has no firmware BSS); post-EBS
-/// only, on the boot thread. Pure address load, no mapping installed yet.
+/// the guest-only `USER_IMAGE` BSS address, aligned up to the next 2 MiB
+/// firmware leaf boundary (S11 #57) so the stack and code page share one
+/// split leaf. Guest-only (`cfg(not(test))` — the host has no firmware BSS);
+/// post-EBS only, on the boot thread.
 #[cfg(not(test))]
 #[must_use]
 pub fn user_stack_base() -> u64 {
-    core::ptr::addr_of!(USER_STACK) as u64
+    let start = core::ptr::addr_of!(USER_IMAGE) as u64;
+    let leaf = USER_IMAGE_LEAF;
+    (start + leaf - 1) & !(leaf - 1)
 }
 
 /// Host-test stub: efi_main never runs on the host, but it must compile
@@ -1435,6 +1458,91 @@ pub fn user_stack_base() -> u64 {
 #[must_use]
 pub fn user_stack_base() -> u64 {
     0
+}
+
+/// Live base of the future CPL3 `USER_CODE` page (S11 #57). Guest-only; the
+/// code page follows the 16 KiB stack inside the same 2 MiB-aligned leaf of
+/// [`UserImage`], so the split-leaf resolver can map it beside the stack
+/// through [`map_user_code_beside_stack_from_root`].
+#[cfg(not(test))]
+#[must_use]
+pub fn user_code_base() -> u64 {
+    user_stack_base() + USER_STACK_LEN as u64
+}
+
+/// Host-test stub: the host has no firmware BSS.
+#[cfg(test)]
+#[must_use]
+pub fn user_code_base() -> u64 {
+    0
+}
+
+/// Encoded length of the live CPL3 `int 0x80` probe program (S11 #57).
+pub const USER_SYSCALL_PROGRAM_LEN: usize = 19;
+
+/// Encode the CPL3 ABI-version probe program (S11 #57):
+///
+/// ```text
+/// mov eax, 1          ; rax = SyscallNumber::AbiVersion.raw()
+/// int 0x80            ; DPL3 gate -> kernel stub -> syscall::enter
+/// mov rax, target     ; present supervisor-only executable address
+/// jmp rax             ; CPL3 fetch of an S-bit page -> #PF U/S=1 P=1 I/D=1
+/// ```
+///
+/// Pure so host tests pin the exact bytes the guest writes. The `int 0x80`
+/// result (`rax = 1`) is the live dispatch proof; the trailing jump is the
+/// supervisor-fetch isolation proof that keeps the existing `PFFRAME`
+/// verdict (`cs=0x1b ec=0x15`) unchanged.
+#[must_use]
+pub fn user_syscall_program_bytes(target: u64) -> [u8; USER_SYSCALL_PROGRAM_LEN] {
+    let mut program = [0u8; USER_SYSCALL_PROGRAM_LEN];
+    // B8 imm32: `mov eax, 1` (ABI version; writing eax zero-extends rax).
+    program[0] = 0xB8;
+    program[1..5].copy_from_slice(&1u32.to_le_bytes());
+    // CD 80: `int 0x80`.
+    program[5] = 0xCD;
+    program[6] = 0x80;
+    // 48 B8 imm64: `mov rax, target`.
+    program[7] = 0x48;
+    program[8] = 0xB8;
+    program[9..17].copy_from_slice(&target.to_le_bytes());
+    // FF E0: `jmp rax`.
+    program[17] = 0xFF;
+    program[18] = 0xE0;
+    program
+}
+
+/// Write the CPL3 probe program into the `USER_CODE` BSS page (S11 #57).
+/// Returns `false` if the program cannot fit (build-time impossible) so the
+/// caller fails closed instead of executing a truncated program.
+///
+/// The write must land **before** [`map_user_code_beside_stack_from_root`]
+/// rewrites the leaf to U+X (read-only): the boot caller runs it before the
+/// U-map/split install, while the firmware identity mapping is writable.
+///
+/// # Safety
+/// Guest-only, post-EBS, single-threaded boot thread; `user_code_base()` is
+/// the identity-mapped `USER_CODE` BSS page and no other reference exists.
+#[cfg(not(test))]
+pub unsafe fn install_user_code_program(target: u64) -> bool {
+    if USER_SYSCALL_PROGRAM_LEN > USER_CODE_LEN {
+        return false;
+    }
+    let program = user_syscall_program_bytes(target);
+    let dst = user_code_base() as *mut u8;
+    // SAFETY: caller contract above; source/destination do not overlap and
+    // `USER_SYSCALL_PROGRAM_LEN <= USER_CODE_LEN`.
+    unsafe { core::ptr::copy_nonoverlapping(program.as_ptr(), dst, program.len()) };
+    true
+}
+
+/// Host-test stub: the host has no firmware BSS to write.
+///
+/// # Safety
+/// Host `cargo test` only.
+#[cfg(test)]
+pub unsafe fn install_user_code_program(_target: u64) -> bool {
+    false
 }
 
 #[cfg(not(test))]
@@ -1489,7 +1597,6 @@ impl IdtEntry {
     /// DPL3 present interrupt gate: identical encoding except the
     /// descriptor privilege level, so a CPL3 `int n` is allowed through
     /// instead of raising `#GP` (S11 slice3 #57).
-    #[allow(dead_code)]
     const fn from_handler_dpl3(handler: u64, selector: u16) -> Self {
         Self::with_type_attr(handler, selector, 0xEE)
     }
@@ -1553,10 +1660,9 @@ pub(crate) const fn gate_for(handler: u64) -> IdtEntry {
 /// still runs at CPL0 because the selector [`KERNEL_CODE_SEL`] has DPL0 and
 /// the gate type is an interrupt gate, so the CPU clears IF on entry.
 ///
-/// Pure encoding, host-pinned by tests. The live wiring (entry stub +
-/// `USER_CODE`) stays gated until the same-commit e2e slice, so landing this
-/// constructor cannot make unverified CPL3 code executable (REVIEW #967).
-#[allow(dead_code)]
+/// Pure encoding, host-pinned by tests. `fill_idt` wires this gate to the
+/// live `baseos_isr_syscall` stub in the same slice as `USER_CODE` (S11 #57),
+/// so the constructor and its only consumer cannot drift apart.
 pub(crate) const fn syscall_gate_for(handler: u64) -> IdtEntry {
     IdtEntry::from_handler_dpl3(handler, KERNEL_CODE_SEL)
 }
@@ -2101,6 +2207,10 @@ extern "C" {
     /// Wired into the IDT by [`load_idt`] below; still `cli` so it never
     /// fires until the PIC/PIT/`sti` slice lands.
     fn baseos_isr_timer();
+    /// S11 #57: CPL3 `int 0x80` entry stub (defined in `lib.rs`
+    /// `global_asm!`). Wired by [`load_idt`] through the DPL3
+    /// [`syscall_gate_for`] encoding.
+    fn baseos_isr_syscall();
 }
 
 /// Number of IDT vectors the guest table covers (S07 slice13, extended by
@@ -2177,28 +2287,31 @@ pub(crate) unsafe fn load_gdt() {
 }
 
 /// Fill the IDT slots wired this slice: `#DE` (0), `#PF` (14) and timer
-/// IRQ0 (32), all via the DPL0 [`gate_for`] encoding. Every other slot keeps
-/// its [`IdtEntry::missing`] default, including [`super::VECTOR_SYSCALL`]
-/// (`0x80`) until the live CPL3 entry slice wires it explicitly.
+/// IRQ0 (32) via the DPL0 [`gate_for`] encoding, plus the software syscall
+/// vector [`super::VECTOR_SYSCALL`] (`0x80`) via the DPL3
+/// [`syscall_gate_for`] encoding (S11 #57). Every other slot keeps its
+/// [`IdtEntry::missing`] default.
 ///
 /// Extracted from [`load_idt`] so the host can pin the *real* fill routine
 /// rather than asserting on a fresh [`IdtEntry::missing`] value (REVIEW #969
 /// nit: the old `stays_unwired` test proved nothing about the table). Host
 /// tests build an `entries` array, call this with dummy handler addresses,
-/// and assert both the wired gates and that `0x80` is still absent.
+/// and assert both the wired gates and the DPL3 syscall gate.
 fn fill_idt(
     entries: &mut [IdtEntry; IDT_VECTORS],
     de_handler: u64,
     pf_handler: u64,
     timer_handler: u64,
+    syscall_handler: u64,
 ) {
     entries[super::VECTOR_DE] = gate_for(de_handler);
     entries[super::VECTOR_PF] = gate_for(pf_handler);
     entries[VECTOR_TIMER] = gate_for(timer_handler);
+    entries[super::VECTOR_SYSCALL] = syscall_gate_for(syscall_handler);
 }
 
-/// Populate `#DE` (vector 0) + `#PF` (vector 14) + timer IRQ0 (vector 32)
-/// and `lidt` the table.
+/// Populate `#DE` (vector 0) + `#PF` (vector 14) + timer IRQ0 (vector 32) +
+/// DPL3 syscall gate (vector `0x80`) and `lidt` the table.
 ///
 /// The timer gate is a present DPL0 interrupt gate (type `0xE`, same
 /// [`gate_for`] encoding as the exception gates): on delivery the CPU
@@ -2210,8 +2323,9 @@ fn fill_idt(
 /// # Safety
 /// Same guest-only contract as [`load_gdt`]: `IDT` static must outlive the
 /// CPU, gates target [`baseos_isr_div0`] / [`baseos_isr_pf`] /
-/// [`baseos_isr_timer`] in the kernel code segment (via [`gate_for`]), and
-/// `cli` is already in effect so unhandled vectors cannot fire this slice.
+/// [`baseos_isr_timer`] / [`baseos_isr_syscall`] in the kernel code segment
+/// (via [`gate_for`] / [`syscall_gate_for`]), and `cli` is already in effect
+/// so unhandled vectors cannot fire this slice.
 /// Host builds are a no-op; e2e proves BOTH exception gates (`PF ok=1` via
 /// the live probe touch, then `EXC ok=1` via the chained `#DE`).
 #[cfg(not(test))]
@@ -2219,11 +2333,13 @@ pub(crate) unsafe fn load_idt() {
     let de_handler = baseos_isr_div0 as *const () as u64;
     let pf_handler = baseos_isr_pf as *const () as u64;
     let timer_handler = baseos_isr_timer as *const () as u64;
+    let syscall_handler = baseos_isr_syscall as *const () as u64;
     fill_idt(
         &mut (*core::ptr::addr_of_mut!(IDT)).entries,
         de_handler,
         pf_handler,
         timer_handler,
+        syscall_handler,
     );
     let ptr = DescriptorTablePointer {
         limit: (core::mem::size_of::<Idt>() - 1) as u16,
@@ -2451,6 +2567,35 @@ mod tests {
         // the gate lives at the call site per the `# Preconditions` doc.
         let frame = iretq_frame_for(0x1_0000, top);
         assert_eq!((frame.rip, frame.rsp), (0x1_0000, top));
+    }
+
+    #[test]
+    fn user_code_page_is_one_isolated_4k_leaf() {
+        // S11 #57: the executable page must be exactly one 4 KiB leaf so the
+        // combined resolver's distinct-slot/distinct-frame checks are
+        // meaningful. Host builds have no BSS, so only the const + stub pin.
+        assert_eq!(USER_CODE_LEN, 4096);
+        assert_eq!(USER_CODE_LEN % 4096, 0);
+        assert_eq!(user_code_base(), 0, "host stub has no firmware BSS");
+    }
+
+    #[test]
+    fn user_syscall_program_pins_abi_version_int80_and_supervisor_jump() {
+        // S11 #57: the guest writes these exact bytes. `mov eax,1` selects
+        // `SyscallNumber::AbiVersion`, `int 0x80` enters the DPL3 gate, then
+        // `mov rax,target; jmp rax` forces the CPL3 supervisor-fetch fault
+        // the existing PFFRAME verdict pins.
+        let target = 0x0000_0000_1234_5678u64;
+        let program = user_syscall_program_bytes(target);
+        assert_eq!(program.len(), USER_SYSCALL_PROGRAM_LEN);
+        assert_eq!(&program[0..5], &[0xB8, 1, 0, 0, 0], "mov eax, 1");
+        assert_eq!(&program[5..7], &[0xCD, 0x80], "int 0x80");
+        assert_eq!(&program[7..9], &[0x48, 0xB8], "mov rax, imm64");
+        assert_eq!(&program[9..17], &target.to_le_bytes());
+        assert_eq!(&program[17..19], &[0xFF, 0xE0], "jmp rax");
+        assert!(program.len() <= USER_CODE_LEN);
+        // Host builds cannot write the (absent) firmware BSS.
+        assert!(!unsafe { install_user_code_program(target) });
     }
 
     #[test]
@@ -3726,8 +3871,8 @@ mod tests {
         // S11 slice3 #57: a CPL3 `int 0x80` only passes the IDT when the
         // gate DPL is 3 (`0xEE`). The handler still runs at CPL0 because the
         // selector is the DPL0 kernel code segment and the gate is an
-        // interrupt gate (IF cleared on entry). Host-pinned encoding only:
-        // `load_idt` does not wire this gate until the e2e slice.
+        // interrupt gate (IF cleared on entry). `fill_idt` wires it to the
+        // live stub (see the fill test below).
         let handler = 0x0000_0000_FEED_FACE_u64;
         let e = syscall_gate_for(handler);
         assert_eq!(e.handler_offset(), handler);
@@ -3745,15 +3890,14 @@ mod tests {
     }
 
     #[test]
-    fn fill_idt_wires_de_pf_timer_and_leaves_syscall_missing() {
-        // REVIEW #969 nit: exercise the REAL fill routine `load_idt` uses,
-        // not a fresh `IdtEntry::missing()` value. This proves the table the
-        // guest loads has DE/PF/timer present and `0x80` still absent, so an
-        // accidental CPL3 `int 0x80` cannot reach an unverified entry path
-        // before the same-commit e2e slice wires it.
+    fn fill_idt_wires_de_pf_timer_and_dpl3_syscall() {
+        // Exercise the REAL fill routine `load_idt` uses, not a fresh
+        // `IdtEntry::missing()` value. The table the guest loads must have
+        // DE/PF/timer present at DPL0 and `0x80` present at DPL3, so a CPL3
+        // `int 0x80` can only reach the live stub (S11 #57).
         let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
-        let (de, pf, timer) = (0x1111u64, 0x2222u64, 0x3333u64);
-        fill_idt(&mut entries, de, pf, timer);
+        let (de, pf, timer, syscall) = (0x1111u64, 0x2222u64, 0x3333u64, 0x4444u64);
+        fill_idt(&mut entries, de, pf, timer, syscall);
         for (vector, handler) in [
             (super::super::VECTOR_DE, de),
             (super::super::VECTOR_PF, pf),
@@ -3764,11 +3908,14 @@ mod tests {
         }
         assert_eq!(super::super::VECTOR_SYSCALL, 0x80);
         assert!(core::hint::black_box(super::super::VECTOR_SYSCALL) < IDT_VECTORS);
+        let gate = &entries[super::super::VECTOR_SYSCALL];
+        assert_eq!(gate.handler_offset(), syscall);
         assert_eq!(
-            entries[super::super::VECTOR_SYSCALL].type_attr & 0x80,
-            0,
-            "0x80 must stay absent until the live entry slice"
+            gate.type_attr, 0xEE,
+            "0x80 is a present DPL3 interrupt gate"
         );
+        let selector = gate.selector;
+        assert_eq!(selector, KERNEL_CODE_SEL, "handler stays ring 0");
     }
 
     #[test]

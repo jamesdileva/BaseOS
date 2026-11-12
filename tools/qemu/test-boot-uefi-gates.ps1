@@ -34,6 +34,10 @@
   USTACK (S09 #37 live PD-split swap re-enabled: ok=1 valid wired gate):
   ok=1 label=valid passes; ok=0 / wrong-label (perms-refused|walk-failed) /
   missing label / ok=10 / newline-split fail (fail-closed value gate).
+  UCODE (S11 #57 live CPL3 code page): ok=1 stage=0 ... pte=0x... passes;
+  ok=0 / nonzero stage / missing pte / ok=10 / newline-split fail.
+  SYSCALL (S11 #57 live `int 0x80` dispatch proof): ok=1 n=1 ret=1 passes;
+  ok=0 / ret=0 / wrong n / missing ret / ok=10 / newline-split fail.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -67,6 +71,8 @@ $t = Get-Pat "trPat"
 $s = Get-Pat "ustackPat"
 $pr = Get-Pat "procPat"
 $ip = Get-Pat "ipcPat"
+$uc = Get-Pat "ucodePat"
+$sc = Get-Pat "syscallPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
 # so w=10 cannot match via the w=1 substring. Match the literal suffix
@@ -174,6 +180,22 @@ if (($yn -notlike '*TRYSTORE-NMI ok=1 *') -or (-not $yn.Contains('nmi=0[ \t]')) 
 # newline-split pairs all fail (fail-closed value gate).
 if (($s -notlike '*USTACK ok=1 *') -or (-not $s.Contains('[^\r\n]*label=valid')) -or ($s -notlike '*label=valid(\s|$)*')) {
   Write-Output "GATE TEST FAIL (USTACK pattern missing ok=1/valid-label tightening)"
+  exit 1
+}
+# S11 #57 live CPL3 `int 0x80` e2e. UCODE must carry the literal space after
+# `ok=1` (boundary), a same-line `stage=0` pin (nonzero stage = program write /
+# provenance / resolve / map failure), and a `pte=0x...(\s|$)` value pin so
+# ok=0 / nonzero-stage / missing-pte / ok=10 / newline-split pairs all fail.
+if ((-not $uc.Contains('UCODE ok=1 stage=0 ')) -or (-not $uc.Contains('[^\r\n]*code=0x[0-9a-f]+')) -or (-not $uc.Contains('[^\r\n]*pte=0x[0-9a-f]+(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (UCODE pattern missing ok=1/stage=0/code/pte tightening: $uc)"
+  exit 1
+}
+# SYSCALL is the load-bearing dispatch proof: literal space after `ok=1`
+# (boundary), same-line `n=1[ \t]` pin (mid-line: `\s` would match `\n` and
+# false-pass a split pair), and `ret=1(\s|$)` value pin so ok=0 / ret=0 /
+# wrong-number / missing-ret / ok=10 / newline-split pairs all fail.
+if (($sc -notlike '*SYSCALL ok=1 *') -or (-not $sc.Contains('n=1[ \t]ret=1')) -or ($sc -notlike '*ret=1(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (SYSCALL pattern missing ok=1/n=1/ret=1 tightening: $sc)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -307,6 +329,19 @@ $cases = @(
   @("S-nolabel", $s, "USTACK ok=1`n", $false, "missing label fails"),
   @("S-ten", $s, "USTACK ok=10 label=valid`n", $false, "ok=10 fails"),
   @("S-split", $s, "USTACK ok=1`n label=valid`n", $false, "newline-split fails"),
+  @("C-good", $uc, "UCODE ok=1 stage=0 code=0x7f0000001000 stack=0x7f0000002000 pte=0x8000000000000163`n", $true, "ok=1 stage=0 pte passes"),
+  @("C-ok0", $uc, "UCODE ok=0 stage=4 code=0x7f0000001000 stack=0x7f0000002000 pte=0xffffffffffffffff`n", $false, "ok=0 fails fail-closed"),
+  @("C-stage4", $uc, "UCODE ok=1 stage=4 code=0x7f0000001000 stack=0x7f0000002000 pte=0x163`n", $false, "nonzero stage fails"),
+  @("C-nopte", $uc, "UCODE ok=1 stage=0 code=0x7f0000001000 stack=0x7f0000002000`n", $false, "missing pte fails"),
+  @("C-ten", $uc, "UCODE ok=10 stage=0 code=0x7f0000001000 stack=0x7f0000002000 pte=0x163`n", $false, "ok=10 fails"),
+  @("C-split", $uc, "UCODE ok=1 stage=0 code=0x7f0000001000 stack=0x7f0000002000`n pte=0x163`n", $false, "newline-split fails"),
+  @("V-good", $sc, "SYSCALL ok=1 n=1 ret=1`n", $true, "ok=1 n=1 ret=1 passes"),
+  @("V-ok0", $sc, "SYSCALL ok=0 n=1 ret=0`n", $false, "ok=0 fails fail-closed"),
+  @("V-ret0", $sc, "SYSCALL ok=1 n=1 ret=0`n", $false, "ret=0 fails dispatch proof"),
+  @("V-n2", $sc, "SYSCALL ok=1 n=2 ret=1`n", $false, "wrong syscall number fails"),
+  @("V-ten", $sc, "SYSCALL ok=10 n=1 ret=1`n", $false, "ok=10 fails"),
+  @("V-noret", $sc, "SYSCALL ok=1 n=1`n", $false, "missing ret fails"),
+  @("V-split", $sc, "SYSCALL ok=1 n=1`n ret=1`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),
@@ -349,5 +384,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (117/117)"
+Write-Output "GATE TEST PASS (130/130)"
 exit 0
