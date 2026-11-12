@@ -34,6 +34,9 @@
   USTACK (S09 #37 live PD-split swap re-enabled: ok=1 valid wired gate):
   ok=1 label=valid passes; ok=0 / wrong-label (perms-refused|walk-failed) /
   missing label / ok=10 / newline-split fail (fail-closed value gate).
+  UMAP (S11 REVIEW #988 finding 1 split-leaf U/S audit): ok=1 stage=0
+  pd=0x... usplit=0 passes; ok=0 / nonzero stage / missing usplit /
+  usplit=1 / missing pd / ok=10 / newline-split fail (fail-closed value gate).
   UCODE (S11 #57 live CPL3 code page): ok=1 stage=0 ... pte=0x... passes;
   ok=0 / nonzero stage / missing pte / ok=10 / newline-split fail.
   SYSCALL (S11 #57 live `int 0x80` dispatch proof): ok=1 n=1 ret=1 passes;
@@ -73,6 +76,7 @@ $pr = Get-Pat "procPat"
 $ip = Get-Pat "ipcPat"
 $uc = Get-Pat "ucodePat"
 $sc = Get-Pat "syscallPat"
+$um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
 # so w=10 cannot match via the w=1 substring. Match the literal suffix
@@ -180,6 +184,15 @@ if (($yn -notlike '*TRYSTORE-NMI ok=1 *') -or (-not $yn.Contains('nmi=0[ \t]')) 
 # newline-split pairs all fail (fail-closed value gate).
 if (($s -notlike '*USTACK ok=1 *') -or (-not $s.Contains('[^\r\n]*label=valid')) -or ($s -notlike '*label=valid(\s|$)*')) {
   Write-Output "GATE TEST FAIL (USTACK pattern missing ok=1/valid-label tightening)"
+  exit 1
+}
+# S11 REVIEW #988 finding 1 split-leaf U/S audit. The fill strips inherited
+# USER, so the gate pins the observed OVMF leaf state instead of relying on
+# it: literal space after `ok=1` (boundary), same-line `stage=0` and
+# `pd=0x...` pins, and a `usplit=0(\s|$)` value pin so ok=0 / nonzero-stage /
+# missing-pd / missing-usplit / usplit=1 / ok=10 / newline-split pairs fail.
+if (($um -notlike '*UMAP ok=1 stage=0 *') -or (-not $um.Contains('[^\r\n]*pd=0x[0-9a-f]+')) -or (-not $um.Contains('[^\r\n]*usplit=0')) -or ($um -notlike '*usplit=0(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (UMAP pattern missing ok=1/stage=0/pd/usplit tightening: $um)"
   exit 1
 }
 # S11 #57 live CPL3 `int 0x80` e2e. UCODE must carry the literal space after
@@ -329,6 +342,14 @@ $cases = @(
   @("S-nolabel", $s, "USTACK ok=1`n", $false, "missing label fails"),
   @("S-ten", $s, "USTACK ok=10 label=valid`n", $false, "ok=10 fails"),
   @("S-split", $s, "USTACK ok=1`n label=valid`n", $false, "newline-split fails"),
+  @("U-good", $um, "UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3 usplit=0`n", $true, "ok=1 stage=0 usplit=0 passes"),
+  @("U-ok0", $um, "UMAP ok=0 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3 usplit=0`n", $false, "ok=0 fails fail-closed"),
+  @("U-stage2", $um, "UMAP ok=1 stage=2 rsn=7 nxe=1 base=0xdc00000 pt=0xffffffffffffffff pd=0xdc000e3 usplit=0`n", $false, "nonzero stage fails"),
+  @("U-usplit1", $um, "UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e7 usplit=1`n", $false, "usplit=1 fails (leaf must stay supervisor)"),
+  @("U-nousplit", $um, "UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3`n", $false, "missing usplit fails"),
+  @("U-nopd", $um, "UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 usplit=0`n", $false, "missing pd fails"),
+  @("U-ten", $um, "UMAP ok=10 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3 usplit=0`n", $false, "ok=10 fails"),
+  @("U-split", $um, "UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3`n usplit=0`n", $false, "newline-split fails"),
   @("C-good", $uc, "UCODE ok=1 stage=0 code=0x7f0000001000 stack=0x7f0000002000 pte=0x8000000000000163`n", $true, "ok=1 stage=0 pte passes"),
   @("C-ok0", $uc, "UCODE ok=0 stage=4 code=0x7f0000001000 stack=0x7f0000002000 pte=0xffffffffffffffff`n", $false, "ok=0 fails fail-closed"),
   @("C-stage4", $uc, "UCODE ok=1 stage=4 code=0x7f0000001000 stack=0x7f0000002000 pte=0x163`n", $false, "nonzero stage fails"),
@@ -384,5 +405,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (130/130)"
+Write-Output "GATE TEST PASS (138/138)"
 exit 0

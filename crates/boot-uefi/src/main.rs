@@ -1130,7 +1130,7 @@ unsafe fn probe_rmbz(info: &BootInfo) -> (bool, bool, usize, usize, usize, u8, b
 
 /// Emit the one-line `UMAP` install diagnostic (S09 slice2bd, #30;
 /// slice2be adds `rsn=`, slice2bf adds `pd=`):
-/// `UMAP ok=<0|1> stage=<n> rsn=<n> nxe=<0|1> base=0x... pt=0x... pd=0x...` — `stage` is 0 on
+/// `UMAP ok=<0|1> stage=<n> rsn=<n> nxe=<0|1> base=0x... pt=0x... pd=0x... usplit=<0|1>` — `stage` is 0 on
 /// success, else 1=alloc, 2=pt-resolve, 3=mut-map, 4=store-flush; `rsn` is 0
 /// except on stage 2, where it is the [`live_pt_resolve_detail`] reason
 /// (1=misaligned-PML4, 2=PML4-miss, 3=PML4-step, 4=PDPT-miss, 5=PDPT-step,
@@ -1139,7 +1139,10 @@ unsafe fn probe_rmbz(info: &BootInfo) -> (bool, bool, usize, usize, usize, u8, b
 /// `pd` is the raw PD PTE for the stack base ([`live_pd_pte_for_va]) or
 /// STRUCTURAL_FAIL when the upper walk misses — splits rsn=7 into
 /// PS-leaf (`pd & 0x80 != 0`) vs cleared-PRESENT (`pd & 1 == 0`).
-/// Reporting-only (UMAP ungated, USTACK stays at the ok=0 baseline) so the
+/// `usplit` is the split leaf's own U/S bit (S11 REVIEW #988 finding 1): the
+/// fill now strips inherited `USER`, so this records whether OVMF's 2 MiB
+/// leaf was user and lets `boot-uefi.ps1` pin the observed firmware state.
+/// Reporting-only (UMAP is logged before the gated USTACK/UCODE lines) so the
 /// refusal reason is visible on serial without flipping any gate.
 #[allow(clippy::too_many_arguments)]
 fn write_umap_line<E>(
@@ -1150,6 +1153,7 @@ fn write_umap_line<E>(
     base: u64,
     pt: u64,
     pd_pte: u64,
+    usplit: bool,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     write_str(emit, "UMAP ok=")?;
@@ -1166,6 +1170,8 @@ fn write_umap_line<E>(
     write_u64_hex(emit, pt)?;
     write_str(emit, " pd=")?;
     write_u64_hex(emit, pd_pte)?;
+    write_str(emit, " usplit=")?;
+    write_u64_dec(emit, u64::from(usplit))?;
     write_str(emit, "\n")
 }
 
@@ -5318,8 +5324,22 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             let mut alloc = FrameAllocator::from_boot_info(&info);
             let (umap_ok, umap_stage, umap_rsn, umap_nxe, umap_base, umap_pt, umap_pd, umap_dump) =
                 install_user_stack_mapping_diag(&info, &mut alloc);
+            // S11 REVIEW #988 finding 1: record the 2 MiB leaf's own U/S bit
+            // so the gate pins OVMF's state. The split fill drops inherited
+            // USER, so this is audit-only — the 5-page user scope holds
+            // whether this reads 0 or 1.
+            let umap_usplit = umap_pd != STRUCTURAL_FAIL as u64
+                && (umap_pd & baseos_kernel::page_table::PageFlags::USER.bits()) != 0;
             let _ = write_umap_line::<Infallible>(
-                umap_ok, umap_stage, umap_rsn, umap_nxe, umap_base, umap_pt, umap_pd, &mut emit,
+                umap_ok,
+                umap_stage,
+                umap_rsn,
+                umap_nxe,
+                umap_base,
+                umap_pt,
+                umap_pd,
+                umap_usplit,
+                &mut emit,
             );
             let _ = write_ptdump_line::<Infallible>(umap_dump, &mut emit);
             // S11 #57: map the executable USER_CODE page beside the stack in
@@ -7293,7 +7313,9 @@ mod tests {
         // S09 slice2bd (#30): host backstop for the live UMAP diag shape.
         // Slice2be adds `rsn=` between `stage=` and `nxe=`.
         // Slice2bf adds `pd=` (raw PD PTE) after `pt=`.
-        // The guest writer shares this body, so a format drift fails here.
+        // S11 REVIEW #988 finding 1 adds `usplit=` (split leaf's own U/S bit)
+        // after `pd=`; the guest writer shares this body, so a format drift
+        // fails here.
         let mut out = Vec::new();
         write_umap_line::<core::convert::Infallible>(
             false,
@@ -7303,6 +7325,7 @@ mod tests {
             0x1234_0000,
             0xabcd_0000,
             0x83,
+            true,
             &mut |b| {
                 out.push(b);
                 Ok(())
@@ -7311,7 +7334,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "UMAP ok=0 stage=4 rsn=0 nxe=0 base=0x12340000 pt=0xabcd0000 pd=0x83\n"
+            "UMAP ok=0 stage=4 rsn=0 nxe=0 base=0x12340000 pt=0xabcd0000 pd=0x83 usplit=1\n"
         );
     }
 

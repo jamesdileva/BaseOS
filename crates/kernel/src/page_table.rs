@@ -635,9 +635,22 @@ pub const fn encode_table_entry(phys_base: u64, flags: PageFlags) -> Result<u64,
 /// (`None`) via the 2M-misalignment gate instead of mis-fanning out
 /// (PAT relocation deferred, fail-closed).
 pub const SPLIT_PRESERVED_STATUS_MASK: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8);
-/// Full flag word a split carries: HW loadable bits plus the preserved
-/// status bits above (`PS` always dropped).
+/// Full flag word a split may carry: HW loadable bits plus the preserved
+/// status bits above (`PS` always dropped). The fill path masks this down to
+/// [`SPLIT_FILL_FLAGS_MASK`] so `USER` is never inherited.
 pub const SPLIT_FLAGS_MASK: u64 = PTE_HW_FLAGS_MASK | SPLIT_PRESERVED_STATUS_MASK;
+/// Flags the split fan-out actually copies: [`SPLIT_FLAGS_MASK`] minus
+/// `USER` (S11 REVIEW #988 finding 1).
+///
+/// A split must never grant CPL3 access by inheritance. If the 2 MiB leaf
+/// is `USER` (OVMF's BSS leaf is supervisor on the current boots, but that
+/// is not guaranteed by contract), copying the bit verbatim would hand
+/// U/S=1 to all 512 aliases and silently widen the user window past the
+/// four stack pages and one code page the install paths grant explicitly.
+/// Callers that want a user page OR `USER` onto exactly that slot after the
+/// split (the stack install and `map_user_code_beside_stack` already do), so
+/// the live user scope is 5 pages by construction.
+pub const SPLIT_FILL_FLAGS_MASK: u64 = SPLIT_FLAGS_MASK & !PageFlags::USER.bits();
 
 /// Split a 2 MiB `PS` leaf PD PTE into 512 4 KiB PT entries (S09 slice2bg,
 /// #30 remainder): pure host-testable half of the 2M-leaf unblock (slice2bf
@@ -646,11 +659,12 @@ pub const SPLIT_FLAGS_MASK: u64 = PTE_HW_FLAGS_MASK | SPLIT_PRESERVED_STATUS_MAS
 /// base (low 21 address bits nonzero — would silently truncate the fan-out;
 /// this also gates 2M `PAT=1` at bit 12, which refuses fail-closed).
 /// On success returns `(pt_entries, leaf_2m_base)`: each entry maps
-/// `base + i*4096` with the leaf flags (`PRESENT`/`WRITABLE`/`USER`/
+/// `base + i*4096` with the leaf flags (`PRESENT`/`WRITABLE`/
 /// `NO_EXEC` plus preserved `PCD`/`PWT`/`G`/`A`/`D` via
-/// [`SPLIT_FLAGS_MASK`], `PS` dropped), so the split is
-/// permission- and caching-preserving; the caller ORs `USER`/`NO_EXEC` for
-/// the 4 stack slots and builds the replacement PD table-pointer entry.
+/// [`SPLIT_FILL_FLAGS_MASK`]: `PS` and `USER` dropped), so the split is
+/// caching-preserving but grants no CPL3 access by inheritance (S11 REVIEW
+/// #988 finding 1); the caller ORs `USER` onto exactly the 4 stack slots and
+/// the code slot it means to expose.
 /// Stack note (REVIEW #738 risk 2): returns ~4 KiB by value — host tests
 /// only; guest wiring must call [`split_2m_leaf_fill`] with a
 /// caller-provided buffer. No guest wiring this slice (guest untouched,
@@ -677,7 +691,7 @@ pub fn split_2m_leaf_fill(pd_pte: u64, out: &mut [u64; 512]) -> Option<u64> {
         return None;
     }
     let base = (pd_pte & PTE_ADDR_MASK) & !LARGE_2M_OFFSET_MASK;
-    let flags = pd_pte & SPLIT_FLAGS_MASK;
+    let flags = pd_pte & SPLIT_FILL_FLAGS_MASK;
     let mut i = 0usize;
     while i < 512 {
         out[i] = (base + (i as u64) * PAGE_SIZE) | flags;
@@ -2013,6 +2027,27 @@ mod tests {
         let mut pbuf = sentinel;
         assert_eq!(split_2m_leaf_fill(live | (1 << 12), &mut pbuf), None);
         assert_eq!(pbuf, sentinel);
+    }
+
+    #[test]
+    fn split_2m_leaf_fill_never_inherits_user() {
+        // S11 REVIEW #988 finding 1: a USER 2M leaf must not fan U/S=1 out to
+        // all 512 aliases. The fill drops the inherited bit; only the slots
+        // the install/map paths explicitly OR become user, so the 4 stack + 1
+        // code scope is true by construction rather than by firmware grace.
+        let user_leaf = 0xde000e3 | PageFlags::USER.bits();
+        let mut buf = [0u64; 512];
+        split_2m_leaf_fill(user_leaf, &mut buf).expect("user leaf must split");
+        for entry in buf.iter() {
+            assert_eq!(entry & PageFlags::USER.bits(), 0);
+            assert_eq!(entry & 0x60, 0x60, "A+D must still survive the split");
+            assert_eq!(entry & PTE_PS_BIT, 0);
+        }
+        // Only USER is dropped; the other leaf permissions still decode.
+        assert_eq!(pte_decoded_flags(buf[0]), K_RW);
+        // The owned wrapper agrees entry-for-entry.
+        let (owned, _) = split_2m_leaf_to_pt(user_leaf).expect("owned split");
+        assert_eq!(owned, buf);
     }
 
     #[test]

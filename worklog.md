@@ -7297,3 +7297,41 @@ Format per entry (per `implementation-guide.md` §31):
   host pins: `split_swap_preserves_user_scoping_and_pd_encoding` (PD pointer
   USER) and `build_shadow_chain_relinks_one_path_preserving_translation`
   (PML4/PDPT USER promotion, decoys untouched).
+
+### slice 3r -- split fill drops inherited USER + UMAP `usplit` audit gate (REVIEW #988 finding 1)
+
+- **Decision:** make the 5-page CPL3 scope true by construction. `split_2m_leaf_fill`
+  now masks the fan-out with `SPLIT_FILL_FLAGS_MASK` (`SPLIT_FLAGS_MASK` minus
+  `USER`), so a `USER` 2 MiB leaf can never hand U/S=1 to all 512 aliases. The
+  only user slots are the four stack pages (`USER_STACK_MAP_FLAGS`) and the one
+  code page (`map_user_code_beside_stack`), both of which already OR `USER`
+  explicitly. `UMAP` gains a `usplit=<0|1>` field carrying the split leaf's own
+  U/S bit; `boot-uefi.ps1` hard-requires `UMAP ok=1 stage=0 ... pd=0x...
+  usplit=0` (negatives in `test-boot-uefi-gates.ps1`, now 138/138).
+- **Why:** REVIEW #988 finding 1: the old fill copied the leaf flags verbatim,
+  including `USER`, so the claimed "only 4 stack + 1 code PTE are user" scope
+  held only if OVMF's BSS leaf was supervisor — and no live gate pinned that.
+  A firmware leaf with U/S=1 would have granted CPL3 U+W over the whole 2 MiB
+  BSS leaf, silently crossing the S09 isolation boundary.
+- **Alternatives:** fail closed unless `pd_raw & USER == 0` (rejected: refuses
+  a legal, harmless firmware state and still leaves the primitive
+  inheritance-prone); strip `USER` only at the guest call site (rejected: the
+  generic split would stay a footgun for the next caller); trust the live
+  `pd=0xdc000e3` observation with no gate (rejected: unpinned assumption).
+- **Expected:** kernel 302/0/1; workspace 407/0/1 (21+74+302+4+4+2); gate test
+  138/138; fmt + host/guest clippy clean; QEMU `UEFI BOOT PASS` with
+  `UMAP ok=1 stage=0 ... pd=0xdc000e3 usplit=0`, `UCODE ok=1`,
+  `SYSCALL ok=1 n=1 ret=1`, `PFFRAME ok=1 cs=0x1b ec=0x15`, `EXC ok=1`.
+- **Measured (2026-11-11, Win11):** kernel 302 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 407 passed / 0 failed / 1 ignored
+  (21+74+302+4+4+2); gate test `GATE TEST PASS (138/138)`; fmt clean; host
+  clippy `-p baseos-kernel --lib --all-targets` clean; guest clippy
+  `-p baseos-boot-uefi --target x86_64-unknown-uefi` clean. QEMU serial:
+  `UMAP ok=1 stage=0 rsn=0 nxe=1 base=0xdc00000 pt=0x7000 pd=0xdc000e3
+  usplit=0`, `UCODE ok=1 stage=0 code=0xdc04000 stack=0xdc00000
+  pte=0xdc04065`, `SYSCALL ok=1 n=1 ret=1`, `USTACK ok=1 label=valid`,
+  `PFFRAME ok=1 cs=0x1b ec=0x15`, `EXC ok=1`, `UEFI BOOT PASS`.
+- **Final:** isolation no longer rests on OVMF grace: inheritance cannot
+  produce user aliases, and the gate pins the observed firmware leaf state.
+  New host pin `split_2m_leaf_fill_never_inherits_user` (USER leaf splits to
+  512 supervisor entries, A+D/PS handling unchanged).
