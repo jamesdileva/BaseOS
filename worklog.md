@@ -7413,3 +7413,35 @@ Format per entry (per `implementation-guide.md` §31):
   produce user aliases, and the gate pins the observed firmware leaf state.
   New host pin `split_2m_leaf_fill_never_inherits_user` (USER leaf splits to
   512 supervisor entries, A+D/PS handling unchanged).
+
+### slice 3s -- explicit `promote_user` on `build_shadow_chain` (REVIEW #988 finding 2)
+
+- **Decision:** thread a `promote_user: bool` through `build_shadow_chain`,
+  `extend`, and `extend_alloc` instead of unconditionally OR-ing `USER` into
+  the PML4+PDPT pointers. Only the CPL3 user-stack caller
+  (`install_owned_root` in `boot-uefi`) passes `true`; every supervisor/kernel
+  call site passes `false`. False path keeps firmware `U/S=0` on both upper
+  entries; PD pointer/leaf and USER-leaf decoys stay verbatim.
+- **Why:** REVIEW #988 finding 2. Slice 3q fixed the live CPL3 fault by
+  granting `USER` at all levels, but the fix silently widened every chain the
+  kernel extended, not just the one CPL3 window. Making the request explicit
+  keeps the isolation boundary caller-owned and readable, and lets a host pin
+  prove the supervisor path never gains user reachability.
+- **Alternatives:** keep the unconditional promotion (rejected: every future
+  supervisor chain inherits user upper tables, silently crossing S09);
+  promote only the PDPT (rejected: x86 needs `U/S=1` at *every* level);
+  replace the bool with a two-variant enum (deferred: readability nit, not a
+  correctness gap -- speed directive, the sole live caller is commented).
+- **Expected:** kernel 303/0/1; workspace 408/0/1 (21+74+303+4+4+2); gate test
+  138/138; fmt + host clippy `-D warnings` clean. New host pin asserts the
+  false path retargets to `0x9000`/`0xA000` with `U/S=0` and bit 2 clear on
+  both upper entries, PML4 and USER-leaf decoys byte-identical.
+- **Measured (2026-11-12, Win11):** kernel 303 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 408 passed / 0 failed / 1 ignored (21+74+303+4+4+2);
+  gate test `GATE TEST PASS (138/138)`; `cargo fmt --all -- --check` clean;
+  host clippy `-p baseos-kernel --lib --all-targets -- -D warnings` clean.
+- **Final:** REVIEW #988 finding 2 closed; #61 approved by agent-b in REVIEW
+  #1002. The 10 stale test callsites flagged by REVIEW #997 now pass `false`;
+  the false-path pin prevents a regression that would re-promote supervisor
+  chains. Live behavior unchanged (single CPL3 caller, `true`).
+
