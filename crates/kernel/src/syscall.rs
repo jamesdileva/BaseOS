@@ -36,8 +36,10 @@
 //! kernel current record (never a pid/root argument), opens [`UserMemory`] for
 //! that root, and turns a successful `Exit` into [`EntryOutcome::SwitchAway`]
 //! so the stub cannot resume a destroyed process. The live `int`/`syscall`
-//! gate and the real page-table copy backend are still owed; only that backend
-//! changes, not the dispatch shape pinned here.
+//! gate is installed, but it still opens a refusing memory backend: slice 4
+//! (below) lands and host-pins that backend, and the next slice wires it into
+//! the live entry. Only the `open` callback changes, not the dispatch shape
+//! pinned here.
 //!
 //! Slice 3b closes the preemption window REVIEW #934(a): [`enter`] now takes a
 //! [`IrqGuard`], held across the snapshot → open → [`dispatch`] span. An
@@ -66,8 +68,16 @@
 //! and returns [`CleanupIncomplete`] if the drain leaked or that free was
 //! refused. The `Result` is `#[must_use]`, so a stub cannot ignore an incomplete
 //! shutdown and claim a clean exit (REVIEW #950) — it must idle/hlt instead.
+//!
+//! Slice 3u lands the real page-table user-copy backend on the host:
+//! [`copy_from_user`] / [`copy_to_user`] walk the live root page by page,
+//! requiring `PRESENT | USER` (plus `WRITABLE` for copy-out) at each leaf and
+//! translating through the supplied physical lookup. The live stub still opens
+//! `RefusingUserMemory`; wiring the guest backend into [`enter`] is the next
+//! slice, and it changes only the `open` callback.
 
 use crate::cpu::IrqGuard;
+use crate::page_table::{walk_full_leaf_flags, PageFlags, PAGE_OFFSET_MASK, PAGE_SIZE};
 use crate::process::{
     IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, ResourceKind,
     MAX_MESSAGE_BYTES,
@@ -614,6 +624,112 @@ const fn validate_user_range(addr: u64, len: u64) -> Result<(), SyscallError> {
     }
 }
 
+/// Copy `dst.len()` bytes from user address `addr` in the address space rooted
+/// at `root` into kernel-owned `dst` (S11 slice3u, the real copy-in backend).
+///
+/// The range must already be validated by [`validate_user_buffer`] /
+/// [`validate_user_capacity`]; this function still checks every page it walks,
+/// so a hostile or stale mapping fails closed instead of reaching kernel
+/// memory:
+///
+/// - `lookup(phys)` resolves a **physical** paging-structure base to its live
+///   `[u64; 512]` frame (the guest passes `phys_to_table_ptr`, host tests a
+///   plain-array closure).
+/// - `read_phys(phys, dst)` copies bytes out of physical memory at the exact
+///   translated address for one chunk.
+///
+/// Refusal (returns `false`, `dst` may be partially filled) on a missing
+/// table, cleared `PRESENT`, a non-canonical address, or a leaf without
+/// `USER`. The `USER` check is what stops a CPL3 caller from naming a
+/// supervisor mapping and having the kernel copy it on its behalf; the kernel
+/// builds every user chain with `USER` at each level (slice3q), so the leaf
+/// bit is the binding gate here, matching the rest of the walker family.
+///
+/// Chunks never cross a page boundary: each iteration re-walks, so a range may
+/// span pages (including large-page leaves, whose in-page offset the walker
+/// already applies).
+#[must_use]
+pub fn copy_from_user<'a, L, R>(
+    root: u64,
+    addr: u64,
+    dst: &mut [u8],
+    lookup: &L,
+    read_phys: &mut R,
+) -> bool
+where
+    L: Fn(u64) -> Option<&'a [u64; 512]>,
+    R: FnMut(u64, &mut [u8]) -> bool,
+{
+    walk_user_chunks(root, addr, dst.len(), lookup, false, |phys, chunk, done| {
+        read_phys(phys, &mut dst[done..done + chunk])
+    })
+}
+
+/// Copy `src` to user address `addr` in the address space rooted at `root`
+/// (S11 slice3u, the real copy-out backend).
+///
+/// Same walk/refusal contract as [`copy_from_user`], plus the leaf must be
+/// `WRITABLE`: a read-only user page is refused rather than silently written
+/// by the supervisor. On `false` the destination may hold partial bytes; the
+/// caller (`Recv`) keeps the message queued, so nothing is lost.
+#[must_use]
+pub fn copy_to_user<'a, L, R>(
+    root: u64,
+    addr: u64,
+    src: &[u8],
+    lookup: &L,
+    write_phys: &mut R,
+) -> bool
+where
+    L: Fn(u64) -> Option<&'a [u64; 512]>,
+    R: FnMut(u64, &[u8]) -> bool,
+{
+    walk_user_chunks(root, addr, src.len(), lookup, true, |phys, chunk, done| {
+        write_phys(phys, &src[done..done + chunk])
+    })
+}
+
+/// Shared page-by-page walk behind [`copy_from_user`] / [`copy_to_user`].
+///
+/// `visit(phys, chunk_len, done)` moves one chunk that lies inside a single
+/// page; `done` is its byte offset into the caller's range. Returns `false` on
+/// the first page the walker or permission gate refuses; earlier chunks have
+/// already been visited (the trait's documented partial-copy contract).
+fn walk_user_chunks<'a, L, V>(
+    root: u64,
+    addr: u64,
+    len: usize,
+    lookup: &L,
+    require_writable: bool,
+    mut visit: V,
+) -> bool
+where
+    L: Fn(u64) -> Option<&'a [u64; 512]>,
+    V: FnMut(u64, usize, usize) -> bool,
+{
+    let mut done = 0usize;
+    while done < len {
+        let Some(va) = addr.checked_add(done as u64) else {
+            return false;
+        };
+        let page_offset = va & PAGE_OFFSET_MASK;
+        let chunk = (len - done).min((PAGE_SIZE - page_offset) as usize);
+        let Ok((phys, flags)) = walk_full_leaf_flags(root, va, lookup) else {
+            return false;
+        };
+        let required = if require_writable {
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE
+        } else {
+            PageFlags::PRESENT | PageFlags::USER
+        };
+        if !flags.contains(required) || !visit(phys, chunk, done) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
 /// Current pid for the ABI, re-checking the record state.
 ///
 /// `ProcessTable::current_pid` is advisory because an in-place
@@ -700,6 +816,7 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_table::{page_table_index, pte_encode, PTE_PS_BIT};
     use crate::process::ResourceKind;
     use std::vec::Vec;
 
@@ -1729,5 +1846,211 @@ mod tests {
             other => panic!("expected switch-away, got {other:?}"),
         }
         assert!(table.get(1).is_none());
+    }
+
+    /// Fake physical frames for a four-level chain. Distinct 4 KiB bases so a
+    /// lookup mix-up lands on the wrong table instead of silently working.
+    const FAKE_ROOT: u64 = 0x0000_0000_0001_0000;
+    const FAKE_PDPT: u64 = 0x0000_0000_0001_1000;
+    const FAKE_PD: u64 = 0x0000_0000_0001_2000;
+    const FAKE_PT: u64 = 0x0000_0000_0001_3000;
+    const FAKE_PAGE: u64 = 0x0000_0000_0001_4000;
+    /// 2 MiB-aligned base for a `PS` leaf at level 1.
+    const FAKE_LARGE: u64 = 0x0000_0000_0020_0000;
+
+    /// Build one user chain from `BASE` whose first `pages` 4 KiB leaves map
+    /// consecutive frames starting at [`FAKE_PAGE`]. Upper levels carry
+    /// `PRESENT | WRITABLE | USER`; the leaf carries `leaf_flags`.
+    fn fake_tables(leaf_flags: PageFlags, pages: usize) -> std::vec::Vec<[u64; 512]> {
+        let mut tables = std::vec![[0u64; 512]; 5];
+        let idx = |level| page_table_index(BASE, level).unwrap() as usize;
+        let link = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+        tables[0][idx(3)] = pte_encode(FAKE_PDPT, link);
+        tables[1][idx(2)] = pte_encode(FAKE_PD, link);
+        tables[2][idx(1)] = pte_encode(FAKE_PT, link);
+        let mut i = 0usize;
+        while i < pages {
+            tables[3][idx(0) + i] = pte_encode(FAKE_PAGE + (i as u64 * PAGE_SIZE), leaf_flags);
+            i += 1;
+        }
+        tables
+    }
+
+    /// Host stand-in for the guest `phys_to_table_ptr`: FAKE_ROOT is table 0.
+    fn fake_lookup<'a>(tables: &'a [[u64; 512]]) -> impl Fn(u64) -> Option<&'a [u64; 512]> + 'a {
+        move |phys| {
+            let index = phys.checked_sub(FAKE_ROOT)? / PAGE_SIZE;
+            tables.get(index as usize).map(|table| table as &[u64; 512])
+        }
+    }
+
+    #[test]
+    fn copy_from_user_walks_across_a_page_boundary() {
+        let tables = fake_tables(PageFlags::PRESENT | PageFlags::USER, 2);
+        let lookup = fake_lookup(&tables);
+        let mut ram = std::vec![0u8; 2 * PAGE_SIZE as usize];
+        for (i, byte) in ram.iter_mut().enumerate() {
+            *byte = (i & 0xff) as u8;
+        }
+        let mut read = |phys: u64, dst: &mut [u8]| {
+            let Some(start) = phys.checked_sub(FAKE_PAGE) else {
+                return false;
+            };
+            let start = start as usize;
+            match ram.get(start..start + dst.len()) {
+                Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        };
+        // Four bytes before the page break, four after: the walker must
+        // re-walk and translate both leaves rather than reading one page.
+        let start = BASE + PAGE_SIZE - 4;
+        let mut out = [0u8; 8];
+        assert!(copy_from_user(
+            FAKE_ROOT, start, &mut out, &lookup, &mut read
+        ));
+        let ram_start = PAGE_SIZE as usize - 4;
+        assert_eq!(&out[..], &ram[ram_start..ram_start + 8]);
+        assert_eq!(&out[..4], &[0xfc, 0xfd, 0xfe, 0xff]);
+        assert_eq!(&out[4..], &[0x00, 0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn copy_from_user_refuses_supervisor_and_missing_leaves() {
+        let start = BASE;
+        let mut read = |_phys: u64, dst: &mut [u8]| {
+            dst.fill(0xAA);
+            true
+        };
+        let mut out = [0u8; 4];
+
+        // A supervisor leaf (`USER` clear) must never be copied on behalf of
+        // CPL3, even though the walk itself succeeds.
+        let supervisor = fake_tables(PageFlags::PRESENT | PageFlags::WRITABLE, 1);
+        let lookup = fake_lookup(&supervisor);
+        assert!(!copy_from_user(
+            FAKE_ROOT, start, &mut out, &lookup, &mut read
+        ));
+        assert_eq!(out, [0; 4], "no byte is taken from a refused page");
+
+        // A cleared leaf is refused, and so is a missing upper table.
+        let mut missing = fake_tables(PageFlags::PRESENT | PageFlags::USER, 1);
+        missing[3][page_table_index(BASE, 0).unwrap() as usize] = 0;
+        let lookup = fake_lookup(&missing);
+        assert!(!copy_from_user(
+            FAKE_ROOT, start, &mut out, &lookup, &mut read
+        ));
+
+        let mut no_root = fake_tables(PageFlags::PRESENT | PageFlags::USER, 1);
+        no_root[0] = [0u64; 512];
+        let lookup = fake_lookup(&no_root);
+        assert!(!copy_from_user(
+            FAKE_ROOT, start, &mut out, &lookup, &mut read
+        ));
+
+        // An unmapped root is refused outright.
+        let lookup = fake_lookup(&no_root);
+        assert!(!copy_from_user(
+            FAKE_ROOT + PAGE_SIZE,
+            start,
+            &mut out,
+            &lookup,
+            &mut read
+        ));
+    }
+
+    #[test]
+    fn copy_to_user_requires_a_writable_leaf() {
+        let mut ram = std::vec![0u8; PAGE_SIZE as usize];
+
+        // Present + USER but read-only: the supervisor must not bypass the
+        // write permission the process itself lacks.
+        let read_only = fake_tables(PageFlags::PRESENT | PageFlags::USER, 1);
+        {
+            let lookup = fake_lookup(&read_only);
+            let mut write = |phys: u64, src: &[u8]| {
+                let Some(start) = phys.checked_sub(FAKE_PAGE) else {
+                    return false;
+                };
+                let start = start as usize;
+                match ram.get_mut(start..start + src.len()) {
+                    Some(dst) => {
+                        dst.copy_from_slice(src);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            assert!(!copy_to_user(FAKE_ROOT, BASE, b"nope", &lookup, &mut write));
+        }
+        assert_eq!(&ram[..4], [0, 0, 0, 0]);
+
+        let writable = fake_tables(
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE,
+            1,
+        );
+        {
+            let lookup = fake_lookup(&writable);
+            let mut write = |phys: u64, src: &[u8]| {
+                let Some(start) = phys.checked_sub(FAKE_PAGE) else {
+                    return false;
+                };
+                let start = start as usize;
+                match ram.get_mut(start..start + src.len()) {
+                    Some(dst) => {
+                        dst.copy_from_slice(src);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            assert!(copy_to_user(FAKE_ROOT, BASE, b"ping", &lookup, &mut write));
+        }
+        assert_eq!(&ram[..4], b"ping");
+    }
+
+    #[test]
+    fn copy_from_user_applies_large_page_offset() {
+        let mut tables = fake_tables(PageFlags::PRESENT | PageFlags::USER, 1);
+        // Replace the level-1 link with a 2 MiB `PS` leaf; the walker stops
+        // there and must apply the in-large-page offset, not the 4 KiB one.
+        tables[2][page_table_index(BASE, 1).unwrap() as usize] =
+            pte_encode(FAKE_LARGE, PageFlags::PRESENT | PageFlags::USER) | PTE_PS_BIT;
+        let lookup = fake_lookup(&tables);
+        let offset = 0x1234u64;
+        let mut seen = None;
+        let mut read = |phys: u64, dst: &mut [u8]| {
+            seen = Some(phys);
+            dst.fill(0x5A);
+            true
+        };
+        let mut out = [0u8; 4];
+        assert!(copy_from_user(
+            FAKE_ROOT,
+            BASE + offset,
+            &mut out,
+            &lookup,
+            &mut read
+        ));
+        assert_eq!(seen, Some(FAKE_LARGE + offset));
+    }
+
+    #[test]
+    fn zero_length_copy_never_walks() {
+        let lookup = |_phys: u64| None::<&[u64; 512]>;
+        let mut read = |_phys: u64, _dst: &mut [u8]| -> bool {
+            panic!("zero-length copy must not touch physical memory")
+        };
+        let mut empty = [0u8; 0];
+        assert!(copy_from_user(
+            FAKE_ROOT, BASE, &mut empty, &lookup, &mut read
+        ));
+        let mut write = |_phys: u64, _src: &[u8]| -> bool {
+            panic!("zero-length copy must not touch physical memory")
+        };
+        assert!(copy_to_user(FAKE_ROOT, BASE, b"", &lookup, &mut write));
     }
 }

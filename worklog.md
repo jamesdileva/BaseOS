@@ -7484,3 +7484,41 @@ Format per entry (per `implementation-guide.md` §31):
   (`Write`/`Send`/`Recv`) and `Exit` remain the S11 gaps. REVIEW
   requested.
 
+
+### slice 3u -- real page-table user-copy backend, host-pinned (S11 gap: Write/Send/Recv)
+
+- **Decision:** add `syscall::copy_from_user` / `copy_to_user` as the real
+  copy backend behind the existing `UserMemory` contract. They walk the
+  caller's root one chunk at a time via `walk_full_leaf_flags`, requiring
+  `PRESENT | USER` on the leaf (and `WRITABLE` for copy-out), translating
+  through a caller-supplied physical-table `lookup` and a physical byte
+  copier. Chunks never cross a page boundary; large-page (`PS`) leaves ride
+  the walker's in-page offset. The live stub keeps opening
+  `RefusingUserMemory` this slice, so guest behavior is unchanged; the next
+  slice implements the guest backend over `phys_to_table_ptr` and wires it
+  into `enter`'s `open`.
+- **Why:** live `Write`/`Send`/`Recv` are blocked on a real copy path. The
+  dangerous part is the U/S and writability gate (a CPL3 caller must not
+  name a supervisor or read-only mapping and have the kernel copy it), so
+  pin that on the host before any guest dereference exists. Dispatch already
+  treats `false` as "deliver nothing / keep queued", so a page-by-page
+  refusal composes with the slice-2 fail-closed contract.
+- **Alternatives:** implement the guest backend first (deferred: mixes the
+  U/S rule with unsafe physical dereferences in one unreviewable step);
+  host-only `Write` syscall (deferred: `Write` would need console plumbing
+  and does not exercise copy-in); test with the existing fake `Mem`
+  (rejected: proves nothing about paging).
+- **Expected:** kernel 308/0/1 (5 new tests); workspace 413/0/1
+  (21+74+308+4+4+2); gate 138/138; fmt + host/UEFI clippy clean; QEMU
+  unchanged PASS.
+- **Measured (2026-11-12, Win11):** kernel 308 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 413 passed / 0 failed / 1 ignored
+  (21+74+308+4+4+2); gate `GATE TEST PASS (138/138)`; fmt + default-member
+  host clippy + UEFI-target clippy `-D warnings` clean; `boot-uefi.ps1`
+  UEFI BOOT PASS, serial 3317 bytes, existing `SYSCALL`/`UCODE`/`PFCPL`
+  chain unchanged.
+- **Final:** backend landed and host-proven (page-crossing, supervisor
+  refusal, missing table, read-only refusal, large-page offset, zero-length
+  no-walk). S11 remaining: wire the guest physical backend into `open`, then
+  live `Send`/`Recv`; live `Exit` switch-away stays a separate slice.
+  REVIEW requested.
