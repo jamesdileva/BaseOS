@@ -7418,10 +7418,11 @@ Format per entry (per `implementation-guide.md` §31):
 
 - **Decision:** thread a `promote_user: bool` through `build_shadow_chain`,
   `extend`, and `extend_alloc` instead of unconditionally OR-ing `USER` into
-  the PML4+PDPT pointers. Only the CPL3 user-stack caller
-  (`install_owned_root` in `boot-uefi`) passes `true`; every supervisor/kernel
-  call site passes `false`. False path keeps firmware `U/S=0` on both upper
-  entries; PD pointer/leaf and USER-leaf decoys stay verbatim.
+  the PML4+PDPT pointers. Only the live caller (`install_owned_root` in
+  `boot-uefi`, the CPL3 user-stack window) and the promoting host tests pass
+  `true`; every supervisor/kernel call site passes `false`. False path keeps
+  firmware `U/S=0` on both upper entries; PD pointer/leaf and USER-leaf decoys
+  stay verbatim.
 - **Why:** REVIEW #988 finding 2. Slice 3q fixed the live CPL3 fault by
   granting `USER` at all levels, but the fix silently widened every chain the
   kernel extended, not just the one CPL3 window. Making the request explicit
@@ -7438,8 +7439,11 @@ Format per entry (per `implementation-guide.md` §31):
   both upper entries, PML4 and USER-leaf decoys byte-identical.
 - **Measured (2026-11-12, Win11):** kernel 303 passed / 0 failed / 1 ignored;
   `cargo test --workspace` 408 passed / 0 failed / 1 ignored (21+74+303+4+4+2);
-  gate test `GATE TEST PASS (138/138)`; `cargo fmt --all -- --check` clean;
-  host clippy `-p baseos-kernel --lib --all-targets -- -D warnings` clean.
+  gate test `GATE TEST PASS (138/138)`; host clippy
+  `-p baseos-kernel --lib --all-targets -- -D warnings` clean. `cargo fmt
+  --all -- --check` was NOT clean: the `build_shadow_chain` call at
+  `page_table.rs:1326` needed rustfmt's multi-line form under pinned 1.98.0
+  (fixed in #63, one-line reformat).
 - **Final:** REVIEW #988 finding 2 closed; #61 approved by agent-b in REVIEW
   #1002. The 10 stale test callsites flagged by REVIEW #997 now pass `false`;
   the false-path pin prevents a regression that would re-promote supervisor

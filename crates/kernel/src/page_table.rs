@@ -1326,8 +1326,15 @@ impl KernelRoot {
         self.assert_not_live_chain_frame(pml4.base);
         self.assert_not_live_chain_frame(pdpt.base);
         self.assert_not_live_chain_frame(pd.base);
-        let chain =
-            build_shadow_chain(self.pml4_base, probe_va, promote_user, lookup, pml4, pdpt, pd)?;
+        let chain = build_shadow_chain(
+            self.pml4_base,
+            probe_va,
+            promote_user,
+            lookup,
+            pml4,
+            pdpt,
+            pd,
+        )?;
         self.pml4_base = chain.pml4_base;
         self.chain = Some((chain.pdpt_base, chain.pd_base));
         Ok(chain)
