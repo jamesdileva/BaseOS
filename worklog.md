@@ -7449,3 +7449,38 @@ Format per entry (per `implementation-guide.md` §31):
   the false-path pin prevents a regression that would re-promote supervisor
   chains. Live behavior unchanged (single CPL3 caller, `true`).
 
+### slice 3t -- live CPL3 program issues GetPid + unknown-number error + AbiVersion (S11 verification step)
+
+- **Decision:** extend the one CPL3 `int 0x80` probe to issue three
+  documented calls in one program: `GetPid` (`rax=2 -> ret=1`), an
+  unpublished number (`rax=99 -> ok=0 ret=-1` as the u64 wire value), and
+  `AbiVersion` (`rax=1 -> ret=1`). Bind one kernel-owned current process
+  (pid 1) before the `iretq` through a new guest-only
+  `bind_syscall_probe_process` (idempotent `spawn` + crate-private
+  `set_current`); a refused bind prints `UCODE ok=0 stage=5` and maps no
+  code page. `boot-uefi.ps1` hard-requires all three `SYSCALL` lines, and
+  the program-byte host pin names every instruction.
+- **Why:** S11 verification asks for a small userspace program executing
+  entirely through documented system calls. The prior probe only exercised
+  `AbiVersion`; adding a kernel-derived process call and the stable error
+  path proves more of the published ABI live without needing the still-owed
+  page-table copy backend.
+- **Alternatives:** add live `Send`/`Recv`/`Write` (deferred: all need
+  the real SMAP-aware user-copy backend and its U/S checks); call live
+  `Exit` (deferred: switch-away + deferred-root cleanup path is a separate
+  slice); host-only GetPid tests (rejected: does not advance the live
+  verification).
+- **Expected:** kernel 303/0/1; workspace 408/0/1 (21+74+303+4+4+2); gate
+  test 138/138; fmt + host/UEFI clippy `-D warnings` clean; QEMU prints
+  `SYSCALL ok=1 n=2 ret=1`, `SYSCALL ok=0 n=99 ret=18446744073709551615`,
+  `SYSCALL ok=1 n=1 ret=1` and the existing `PFCPL`/`PFFRAME` chain.
+- **Measured (2026-11-12, Win11):** kernel 303 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 408 passed / 0 failed / 1 ignored (21+74+303+4+4+2);
+  gate test `GATE TEST PASS (138/138)`; `cargo fmt --all -- --check` clean;
+  host kernel clippy + UEFI-target clippy clean; `boot-uefi.ps1` UEFI BOOT
+  PASS, serial 3317 bytes, all three `SYSCALL` lines present plus
+  `UCODE ok=1 stage=0` and the unchanged CPL3 `PFCPL`/`PFFRAME` chain.
+- **Final:** live process-call + error-model path proven; user-memory
+  (`Write`/`Send`/`Recv`) and `Exit` remain the S11 gaps. REVIEW
+  requested.
+

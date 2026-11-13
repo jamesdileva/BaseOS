@@ -266,14 +266,33 @@ extern "C" fn exception_handler_rust(vector: u64) -> ! {
     }
 }
 
-/// Guest process table backing the one live CPL3 `int 0x80` proof (S11 #57).
+/// Guest process table backing the live CPL3 `int 0x80` proof (S11 #57).
 ///
-/// `AbiVersion` never binds a current process or touches user memory, so the
-/// handshake proves the full entry path (`DPL3 gate -> stub -> syscall::enter
-/// -> dispatch -> rax`) without a live address space. Single-threaded,
-/// post-EBS, IF clear on the interrupt gate.
+/// Slice3t binds one kernel-owned current process at boot so the probe can
+/// exercise the documented `GetPid` call as well as `AbiVersion` and the
+/// unknown-number error path. Neither call touches user memory, so the proof
+/// needs no copy backend. Single-threaded, post-EBS, IF clear on the
+/// interrupt gate.
 #[cfg(not(test))]
 static mut SYSCALL_TABLE: crate::process::ProcessTable = crate::process::ProcessTable::new();
+
+/// Bind the kernel-owned process that backs the live CPL3 probe (S11 slice3t).
+///
+/// Guest-only and idempotent: the pid is created on first call, then made the
+/// kernel current so `GetPid` derives it rather than accepting a user value.
+/// Returns `false` if the pid cannot be created or bound; the caller fails the
+/// `UCODE` gate closed rather than booting a probe whose `GetPid` would refuse.
+#[cfg(not(test))]
+#[must_use]
+pub fn bind_syscall_probe_process(pid: u64) -> bool {
+    // SAFETY: post-EBS single-threaded boot thread with IRQs masked; the
+    // static is touched only by this binder and the syscall handler.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
+    if table.get(pid).is_none() && table.spawn(pid).is_err() {
+        return false;
+    }
+    table.set_current(pid).is_ok()
+}
 
 /// Refuses every copy; unused by `AbiVersion` but required by [`enter`]'s
 /// generic shape (a `Send`/`Recv` from this probe would fail closed).
@@ -325,9 +344,11 @@ pub fn user_supervisor_fetch_target() -> u64 {
 /// argument registers, calls this function, and `iretq`s the returned `rax`
 /// back to CPL3. Dispatch goes through [`syscall::enter`] (the one live
 /// entry, with an IRQ guard), so the gate, identity source, and switch-away
-/// contract are the same ones host tests pin. `AbiVersion` is the proof call
-/// (`rax = 1 -> rax = 1`); `Exit` is out of scope here and fails loud with
-/// `SYSCALL ok=0`, returning a negative code instead of resuming.
+/// contract are the same ones host tests pin. Slice3t's guest program issues
+/// `GetPid` (kernel-bound pid), an unpublished number (stable error), and
+/// `AbiVersion` (handshake) through the same gate; `Exit` and user-memory
+/// calls stay out of scope here and fail loud with `SYSCALL ok=0` rather than
+/// fabricating a success.
 #[no_mangle]
 pub extern "C" fn syscall_handler_rust(number: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let mut emit = |byte: u8| -> Result<(), core::convert::Infallible> {

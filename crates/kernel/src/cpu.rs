@@ -1477,38 +1477,55 @@ pub fn user_code_base() -> u64 {
     0
 }
 
-/// Encoded length of the live CPL3 `int 0x80` probe program (S11 #57).
-pub const USER_SYSCALL_PROGRAM_LEN: usize = 19;
+/// Encoded length of the live CPL3 `int 0x80` probe program (S11 #57/#63).
+pub const USER_SYSCALL_PROGRAM_LEN: usize = 33;
 
-/// Encode the CPL3 ABI-version probe program (S11 #57):
+/// Encode the CPL3 documented-call probe program (S11 #57, slice3t):
 ///
 /// ```text
+/// mov eax, 2          ; rax = SyscallNumber::GetPid.raw()
+/// int 0x80            ; process call -> kernel-bound pid (ret=1)
+/// mov eax, 99         ; unpublished number -> stable negative error
+/// int 0x80            ; error-model call (ret = -1 as u64)
 /// mov eax, 1          ; rax = SyscallNumber::AbiVersion.raw()
-/// int 0x80            ; DPL3 gate -> kernel stub -> syscall::enter
+/// int 0x80            ; ABI handshake (ret=1)
 /// mov rax, target     ; present supervisor-only executable address
 /// jmp rax             ; CPL3 fetch of an S-bit page -> #PF U/S=1 P=1 I/D=1
 /// ```
 ///
-/// Pure so host tests pin the exact bytes the guest writes. The `int 0x80`
-/// result (`rax = 1`) is the live dispatch proof; the trailing jump is the
+/// Pure so host tests pin the exact bytes the guest writes. One program now
+/// exercises a documented process call, the documented error model, and the
+/// ABI handshake entirely through `int 0x80`; the trailing jump is the
 /// supervisor-fetch isolation proof that keeps the existing `PFFRAME`
 /// verdict (`cs=0x1b ec=0x15`) unchanged.
 #[must_use]
 pub fn user_syscall_program_bytes(target: u64) -> [u8; USER_SYSCALL_PROGRAM_LEN] {
     let mut program = [0u8; USER_SYSCALL_PROGRAM_LEN];
-    // B8 imm32: `mov eax, 1` (ABI version; writing eax zero-extends rax).
+    // B8 imm32: `mov eax, 2` (GetPid; writing eax zero-extends rax).
     program[0] = 0xB8;
-    program[1..5].copy_from_slice(&1u32.to_le_bytes());
+    program[1..5].copy_from_slice(&2u32.to_le_bytes());
     // CD 80: `int 0x80`.
     program[5] = 0xCD;
     program[6] = 0x80;
+    // B8 imm32: `mov eax, 99` (unpublished -> UnknownSyscall).
+    program[7] = 0xB8;
+    program[8..12].copy_from_slice(&99u32.to_le_bytes());
+    // CD 80: `int 0x80`.
+    program[12] = 0xCD;
+    program[13] = 0x80;
+    // B8 imm32: `mov eax, 1` (AbiVersion).
+    program[14] = 0xB8;
+    program[15..19].copy_from_slice(&1u32.to_le_bytes());
+    // CD 80: `int 0x80`.
+    program[19] = 0xCD;
+    program[20] = 0x80;
     // 48 B8 imm64: `mov rax, target`.
-    program[7] = 0x48;
-    program[8] = 0xB8;
-    program[9..17].copy_from_slice(&target.to_le_bytes());
+    program[21] = 0x48;
+    program[22] = 0xB8;
+    program[23..31].copy_from_slice(&target.to_le_bytes());
     // FF E0: `jmp rax`.
-    program[17] = 0xFF;
-    program[18] = 0xE0;
+    program[31] = 0xFF;
+    program[32] = 0xE0;
     program
 }
 
@@ -2580,19 +2597,24 @@ mod tests {
     }
 
     #[test]
-    fn user_syscall_program_pins_abi_version_int80_and_supervisor_jump() {
-        // S11 #57: the guest writes these exact bytes. `mov eax,1` selects
-        // `SyscallNumber::AbiVersion`, `int 0x80` enters the DPL3 gate, then
-        // `mov rax,target; jmp rax` forces the CPL3 supervisor-fetch fault
-        // the existing PFFRAME verdict pins.
+    fn user_syscall_program_pins_getpid_error_abi_and_supervisor_jump() {
+        // S11 #57/slice3t: the guest writes these exact bytes. `mov eax,2`
+        // selects GetPid, `mov eax,99` pins the stable unknown-syscall error,
+        // `mov eax,1` keeps the ABI handshake, and each `int 0x80` enters the
+        // same DPL3 gate. `mov rax,target; jmp rax` then forces the CPL3
+        // supervisor-fetch fault the existing PFFRAME verdict pins.
         let target = 0x0000_0000_1234_5678u64;
         let program = user_syscall_program_bytes(target);
         assert_eq!(program.len(), USER_SYSCALL_PROGRAM_LEN);
-        assert_eq!(&program[0..5], &[0xB8, 1, 0, 0, 0], "mov eax, 1");
-        assert_eq!(&program[5..7], &[0xCD, 0x80], "int 0x80");
-        assert_eq!(&program[7..9], &[0x48, 0xB8], "mov rax, imm64");
-        assert_eq!(&program[9..17], &target.to_le_bytes());
-        assert_eq!(&program[17..19], &[0xFF, 0xE0], "jmp rax");
+        assert_eq!(&program[0..5], &[0xB8, 2, 0, 0, 0], "mov eax, 2 (GetPid)");
+        assert_eq!(&program[5..7], &[0xCD, 0x80], "int 0x80 (GetPid)");
+        assert_eq!(&program[7..12], &[0xB8, 99, 0, 0, 0], "mov eax, 99");
+        assert_eq!(&program[12..14], &[0xCD, 0x80], "int 0x80 (unknown)");
+        assert_eq!(&program[14..19], &[0xB8, 1, 0, 0, 0], "mov eax, 1 (ABI)");
+        assert_eq!(&program[19..21], &[0xCD, 0x80], "int 0x80 (ABI)");
+        assert_eq!(&program[21..23], &[0x48, 0xB8], "mov rax, imm64");
+        assert_eq!(&program[23..31], &target.to_le_bytes());
+        assert_eq!(&program[31..33], &[0xFF, 0xE0], "jmp rax");
         assert!(program.len() <= USER_CODE_LEN);
         // Host builds cannot write the (absent) firmware BSS.
         assert!(!unsafe { install_user_code_program(target) });

@@ -2764,9 +2764,18 @@ unsafe fn install_user_stack_mapping_diag(
     }
 }
 
+/// Kernel-bound pid the CPL3 probe's `GetPid` call must return (S11 slice3t).
+/// `Process::new` refuses only pid 0, so 1 is the smallest legal value.
+const SYSCALL_PROBE_PID: u64 = 1;
+
 /// `UCODE` stage tag for a failed `USER_CODE` program write (S11 #57): the
 /// probe bytes never landed, so mapping the page would only execute zeros.
 const UCODE_STAGE_PROGRAM_WRITE: u8 = 4;
+
+/// `UCODE` stage tag for a failed syscall-probe process bind (S11 slice3t):
+/// the probe's `GetPid` would dispatch with no kernel current process and
+/// print `SYSCALL ok=0`, so boot fails closed before mapping the code page.
+const UCODE_STAGE_SYSCALL_BIND: u8 = 5;
 
 /// Stage tag for the `UCODE` line (S11 #57): 0 = code page mapped, 1 =
 /// provenance refusal, 2 = PT resolve miss, 3 = mapper refusal. Pure so the
@@ -5277,6 +5286,11 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // bytes are present before the `iretq` can execute the page. A
             // failed write fails the `UCODE` gate closed below instead of
             // mapping a page of zeros.
+            // S11 slice3t: bind the kernel current process the probe's
+            // `GetPid` handshake derives from. Done before the `iretq`, and
+            // only once, so no user value can name the pid. A refused bind
+            // fails the UCODE gate closed below (stage 5).
+            let syscall_probe_bound = baseos_kernel::bind_syscall_probe_process(SYSCALL_PROBE_PID);
             let user_program_written = install_user_code_program(user_supervisor_fetch_target());
             // S03 #5: post-EBS, COM1-only frame-allocator stress proof
             // (`FRAMEALLOC ok=1` hard-required by boot-uefi.ps1) before
@@ -5350,7 +5364,9 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // the stack split/owned-root proof so a failed UMAP never maps
             // code into a leaf that was not established. Fail-closed: a
             // refusal prints `UCODE ok=0 stage=<n>` and maps nothing.
-            let (ucode_ok, ucode_stage_n, ucode_pte) = if !user_program_written {
+            let (ucode_ok, ucode_stage_n, ucode_pte) = if !syscall_probe_bound {
+                (false, UCODE_STAGE_SYSCALL_BIND, STRUCTURAL_FAIL as u64)
+            } else if !user_program_written {
                 (false, UCODE_STAGE_PROGRAM_WRITE, STRUCTURAL_FAIL as u64)
             } else if umap_ok {
                 install_user_code_mapping(&info)
