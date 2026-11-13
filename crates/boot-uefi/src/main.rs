@@ -2257,6 +2257,9 @@ unsafe fn install_owned_root(
     let mut root = KernelRoot::new(fw_cr3);
     let chain = match root.extend_alloc(
         stack_base,
+        // S11 slice3s: this is the CPL3 user-stack window, so the chain must
+        // promote its upper pointers to USER; supervisor chains pass false.
+        true,
         |base| phys_to_table_ptr(info, base),
         alloc,
         |base| phys_to_table_ptr_mut(info, base),

@@ -1153,6 +1153,7 @@ pub enum OwnedExtendError {
 fn build_shadow_chain<'a, F>(
     cr3_base: u64,
     probe_va: u64,
+    promote_user: bool,
     lookup: F,
     pml4: OwnedFrame<'_>,
     pdpt: OwnedFrame<'_>,
@@ -1200,20 +1201,23 @@ where
     let idx1 = page_table_index(probe_va, 1).ok_or(WalkerError::InvalidLevel)? as usize;
     let pd_leaf_before = pd.table[idx1];
     // Re-link the two upper pointers; every other entry stays firmware-backed.
-    // The probe path is the future CPL3 window, so both table-pointer entries
-    // are promoted to USER: x86 requires U/S=1 at *every* level for a CPL3
-    // access, and OVMF identity maps the kernel BSS supervisor-only. Upper-
-    // level USER never grants access by itself (the PD/PT leaf still decides),
-    // but a supervisor upper entry would mask the USER leaves installed below
-    // and make the first CPL3 fetch fault (S11 #57 live evidence: `ec=0x15`
-    // at the mapped `USER_CODE` page). Decoys and non-probe entries keep the
-    // firmware flags untouched.
-    pml4.table[idx3] = retarget_table_entry(pml4_pte, pdpt.base)
-        .ok_or(WalkerError::MisalignedPhys)?
-        | PageFlags::USER.bits();
-    pdpt.table[idx2] = retarget_table_entry(pdpt_pte, pd.base)
-        .ok_or(WalkerError::MisalignedPhys)?
-        | PageFlags::USER.bits();
+    // `promote_user` is explicit (S11 slice3s, REVIEW #988 finding 2): a CPL3
+    // window needs U/S=1 at *every* level (x86 masks USER leaves under a
+    // supervisor upper entry), so the CPL3 caller asks for it. A
+    // supervisor/kernel chain passes `false` and keeps the firmware U/S=0
+    // flags verbatim - the leaf still decides access, and this primitive no
+    // longer bakes a CPL3 policy into every caller. Decoys and non-probe
+    // entries always keep the firmware flags untouched.
+    let mut pml4_entry =
+        retarget_table_entry(pml4_pte, pdpt.base).ok_or(WalkerError::MisalignedPhys)?;
+    let mut pdpt_entry =
+        retarget_table_entry(pdpt_pte, pd.base).ok_or(WalkerError::MisalignedPhys)?;
+    if promote_user {
+        pml4_entry |= PageFlags::USER.bits();
+        pdpt_entry |= PageFlags::USER.bits();
+    }
+    pml4.table[idx3] = pml4_entry;
+    pdpt.table[idx2] = pdpt_entry;
     Ok(ShadowChain {
         pml4_base: pml4.base,
         pdpt_base: pdpt.base,
@@ -1310,6 +1314,7 @@ impl KernelRoot {
     pub fn extend<'a, F>(
         &mut self,
         probe_va: u64,
+        promote_user: bool,
         lookup: F,
         pml4: OwnedFrame<'_>,
         pdpt: OwnedFrame<'_>,
@@ -1321,7 +1326,8 @@ impl KernelRoot {
         self.assert_not_live_chain_frame(pml4.base);
         self.assert_not_live_chain_frame(pdpt.base);
         self.assert_not_live_chain_frame(pd.base);
-        let chain = build_shadow_chain(self.pml4_base, probe_va, lookup, pml4, pdpt, pd)?;
+        let chain =
+            build_shadow_chain(self.pml4_base, probe_va, promote_user, lookup, pml4, pdpt, pd)?;
         self.pml4_base = chain.pml4_base;
         self.chain = Some((chain.pdpt_base, chain.pd_base));
         Ok(chain)
@@ -1361,6 +1367,7 @@ impl KernelRoot {
     pub fn extend_alloc<'a, F, G>(
         &mut self,
         probe_va: u64,
+        promote_user: bool,
         lookup: F,
         alloc: &mut FrameAllocator,
         mut resolve: G,
@@ -1401,6 +1408,7 @@ impl KernelRoot {
         let built = build_shadow_chain(
             self.pml4_base,
             probe_va,
+            promote_user,
             lookup,
             OwnedFrame {
                 base: pml4_base,
@@ -3091,6 +3099,7 @@ mod tests {
         let chain = build_shadow_chain(
             0x1000,
             virt,
+            true,
             lookup,
             OwnedFrame {
                 base: 0x8000,
@@ -3172,6 +3181,7 @@ mod tests {
             build_shadow_chain(
                 0x1001,
                 virt,
+                false,
                 lookup,
                 OwnedFrame {
                     base: 0x8000,
@@ -3193,6 +3203,7 @@ mod tests {
             build_shadow_chain(
                 0x1000,
                 0x8000_0000_0000,
+                false,
                 lookup,
                 OwnedFrame {
                     base: 0x8000,
@@ -3215,6 +3226,7 @@ mod tests {
             build_shadow_chain(
                 0x1000,
                 virt,
+                false,
                 none_lookup,
                 OwnedFrame {
                     base: 0x8000,
@@ -3246,6 +3258,7 @@ mod tests {
             build_shadow_chain(
                 0x1000,
                 virt,
+                false,
                 lookup_bad,
                 OwnedFrame {
                     base: 0x8000,
@@ -3277,6 +3290,7 @@ mod tests {
             build_shadow_chain(
                 0x1000,
                 virt,
+                false,
                 lookup_ps,
                 OwnedFrame {
                     base: 0x8000,
@@ -3343,6 +3357,7 @@ mod tests {
         let chain_a = build_shadow_chain(
             0x1000,
             va_a,
+            true,
             lookup_fw,
             OwnedFrame {
                 base: 0x8000,
@@ -3382,6 +3397,7 @@ mod tests {
         let chain_b = build_shadow_chain(
             chain_a.pml4_base,
             va_b,
+            false,
             lookup_ab,
             OwnedFrame {
                 base: 0xB000,
@@ -3434,6 +3450,83 @@ mod tests {
     }
 
     #[test]
+    fn build_shadow_chain_keeps_supervisor_upper_entries_when_not_promoted() {
+        // S11 slice3s (REVIEW #997): the false path must not silently regress to
+        // the old unconditional USER promotion. A supervisor/firmware chain
+        // passes `false`, so the PML4+PDPT table-pointer entries keep U/S=0
+        // (bit 2 clear) while a USER leaf and an unrelated decoy stay verbatim.
+        let va: u64 = (1 << 39) | (2 << 30) | (3 << 21) | 0x100;
+        assert!(is_canonical(va));
+        let idx3 = page_table_index(va, 3).unwrap() as usize;
+        let idx2 = page_table_index(va, 2).unwrap() as usize;
+        let idx1 = page_table_index(va, 1).unwrap() as usize;
+
+        let mut pml4_fw = [0u64; TABLE_ENTRIES];
+        let mut pdpt_fw = [0u64; TABLE_ENTRIES];
+        let mut pd_fw = [0u64; TABLE_ENTRIES];
+        pml4_fw[idx3] = encode_table_entry(0x2000, K_RW).unwrap();
+        // Decoy at a different top-level slot, untouched by the probe path.
+        let decoy_pml4 = encode_table_entry(0x6000, K_RW).unwrap();
+        pml4_fw[9] = decoy_pml4;
+        pdpt_fw[idx2] = encode_table_entry(0x3000, K_RW).unwrap();
+        // USER-leaf decoy: a USER 2MiB leaf that the promotion must not disturb.
+        pd_fw[idx1] = pte_encode(0x20_0000, K_RW.union(PageFlags::USER)) | PTE_PS_BIT;
+
+        let lookup = |base: u64| -> Option<&[u64; TABLE_ENTRIES]> {
+            match base {
+                0x1000 => Some(&pml4_fw),
+                0x2000 => Some(&pdpt_fw),
+                0x3000 => Some(&pd_fw),
+                _ => None,
+            }
+        };
+
+        let mut pml4 = [0u64; TABLE_ENTRIES];
+        let mut pdpt = [0u64; TABLE_ENTRIES];
+        let mut pd = [0u64; TABLE_ENTRIES];
+        build_shadow_chain(
+            0x1000,
+            va,
+            false,
+            lookup,
+            OwnedFrame {
+                base: 0x8000,
+                table: &mut pml4,
+            },
+            OwnedFrame {
+                base: 0x9000,
+                table: &mut pdpt,
+            },
+            OwnedFrame {
+                base: 0xA000,
+                table: &mut pd,
+            },
+        )
+        .unwrap();
+
+        // Retargeted upper entries are present and point at the owned frames,
+        // but keep the supervisor U/S=0 flag (bit 2 clear, no USER bits).
+        assert_eq!(pte_decoded_phys(pml4[idx3]), 0x9000);
+        assert_eq!(pte_decoded_phys(pdpt[idx2]), 0xA000);
+        for (name, entry) in [("PML4", pml4[idx3]), ("PDPT", pdpt[idx2])] {
+            assert_eq!(
+                entry & PageFlags::USER.bits(),
+                0,
+                "{name} table-pointer entry must stay U/S=0 on the false path"
+            );
+            assert_eq!(
+                entry & 0x4,
+                0,
+                "{name} entry bit 2 (U/S) must be clear on the false path"
+            );
+        }
+        // Decoys are copied verbatim; the USER-leaf still has USER set.
+        assert_eq!(pml4[9], decoy_pml4, "unrelated PML4 decoy untouched");
+        assert_eq!(pd[idx1], pd_fw[idx1], "USER-leaf decoy untouched");
+        assert_ne!(pd[idx1] & PageFlags::USER.bits(), 0);
+    }
+
+    #[test]
     fn kernel_root_extend_accumulates_ownership() {
         // S09 #42 slice 2 (REVIEW #871 Risk 1): KernelRoot is the only way to
         // build a shadow chain, so the root can only be *extended* — never
@@ -3480,6 +3573,7 @@ mod tests {
         let chain_a = root
             .extend(
                 va_a,
+                false,
                 lookup_fw,
                 OwnedFrame {
                     base: 0x8000,
@@ -3517,6 +3611,7 @@ mod tests {
         let chain_b = root
             .extend(
                 va_b,
+                false,
                 lookup_ab,
                 OwnedFrame {
                     base: 0xB000,
@@ -3580,6 +3675,7 @@ mod tests {
         let chain_a = root
             .extend(
                 va_a,
+                false,
                 lookup_fw,
                 OwnedFrame {
                     base: 0x8000,
@@ -3616,6 +3712,7 @@ mod tests {
         };
         let _ = root.extend(
             va_b,
+            false,
             lookup_ab,
             OwnedFrame {
                 base: 0xB000,
@@ -3703,11 +3800,11 @@ mod tests {
 
         let mut root = KernelRoot::new(0x1000);
         let chain_a = root
-            .extend_alloc(va_a, lookup, &mut fa, resolve)
+            .extend_alloc(va_a, false, lookup, &mut fa, resolve)
             .expect("chain A from allocator frames");
         assert_eq!(fa.free_pages(), 5, "chain A consumed exactly 3 frames");
         let chain_b = root
-            .extend_alloc(va_b, lookup, &mut fa, resolve)
+            .extend_alloc(va_b, false, lookup, &mut fa, resolve)
             .expect("chain B from allocator frames");
         assert_eq!(fa.free_pages(), 2, "chain B consumed exactly 3 frames");
         assert_eq!(root.root(), chain_b.pml4_base);
@@ -3790,7 +3887,7 @@ mod tests {
         let mut fa2 = FrameAllocator::from_boot_info(&boot2);
         let mut root = KernelRoot::new(0x1000);
         assert_eq!(
-            root.extend_alloc(va_a, lookup, &mut fa2, |_| None),
+            root.extend_alloc(va_a, false, lookup, &mut fa2, |_| None),
             Err(OwnedExtendError::FrameAlloc)
         );
         assert_eq!(fa2.free_pages(), 2, "partial FrameAlloc frames returned");
@@ -3801,7 +3898,7 @@ mod tests {
         assert!(boot8.push_region(MemoryRegion::new(ALLOC_START, 8, MemoryKind::Usable)));
         let mut fa8 = FrameAllocator::from_boot_info(&boot8);
         assert_eq!(
-            root.extend_alloc(va_a, lookup, &mut fa8, |_| None),
+            root.extend_alloc(va_a, false, lookup, &mut fa8, |_| None),
             Err(OwnedExtendError::UnmappableFrame)
         );
         assert_eq!(fa8.free_pages(), 8, "unmappable frames returned");
@@ -3822,7 +3919,7 @@ mod tests {
             Some(p)
         };
         assert_eq!(
-            root.extend_alloc(va_a, |_| None, &mut fa8, resolve_ok),
+            root.extend_alloc(va_a, false, |_| None, &mut fa8, resolve_ok),
             Err(OwnedExtendError::Walk(WalkerError::MissingTable))
         );
         assert_eq!(fa8.free_pages(), 8, "walk-refused frames returned");
