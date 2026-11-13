@@ -71,13 +71,14 @@
 //!
 //! Slice 3u lands the real page-table user-copy backend on the host:
 //! [`copy_from_user`] / [`copy_to_user`] walk the live root page by page,
-//! requiring `PRESENT | USER` (plus `WRITABLE` for copy-out) at each leaf and
-//! translating through the supplied physical lookup. The live stub still opens
-//! `RefusingUserMemory`; wiring the guest backend into [`enter`] is the next
-//! slice, and it changes only the `open` callback.
+//! requiring `PRESENT | USER` (plus `WRITABLE` for copy-out) on **every**
+//! entry of the chain via [`walk_full_user_flags`], matching the MMU's
+//! all-level rule, and translating through the supplied physical lookup. The
+//! live stub still opens `RefusingUserMemory`; wiring the guest backend into
+//! [`enter`] is the next slice, and it changes only the `open` callback.
 
 use crate::cpu::IrqGuard;
-use crate::page_table::{walk_full_leaf_flags, PageFlags, PAGE_OFFSET_MASK, PAGE_SIZE};
+use crate::page_table::{walk_full_user_flags, PageFlags, PAGE_OFFSET_MASK, PAGE_SIZE};
 use crate::process::{
     IpcError, ProcessError, ProcessState, ProcessTable, RecvError, Resource, ResourceKind,
     MAX_MESSAGE_BYTES,
@@ -639,11 +640,15 @@ const fn validate_user_range(addr: u64, len: u64) -> Result<(), SyscallError> {
 ///   translated address for one chunk.
 ///
 /// Refusal (returns `false`, `dst` may be partially filled) on a missing
-/// table, cleared `PRESENT`, a non-canonical address, or a leaf without
+/// table, cleared `PRESENT`, a non-canonical address, or an entry without
 /// `USER`. The `USER` check is what stops a CPL3 caller from naming a
-/// supervisor mapping and having the kernel copy it on its behalf; the kernel
-/// builds every user chain with `USER` at each level (slice3q), so the leaf
-/// bit is the binding gate here, matching the rest of the walker family.
+/// supervisor mapping and having the kernel copy it on its behalf. Unlike the
+/// fault-path walkers, this copy uses [`walk_full_user_flags`], which ANDs the
+/// rights over **every** entry on the path: hardware requires `USER` in each
+/// paging-structure entry (and `WRITABLE` in each for a write), so the copy
+/// enforces the MMU's all-level rule locally instead of assuming the builder
+/// chain keeps `USER`/`WRITABLE` at the upper levels (S11 slice3u follow-up,
+/// REVIEW #1011 finding).
 ///
 /// Chunks never cross a page boundary: each iteration re-walks, so a range may
 /// span pages (including large-page leaves, whose in-page offset the walker
@@ -714,7 +719,7 @@ where
         };
         let page_offset = va & PAGE_OFFSET_MASK;
         let chunk = (len - done).min((PAGE_SIZE - page_offset) as usize);
-        let Ok((phys, flags)) = walk_full_leaf_flags(root, va, lookup) else {
+        let Ok((phys, flags)) = walk_full_user_flags(root, va, lookup) else {
             return false;
         };
         let required = if require_writable {
@@ -1959,6 +1964,54 @@ mod tests {
             &mut out,
             &lookup,
             &mut read
+        ));
+    }
+
+    /// REVIEW #1011 finding (S11 slice3u follow-up): hardware requires `USER`
+    /// in every paging-structure entry, and ANDs `WRITABLE` for writes. The
+    /// copy backend must enforce that locally, not trust the builder chain.
+    #[test]
+    fn copy_refuses_when_an_upper_level_drops_user_or_write() {
+        let start = BASE;
+        let mut read = |_phys: u64, dst: &mut [u8]| {
+            dst.fill(0xAA);
+            true
+        };
+        let mut out = [0u8; 4];
+        let idx3 = page_table_index(BASE, 3).unwrap() as usize;
+        let idx2 = page_table_index(BASE, 2).unwrap() as usize;
+        let idx1 = page_table_index(BASE, 1).unwrap() as usize;
+
+        // Upper levels lack USER (hardware would deny a CPL3 access), but the
+        // leaf keeps USER so a leaf-only gate would copy. The all-level walk
+        // must refuse before delivering any byte.
+        let mut no_user = fake_tables(PageFlags::PRESENT | PageFlags::USER, 1);
+        let supervisor = PageFlags::PRESENT | PageFlags::WRITABLE;
+        no_user[0][idx3] = pte_encode(FAKE_PDPT, supervisor);
+        no_user[1][idx2] = pte_encode(FAKE_PD, supervisor);
+        no_user[2][idx1] = pte_encode(FAKE_PT, supervisor);
+        {
+            let lookup = fake_lookup(&no_user);
+            assert!(!copy_from_user(
+                FAKE_ROOT, start, &mut out, &lookup, &mut read
+            ));
+        }
+        assert_eq!(out, [0; 4], "no byte is taken from a refused page");
+
+        // Copy-out needs WRITABLE at every level: strip it from one upper
+        // entry while the leaf stays writable and user. The write closure must
+        // never run.
+        let mut read_only_upper = fake_tables(
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE,
+            1,
+        );
+        read_only_upper[2][idx1] = pte_encode(FAKE_PT, PageFlags::PRESENT | PageFlags::USER);
+        let lookup = fake_lookup(&read_only_upper);
+        let mut write = |_phys: u64, _src: &[u8]| -> bool {
+            panic!("a read-only upper level must refuse before touching memory")
+        };
+        assert!(!copy_to_user(
+            FAKE_ROOT, start, b"ping", &lookup, &mut write
         ));
     }
 

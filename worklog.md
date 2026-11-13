@@ -7522,3 +7522,46 @@ Format per entry (per `implementation-guide.md` §31):
   no-walk). S11 remaining: wire the guest physical backend into `open`, then
   live `Send`/`Recv`; live `Exit` switch-away stays a separate slice.
   REVIEW requested.
+
+### slice 3u follow-up -- enforce all-level USER/WRITABLE in the user-copy walk (REVIEW #1011)
+
+- **Decision:** add `page_table::walk_full_user_flags`, a sibling of the
+  fault-path walkers that ANDs `PRESENT | WRITABLE | USER` across **every**
+  entry on the path (stopping at a `PS` leaf level) and returns the leaf
+  address plus the combined flags. Point
+  `syscall::walk_user_chunks` (both copy directions) at it instead of
+  `walk_full_leaf_flags`, so `copy_from_user`/`copy_to_user` enforce the same
+  all-level `USER` rule (and all-level `WRITABLE` for copy-out) the MMU
+  applies. The shared fault-path walker is untouched.
+- **Why:** REVIEW #1011 (medium, defense-in-depth) found the copy gate checked
+  only the leaf `USER`/`WRITABLE`. x86 requires `USER=1` in every
+  paging-structure entry, and `W=1` in every entry for a write. Today the
+  builder chain (slice3q) sets both everywhere, so this was not a live bug,
+  but the rule was neither locally enforced nor tested: a future builder
+  change dropping `USER` at an upper level would let CPL3 read supervisor
+  data through the kernel copy that hardware would deny directly. Close it
+  before #66 makes the backend live rather than only documenting the risk.
+- **Alternatives:** add a regression test that only pins the builder
+  invariant and record the accepted risk (rejected: leaves the live gate
+  relying on an unchecked assumption); duplicate the walk privately in
+  `syscall.rs` (rejected: same logic belongs beside the other walkers and
+  would drift); change `walk_full_inner` to accumulate flags for all callers
+  (rejected: changes the shared fault path for a copy-only need).
+- **Expected:** kernel 309/0/1 (1 new test); workspace 414/0/1
+  (21+74+309+4+4+2); gate 138/138; fmt + host/UEFI clippy clean; QEMU
+  unchanged PASS (live stub still `RefusingUserMemory`).
+- **Measured (2026-11-12, Win11):** kernel 309 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 414 passed / 0 failed / 1 ignored
+  (21+74+309+4+4+2); gate `GATE TEST PASS (138/138)`; fmt + default-member
+  host clippy + UEFI-target clippy `-D warnings` clean; `boot-uefi.ps1`
+  UEFI BOOT PASS, serial 3317 bytes, existing `SYSCALL`/`UCODE`/`PFCPL`
+  chain unchanged. The new host test
+  `copy_refuses_when_an_upper_level_drops_user_or_write` is the REVIEW #1011
+  disconfirming experiment: upper levels `PRESENT | WRITABLE` (no `USER`),
+  leaf `PRESENT | USER` -> both copy directions now refuse (the write closure
+  never runs), where the old leaf-only gate would have copied.
+- **Final:** REVIEW #1011 medium finding closed: the kernel-mediated user copy
+  now enforces `USER` on every paging-structure entry (and `WRITABLE` for
+  copy-out) locally instead of trusting the slice3q builder invariant. Live
+  behavior unchanged (`RefusingUserMemory` still open). Ready for #66 to wire
+  the guest backend. REVIEW requested.

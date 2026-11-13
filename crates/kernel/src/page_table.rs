@@ -902,6 +902,69 @@ where
     walk_full_inner(cr3_base, virt, lookup).map(|(phys, raw, _)| (phys, pte_decoded_flags(raw)))
 }
 
+/// Full 4-level walk returning the leaf address plus the flags that are
+/// common to **every** paging-structure entry on the path, not just the leaf.
+///
+/// Hardware requires `USER` in every entry for a CPL3 access and ANDs the
+/// effective rights (`WRITABLE`, `USER`, …) across the whole path. The other
+/// walkers report only the leaf, which is the correct gate for the fault path
+/// because the kernel's own builder chain is the trusted producer. The
+/// kernel-mediated user copy is a different trust boundary: a CPL3 caller
+/// names the address, so [`copy_from_user`](crate::syscall::copy_from_user)
+/// must enforce the same all-level gate the MMU would apply instead of
+/// assuming a builder invariant that a future change could drop.
+///
+/// Address translation and `PS`-at-level policy mirror [`walk_full_inner`]
+/// entry-for-entry (same fail-closed errors, same large-page offsets). For a
+/// `PS` leaf the chain ends there, so only the levels actually traversed are
+/// ANDed — exactly what hardware sees.
+pub fn walk_full_user_flags<'a, F>(
+    cr3_base: u64,
+    virt: u64,
+    lookup: F,
+) -> Result<(u64, PageFlags), WalkerError>
+where
+    F: Fn(u64) -> Option<&'a [u64; 512]>,
+{
+    if cr3_base & PAGE_OFFSET_MASK != 0 {
+        return Err(WalkerError::MisalignedPhys);
+    }
+    let mut base = cr3_base;
+    let mut combined = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    for level in [3u8, 2, 1, 0] {
+        let table = lookup(base).ok_or(WalkerError::MissingTable)?;
+        if !is_canonical(virt) {
+            return Err(WalkerError::NonCanonical);
+        }
+        let Some(idx) = page_table_index(virt, level) else {
+            return Err(WalkerError::InvalidLevel);
+        };
+        let pte = table[idx as usize];
+        if pte & 1 == 0 {
+            return Err(WalkerError::NotPresent);
+        }
+        combined = PageFlags::from_bits(combined.bits() & pte_decoded_flags(pte).bits());
+        if pte & PTE_PS_BIT != 0 {
+            match level {
+                2 => {
+                    let leaf = pte & PTE_ADDR_MASK & !LARGE_1G_OFFSET_MASK;
+                    return Ok((leaf + (virt & LARGE_1G_OFFSET_MASK), combined));
+                }
+                1 => {
+                    let leaf = pte & PTE_ADDR_MASK & !LARGE_2M_OFFSET_MASK;
+                    return Ok((leaf + (virt & LARGE_2M_OFFSET_MASK), combined));
+                }
+                _ => return Err(WalkerError::NotPresent),
+            }
+        }
+        if level == 0 {
+            return Ok((pte_decoded_phys(pte) + (virt & PAGE_OFFSET_MASK), combined));
+        }
+        base = pte_decoded_phys(pte);
+    }
+    Err(WalkerError::InvalidLevel)
+}
+
 /// Full 4-level walk returning the raw leaf PTE and its level alongside
 /// the physical address: `Ok((phys, raw_pte, level))` where `level` is
 /// 2/1 for `PS` large-page leaves (1 GiB / 2 MiB) and 0 for a 4 KiB PTE.
