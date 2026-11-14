@@ -7565,3 +7565,45 @@ Format per entry (per `implementation-guide.md` §31):
   copy-out) locally instead of trusting the slice3q builder invariant. Live
   behavior unchanged (`RefusingUserMemory` still open). Ready for #66 to wire
   the guest backend. REVIEW requested.
+
+### slice 3v -- live CPL3 Send/Recv through the real user-copy backend (board #66)
+
+- **Decision:** wire the guest `syscall::GuestUserMemory` (live root +
+  identity-mapped physical copy) into the live `int 0x80` entry's `open`
+  callback, and extend the CPL3 probe program with `Send(receiver, buf, len)`
+  then `Recv(buf, cap)` so one boot proves both copy directions through the
+  live kernel-owned root. Stage the `Send` payload (`ping!`) in the **top**
+  user-stack page and write it through the **live** leaf resolved by
+  `walk_full` after the stack split, never the pre-split identity VA. Boot
+  seeds a kernel-owned `pong!` into the probe mailbox and binds the process's
+  address space to the live root.
+- **Why:** REVIEW #1015 proved the first attempt faulted inside the copy:
+  `send_buf` was `user_stack_base()`, and the split remaps that VA to fresh
+  allocator frames (the first usable span starts at physical 0). The pre-split
+  `ping!` write therefore landed in a frame the user mapping no longer saw,
+  and reading the translated frame faulted. REVIEW #1016 added that even a
+  non-faulting copy would read allocator garbage, and that a length-only
+  `ret=5` cannot prove the bytes.
+- **Alternatives:** keep the pre-split identity write and only move the buffer
+  (rejected: payload would still be stale/unreadable); trust `ret=5` alone
+  (rejected: a wrong-leaf translation passes); use the code page for `Send`
+  (rejected: it is mapped read-only U+X, so `Recv` could not write it).
+- **Expected:** kernel 310/0/1 (1 new page-boundary test); workspace 415/0/1
+  (21+74+310+4+4+2); gate 158/158 (12 new Send/Recv cases); fmt + host/UEFI
+  clippy clean; `boot-uefi.ps1` PASS with `SYSCALL ok=1 n=3 ret=5` and
+  `SYSCALL ok=1 n=4 ret=5`.
+- **Measured (2026-11-13, Win11):** kernel 310 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 415 passed / 0 failed / 1 ignored; gate
+  `GATE TEST PASS (158/158)`; fmt + default-member host clippy + UEFI-target
+  clippy `-D warnings` clean; `boot-uefi.ps1` UEFI BOOT PASS, serial 3363
+  bytes, both `SYSCALL ok=1 n=3 ret=5` and `SYSCALL ok=1 n=4 ret=5` present
+  alongside the unchanged `GETPID`/unknown/ABI/`PFCPL`/`PFFRAME` chain.
+- **Final:** #66 live proof is green. `copy_from_user`/`copy_to_user` now run
+  on the real page-table backend at CPL3; copy-out reads the written bytes
+  back through the selected identity frame (a wrong leaf fails closed), and
+  the boot stages `ping!` through the live leaf with a readback gate. Live
+  `Exit` switch-away stays a separate slice. REVIEW requested.
+
+- **Host pin (REVIEW #1016):** `copy_to_user_walks_across_a_page_boundary`
+  writes 4 bytes before and 4 after a page break and asserts both physical
+  frames receive the correct half, pinning the chunk-split translation.

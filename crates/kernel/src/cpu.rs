@@ -1477,10 +1477,11 @@ pub fn user_code_base() -> u64 {
     0
 }
 
-/// Encoded length of the live CPL3 `int 0x80` probe program (S11 #57/#63).
-pub const USER_SYSCALL_PROGRAM_LEN: usize = 33;
+/// Encoded length of the live CPL3 `int 0x80` probe program (S11 #57/#63,
+/// extended by slice3v with `Send`/`Recv`).
+pub const USER_SYSCALL_PROGRAM_LEN: usize = 72;
 
-/// Encode the CPL3 documented-call probe program (S11 #57, slice3t):
+/// Encode the CPL3 documented-call probe program (S11 #57, slice3t, slice3v):
 ///
 /// ```text
 /// mov eax, 2          ; rax = SyscallNumber::GetPid.raw()
@@ -1489,17 +1490,33 @@ pub const USER_SYSCALL_PROGRAM_LEN: usize = 33;
 /// int 0x80            ; error-model call (ret = -1 as u64)
 /// mov eax, 1          ; rax = SyscallNumber::AbiVersion.raw()
 /// int 0x80            ; ABI handshake (ret=1)
+/// mov edi, send_to    ; Send(to, send_buf, send_len): receiver pid
+/// mov esi, send_buf   ; user buffer pre-written with the payload
+/// mov edx, send_len   ; payload length
+/// mov eax, 3          ; rax = SyscallNumber::Send.raw()
+/// int 0x80            ; copy-in through the live root (ret=send_len)
+/// mov edi, recv_buf   ; Recv(buf, cap): user destination
+/// mov esi, recv_cap   ; capacity
+/// mov eax, 4          ; rax = SyscallNumber::Recv.raw()
+/// int 0x80            ; copy-out through the live root (ret=message len)
 /// mov rax, target     ; present supervisor-only executable address
 /// jmp rax             ; CPL3 fetch of an S-bit page -> #PF U/S=1 P=1 I/D=1
 /// ```
 ///
-/// Pure so host tests pin the exact bytes the guest writes. One program now
-/// exercises a documented process call, the documented error model, and the
-/// ABI handshake entirely through `int 0x80`; the trailing jump is the
-/// supervisor-fetch isolation proof that keeps the existing `PFFRAME`
-/// verdict (`cs=0x1b ec=0x15`) unchanged.
+/// Pure so host tests pin the exact bytes the guest writes. `Send`/`Recv` use
+/// 32-bit moves: the user image always lives in low RAM, and
+/// [`install_user_code_program`] refuses a buffer above `u32::MAX` rather than
+/// encoding a truncated address. The trailing jump is the supervisor-fetch
+/// isolation proof that keeps the existing `PFFRAME` verdict unchanged.
 #[must_use]
-pub fn user_syscall_program_bytes(target: u64) -> [u8; USER_SYSCALL_PROGRAM_LEN] {
+pub fn user_syscall_program_bytes(
+    target: u64,
+    send_to: u32,
+    send_buf: u32,
+    send_len: u32,
+    recv_buf: u32,
+    recv_cap: u32,
+) -> [u8; USER_SYSCALL_PROGRAM_LEN] {
     let mut program = [0u8; USER_SYSCALL_PROGRAM_LEN];
     // B8 imm32: `mov eax, 2` (GetPid; writing eax zero-extends rax).
     program[0] = 0xB8;
@@ -1519,18 +1536,46 @@ pub fn user_syscall_program_bytes(target: u64) -> [u8; USER_SYSCALL_PROGRAM_LEN]
     // CD 80: `int 0x80`.
     program[19] = 0xCD;
     program[20] = 0x80;
+    // BF imm32: `mov edi, send_to` (Send receiver pid).
+    program[21] = 0xBF;
+    program[22..26].copy_from_slice(&send_to.to_le_bytes());
+    // BE imm32: `mov esi, send_buf`.
+    program[26] = 0xBE;
+    program[27..31].copy_from_slice(&send_buf.to_le_bytes());
+    // BA imm32: `mov edx, send_len`.
+    program[31] = 0xBA;
+    program[32..36].copy_from_slice(&send_len.to_le_bytes());
+    // B8 imm32: `mov eax, 3` (Send).
+    program[36] = 0xB8;
+    program[37..41].copy_from_slice(&3u32.to_le_bytes());
+    // CD 80: `int 0x80`.
+    program[41] = 0xCD;
+    program[42] = 0x80;
+    // BF imm32: `mov edi, recv_buf` (Recv destination).
+    program[43] = 0xBF;
+    program[44..48].copy_from_slice(&recv_buf.to_le_bytes());
+    // BE imm32: `mov esi, recv_cap`.
+    program[48] = 0xBE;
+    program[49..53].copy_from_slice(&recv_cap.to_le_bytes());
+    // B8 imm32: `mov eax, 4` (Recv).
+    program[53] = 0xB8;
+    program[54..58].copy_from_slice(&4u32.to_le_bytes());
+    // CD 80: `int 0x80`.
+    program[58] = 0xCD;
+    program[59] = 0x80;
     // 48 B8 imm64: `mov rax, target`.
-    program[21] = 0x48;
-    program[22] = 0xB8;
-    program[23..31].copy_from_slice(&target.to_le_bytes());
+    program[60] = 0x48;
+    program[61] = 0xB8;
+    program[62..70].copy_from_slice(&target.to_le_bytes());
     // FF E0: `jmp rax`.
-    program[31] = 0xFF;
-    program[32] = 0xE0;
+    program[70] = 0xFF;
+    program[71] = 0xE0;
     program
 }
 
 /// Write the CPL3 probe program into the `USER_CODE` BSS page (S11 #57).
-/// Returns `false` if the program cannot fit (build-time impossible) so the
+/// Returns `false` if the program cannot fit (build-time impossible) or a
+/// Send/Recv buffer address does not fit the encoded 32-bit move, so the
 /// caller fails closed instead of executing a truncated program.
 ///
 /// The write must land **before** [`map_user_code_beside_stack_from_root`]
@@ -1541,11 +1586,28 @@ pub fn user_syscall_program_bytes(target: u64) -> [u8; USER_SYSCALL_PROGRAM_LEN]
 /// Guest-only, post-EBS, single-threaded boot thread; `user_code_base()` is
 /// the identity-mapped `USER_CODE` BSS page and no other reference exists.
 #[cfg(not(test))]
-pub unsafe fn install_user_code_program(target: u64) -> bool {
-    if USER_SYSCALL_PROGRAM_LEN > USER_CODE_LEN {
+pub unsafe fn install_user_code_program(
+    target: u64,
+    send_to: u32,
+    send_buf: u64,
+    send_len: u32,
+    recv_buf: u64,
+    recv_cap: u32,
+) -> bool {
+    if USER_SYSCALL_PROGRAM_LEN > USER_CODE_LEN
+        || send_buf > u32::MAX as u64
+        || recv_buf > u32::MAX as u64
+    {
         return false;
     }
-    let program = user_syscall_program_bytes(target);
+    let program = user_syscall_program_bytes(
+        target,
+        send_to,
+        send_buf as u32,
+        send_len,
+        recv_buf as u32,
+        recv_cap,
+    );
     let dst = user_code_base() as *mut u8;
     // SAFETY: caller contract above; source/destination do not overlap and
     // `USER_SYSCALL_PROGRAM_LEN <= USER_CODE_LEN`.
@@ -1558,7 +1620,14 @@ pub unsafe fn install_user_code_program(target: u64) -> bool {
 /// # Safety
 /// Host `cargo test` only.
 #[cfg(test)]
-pub unsafe fn install_user_code_program(_target: u64) -> bool {
+pub unsafe fn install_user_code_program(
+    _target: u64,
+    _send_to: u32,
+    _send_buf: u64,
+    _send_len: u32,
+    _recv_buf: u64,
+    _recv_cap: u32,
+) -> bool {
     false
 }
 
@@ -2604,7 +2673,7 @@ mod tests {
         // same DPL3 gate. `mov rax,target; jmp rax` then forces the CPL3
         // supervisor-fetch fault the existing PFFRAME verdict pins.
         let target = 0x0000_0000_1234_5678u64;
-        let program = user_syscall_program_bytes(target);
+        let program = user_syscall_program_bytes(target, 2, 0x0DC0_0000, 5, 0x0DC0_0008, 8);
         assert_eq!(program.len(), USER_SYSCALL_PROGRAM_LEN);
         assert_eq!(&program[0..5], &[0xB8, 2, 0, 0, 0], "mov eax, 2 (GetPid)");
         assert_eq!(&program[5..7], &[0xCD, 0x80], "int 0x80 (GetPid)");
@@ -2612,12 +2681,31 @@ mod tests {
         assert_eq!(&program[12..14], &[0xCD, 0x80], "int 0x80 (unknown)");
         assert_eq!(&program[14..19], &[0xB8, 1, 0, 0, 0], "mov eax, 1 (ABI)");
         assert_eq!(&program[19..21], &[0xCD, 0x80], "int 0x80 (ABI)");
-        assert_eq!(&program[21..23], &[0x48, 0xB8], "mov rax, imm64");
-        assert_eq!(&program[23..31], &target.to_le_bytes());
-        assert_eq!(&program[31..33], &[0xFF, 0xE0], "jmp rax");
+        // Slice3v Send: mov edi,to; mov esi,buf; mov edx,len; mov eax,3; int.
+        assert_eq!(&program[21..26], &[0xBF, 2, 0, 0, 0], "mov edi, to");
+        assert_eq!(
+            &program[26..31],
+            &[0xBE, 0x00, 0x00, 0xC0, 0x0D],
+            "mov esi, send_buf"
+        );
+        assert_eq!(&program[31..36], &[0xBA, 5, 0, 0, 0], "mov edx, len");
+        assert_eq!(&program[36..41], &[0xB8, 3, 0, 0, 0], "mov eax, 3 (Send)");
+        assert_eq!(&program[41..43], &[0xCD, 0x80], "int 0x80 (Send)");
+        // Recv: mov edi,buf; mov esi,cap; mov eax,4; int.
+        assert_eq!(
+            &program[43..48],
+            &[0xBF, 0x08, 0x00, 0xC0, 0x0D],
+            "mov edi, recv_buf"
+        );
+        assert_eq!(&program[48..53], &[0xBE, 8, 0, 0, 0], "mov esi, cap");
+        assert_eq!(&program[53..58], &[0xB8, 4, 0, 0, 0], "mov eax, 4 (Recv)");
+        assert_eq!(&program[58..60], &[0xCD, 0x80], "int 0x80 (Recv)");
+        assert_eq!(&program[60..62], &[0x48, 0xB8], "mov rax, imm64");
+        assert_eq!(&program[62..70], &target.to_le_bytes());
+        assert_eq!(&program[70..72], &[0xFF, 0xE0], "jmp rax");
         assert!(program.len() <= USER_CODE_LEN);
         // Host builds cannot write the (absent) firmware BSS.
-        assert!(!unsafe { install_user_code_program(target) });
+        assert!(!unsafe { install_user_code_program(target, 2, 0x0DC0_0000, 5, 0x0DC0_0008, 8) });
     }
 
     #[test]

@@ -58,7 +58,7 @@ use baseos_kernel::page_table::{
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
     split_2m_leaf_fill, table_base_in_boot_map, user_isolation_selftest, walk_full,
     walk_full_leaf_flags, walk_full_leaf_raw, walk_step, KernelRoot, ReservedMode, WalkerError,
-    PAGE_OFFSET_MASK, PTE_ADDR_MASK, PTE_PS_BIT, RMBZ_CLASS_COUNT,
+    PAGE_OFFSET_MASK, PAGE_SIZE, PTE_ADDR_MASK, PTE_PS_BIT, RMBZ_CLASS_COUNT,
 };
 use baseos_kernel::process::{
     IpcError, ProcessState, ProcessTable, Resource, ResourceKind, MAX_MESSAGES,
@@ -2768,6 +2768,11 @@ unsafe fn install_user_stack_mapping_diag(
 /// `Process::new` refuses only pid 0, so 1 is the smallest legal value.
 const SYSCALL_PROBE_PID: u64 = 1;
 
+/// Kernel-bound receiver pid for the live `Send`/`Recv` probe (S11 slice3v).
+/// Distinct from [`SYSCALL_PROBE_PID`] because `Send` refuses a self-send; the
+/// current process sends to this mailbox and receives the kernel-seeded one.
+const SYSCALL_RECEIVER_PID: u64 = 2;
+
 /// `UCODE` stage tag for a failed `USER_CODE` program write (S11 #57): the
 /// probe bytes never landed, so mapping the page would only execute zeros.
 const UCODE_STAGE_PROGRAM_WRITE: u8 = 4;
@@ -2776,6 +2781,22 @@ const UCODE_STAGE_PROGRAM_WRITE: u8 = 4;
 /// the probe's `GetPid` would dispatch with no kernel current process and
 /// print `SYSCALL ok=0`, so boot fails closed before mapping the code page.
 const UCODE_STAGE_SYSCALL_BIND: u8 = 5;
+
+/// `UCODE` stage tag for a failed receiver/seed bind (S11 slice3v): `Send`
+/// would have no destination and `Recv` no queued message, so both would fail
+/// closed and the live proof would be missing.
+const UCODE_STAGE_IPC_BIND: u8 = 6;
+
+/// `UCODE` stage tag for a failed address-space bind (S11 slice3v): without a
+/// recorded root `current_address_space` refuses before `open`, so `Send`/
+/// `Recv` never reach the copy backend.
+const UCODE_STAGE_ADDRESS_SPACE: u8 = 7;
+
+/// `UCODE` stage tag for a failed live payload stage (S11 slice3v): the split
+/// remapped `user_stack_base()` to allocator frames, so `ping!` must be written
+/// through the *live* leaf and read back; a resolve/content miss means the
+/// copy-in backend would read allocator garbage, so boot fails closed.
+const UCODE_STAGE_SEND_PAYLOAD: u8 = 8;
 
 /// Stage tag for the `UCODE` line (S11 #57): 0 = code page mapped, 1 =
 /// provenance refusal, 2 = PT resolve miss, 3 = mapper refusal. Pure so the
@@ -5291,7 +5312,34 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // only once, so no user value can name the pid. A refused bind
             // fails the UCODE gate closed below (stage 5).
             let syscall_probe_bound = baseos_kernel::bind_syscall_probe_process(SYSCALL_PROBE_PID);
-            let user_program_written = install_user_code_program(user_supervisor_fetch_target());
+            // S11 slice3v: receiver + seeded mailbox + user-send payload. The
+            // receiver is created before the copy calls exist; the message is
+            // queued from a kernel-internal pid so `Recv` has something to
+            // copy out. The send buffer lives in the (still writable) user
+            // stack page and is written before the leaf is remapped read-only.
+            let syscall_ipc_bound =
+                baseos_kernel::bind_syscall_probe_receiver(SYSCALL_RECEIVER_PID)
+                    && baseos_kernel::seed_syscall_probe_mailbox(
+                        SYSCALL_RECEIVER_PID,
+                        SYSCALL_PROBE_PID,
+                        b"pong!",
+                    );
+            let send_bytes = b"ping!";
+            // S11 slice3v (REVIEW #1016): the split below remaps
+            // `user_stack_base()` to fresh allocator frames, so the payload
+            // must NOT be written through the pre-split identity VA. Stage it
+            // in the top stack page (the frame the CPL3 `iretq` RSP lands in)
+            // and write it through the LIVE translation after the split.
+            let send_buf = user_stack_base() + USER_STACK_PAGES as u64 * PAGE_SIZE - 64;
+            let recv_buf = send_buf + 8;
+            let user_program_written = install_user_code_program(
+                user_supervisor_fetch_target(),
+                SYSCALL_RECEIVER_PID as u32,
+                send_buf,
+                send_bytes.len() as u32,
+                recv_buf,
+                8,
+            );
             // S03 #5: post-EBS, COM1-only frame-allocator stress proof
             // (`FRAMEALLOC ok=1` hard-required by boot-uefi.ps1) before
             // the GDT/IDT/#DE bring-up parks the guest.
@@ -5364,10 +5412,53 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // the stack split/owned-root proof so a failed UMAP never maps
             // code into a leaf that was not established. Fail-closed: a
             // refusal prints `UCODE ok=0 stage=<n>` and maps nothing.
+            // S11 slice3v: the U-map install above loaded the kernel-owned
+            // root, so record that live root as the probe process's address
+            // space. `current_address_space` then opens the real copy backend
+            // for `Send`/`Recv` instead of refusing with AddressSpaceMissing.
+            let syscall_space_bound =
+                baseos_kernel::bind_syscall_probe_address_space(cr3_pml4_base(read_cr3()));
+            // S11 slice3v (REVIEW #1015/#1016): stage the `Send` payload through
+            // the *live* leaf the split just installed, then read it back
+            // through the same physical frame geometry. Writing the pre-split
+            // identity VA would land in a frame the user mapping no longer
+            // sees, and a length-only syscall result would not notice.
+            let send_payload_ok = if umap_ok {
+                let live_cr3 = cr3_pml4_base(read_cr3());
+                match walk_full(live_cr3, send_buf, |base| phys_to_table_ptr(&info, base)) {
+                    Ok(phys) => {
+                        // SAFETY: post-EBS boot thread, `cli` in effect; `phys`
+                        // resolved from the live caller root by the same walk
+                        // the copy backend uses, so it is present RAM.
+                        core::ptr::copy_nonoverlapping(
+                            send_bytes.as_ptr(),
+                            phys as *mut u8,
+                            send_bytes.len(),
+                        );
+                        let mut check = [0u8; 5];
+                        // SAFETY: same live identity frame, just written above.
+                        core::ptr::copy_nonoverlapping(
+                            phys as *const u8,
+                            check.as_mut_ptr(),
+                            check.len(),
+                        );
+                        check == *send_bytes
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
             let (ucode_ok, ucode_stage_n, ucode_pte) = if !syscall_probe_bound {
                 (false, UCODE_STAGE_SYSCALL_BIND, STRUCTURAL_FAIL as u64)
+            } else if !syscall_ipc_bound {
+                (false, UCODE_STAGE_IPC_BIND, STRUCTURAL_FAIL as u64)
             } else if !user_program_written {
                 (false, UCODE_STAGE_PROGRAM_WRITE, STRUCTURAL_FAIL as u64)
+            } else if !syscall_space_bound {
+                (false, UCODE_STAGE_ADDRESS_SPACE, STRUCTURAL_FAIL as u64)
+            } else if !send_payload_ok {
+                (false, UCODE_STAGE_SEND_PAYLOAD, STRUCTURAL_FAIL as u64)
             } else if umap_ok {
                 install_user_code_mapping(&info)
             } else {

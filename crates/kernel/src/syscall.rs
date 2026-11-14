@@ -73,9 +73,13 @@
 //! [`copy_from_user`] / [`copy_to_user`] walk the live root page by page,
 //! requiring `PRESENT | USER` (plus `WRITABLE` for copy-out) on **every**
 //! entry of the chain via [`walk_full_user_flags`], matching the MMU's
-//! all-level rule, and translating through the supplied physical lookup. The
-//! live stub still opens `RefusingUserMemory`; wiring the guest backend into
-//! [`enter`] is the next slice, and it changes only the `open` callback.
+//! all-level rule, and translating through the supplied physical lookup.
+//!
+//! Slice 3v wires the guest backend ([`GuestUserMemory`], guest-only) into the
+//! live `int 0x80` entry's `open` callback: the same walk translates each page
+//! through the identity-mapped physical tables, and the copy lands in
+//! identity-mapped RAM. Host builds keep the refusing backend; the live proof
+//! is a CPL3 program that issues `Send` and `Recv` through `int 0x80`.
 
 use crate::cpu::IrqGuard;
 use crate::page_table::{walk_full_user_flags, PageFlags, PAGE_OFFSET_MASK, PAGE_SIZE};
@@ -692,6 +696,85 @@ where
     walk_user_chunks(root, addr, src.len(), lookup, true, |phys, chunk, done| {
         write_phys(phys, &src[done..done + chunk])
     })
+}
+
+/// Guest backend for [`UserMemory`]: the live caller root plus the real
+/// page-table copy (S11 slice3v).
+///
+/// Guest-only: host tests exercise [`copy_from_user`] / [`copy_to_user`]
+/// directly against a fake lookup. `read`/`write` translate every page through
+/// [`walk_full_user_flags`] (all-level `PRESENT | USER`, plus `WRITABLE` for
+/// writes) and then copy at the translated physical address. Post-EBS OVMF
+/// identity-maps RAM, so `phys == virt` for the table lookup and the byte copy.
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestUserMemory {
+    root: u64,
+}
+
+#[cfg(not(test))]
+impl GuestUserMemory {
+    /// Open the copy backend for the current process's root.
+    pub const fn new(root: u64) -> Self {
+        Self { root }
+    }
+}
+
+/// Identity-map a physical paging-structure base to its live frame.
+///
+/// # Safety
+/// Guest-only, post-EBS: `phys` must be the base of a live page table reachable
+/// from the caller's own root, which the firmware identity mapping makes
+/// readable as a virtual address. The copy gate already refused a missing
+/// table before any leaf is used; a hostile *upper* pointer would still be
+/// dereferenced here, which is the same trust the other guest walkers extend
+/// to the live table chain.
+#[cfg(not(test))]
+unsafe fn identity_table_ptr<'a>(phys: u64) -> Option<&'a [u64; 512]> {
+    // SAFETY: caller contract above.
+    unsafe { (phys as *const [u64; 512]).as_ref() }
+}
+
+#[cfg(not(test))]
+impl UserMemory for GuestUserMemory {
+    fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+        let lookup = |phys| unsafe { identity_table_ptr(phys) };
+        copy_from_user(self.root, addr, dst, &lookup, &mut |phys, out| {
+            // SAFETY: the walk translated this to a present USER page in
+            // the caller's own root; identity-mapped RAM is safe to read.
+            unsafe {
+                core::ptr::copy_nonoverlapping(phys as *const u8, out.as_mut_ptr(), out.len());
+            }
+            true
+        })
+    }
+
+    fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+        let lookup = |phys| unsafe { identity_table_ptr(phys) };
+        copy_to_user(self.root, addr, src, &lookup, &mut |phys, input| {
+            // SAFETY: the walk proved present USER+WRITABLE at every level
+            // for this page in the caller's own root; identity-mapped RAM
+            // is safe to write. The slice is one page, never a boundary
+            // crossing (the walk chunks by page).
+            unsafe {
+                core::ptr::copy_nonoverlapping(input.as_ptr(), phys as *mut u8, input.len());
+            }
+            // S11 slice3v content proof (REVIEW #1015 finding 3): read the
+            // bytes back through the same identity frame the walk selected.
+            // A stale/wrong leaf would show up here instead of a length-only
+            // `ret=5` passing on garbage.
+            let dst = phys as *const u8;
+            let mut i = 0usize;
+            while i < input.len() {
+                // SAFETY: same live frame, just written; `i < len`.
+                if unsafe { *dst.add(i) } != input[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        })
+    }
 }
 
 /// Shared page-by-page walk behind [`copy_from_user`] / [`copy_to_user`].
@@ -1921,6 +2004,45 @@ mod tests {
         assert_eq!(&out[..], &ram[ram_start..ram_start + 8]);
         assert_eq!(&out[..4], &[0xfc, 0xfd, 0xfe, 0xff]);
         assert_eq!(&out[4..], &[0x00, 0x01, 0x02, 0x03]);
+    }
+
+    /// REVIEW #1016 chunk-split pin (S11 slice3v): copy-out must re-walk each
+    /// page and translate the second leaf, not reuse the first leaf's frame.
+    /// A wrong translation here would land `pong!`-style payloads in the
+    /// wrong physical frame while still returning the full length.
+    #[test]
+    fn copy_to_user_walks_across_a_page_boundary() {
+        let writable = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+        let tables = fake_tables(writable, 2);
+        let lookup = fake_lookup(&tables);
+        let mut ram = std::vec![0u8; 2 * PAGE_SIZE as usize];
+        let mut write = |phys: u64, src: &[u8]| {
+            let Some(start) = phys.checked_sub(FAKE_PAGE) else {
+                return false;
+            };
+            let start = start as usize;
+            match ram.get_mut(start..start + src.len()) {
+                Some(dst) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        };
+        // Four bytes before the page break, four after: the walker must write
+        // to both physical frames with the correct per-page offset.
+        let start = BASE + PAGE_SIZE - 4;
+        assert!(copy_to_user(
+            FAKE_ROOT,
+            start,
+            b"01234567",
+            &lookup,
+            &mut write
+        ));
+        let ram_start = PAGE_SIZE as usize - 4;
+        assert_eq!(&ram[ram_start..ram_start + 8], b"01234567");
+        assert_eq!(&ram[ram_start..PAGE_SIZE as usize], b"0123");
+        assert_eq!(&ram[PAGE_SIZE as usize..PAGE_SIZE as usize + 4], b"4567");
     }
 
     #[test]

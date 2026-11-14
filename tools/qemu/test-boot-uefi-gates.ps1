@@ -41,6 +41,8 @@
   ok=0 / nonzero stage / missing pte / ok=10 / newline-split fail.
   SYSCALL (S11 #57 live `int 0x80` dispatch proof): ok=1 n=1 ret=1 passes;
   ok=0 / ret=0 / wrong n / missing ret / ok=10 / newline-split fail.
+  SYSCALL-SEND/RECV (S11 slice3v live user-copy backend): ok=1 n=3 ret=5 and
+  ok=1 n=4 ret=5 pass; ok=0 / wrong n / wrong ret / ok=10 / newline-split fail.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -76,6 +78,8 @@ $pr = Get-Pat "procPat"
 $ip = Get-Pat "ipcPat"
 $uc = Get-Pat "ucodePat"
 $sc = Get-Pat "syscallPat"
+$ss = Get-Pat "syscallSendPat"
+$sr = Get-Pat "syscallRecvPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -209,6 +213,18 @@ if ((-not $uc.Contains('UCODE ok=1 stage=0 ')) -or (-not $uc.Contains('[^\r\n]*c
 # wrong-number / missing-ret / ok=10 / newline-split pairs all fail.
 if (($sc -notlike '*SYSCALL ok=1 *') -or (-not $sc.Contains('n=1[ \t]ret=1')) -or ($sc -notlike '*ret=1(\s|$)*')) {
   Write-Output "GATE TEST FAIL (SYSCALL pattern missing ok=1/n=1/ret=1 tightening: $sc)"
+  exit 1
+}
+# S11 slice3v Send/Recv live-copy pins: literal space after `ok=1` (boundary),
+# same-line `n=3[ \t]ret=5` / `n=4[ \t]ret=5` (a `\s` there would match `\n`
+# and false-pass a split pair), and a line-terminal `ret=5(\s|$)` value pin so
+# ok=0 / wrong number / wrong length / ok=10 / newline-split pairs fail.
+if (($ss -notlike '*SYSCALL ok=1 *') -or (-not $ss.Contains('n=3[ \t]ret=5')) -or ($ss -notlike '*ret=5(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (SYSCALL-SEND pattern missing ok=1/n=3/ret=5 tightening: $ss)"
+  exit 1
+}
+if (($sr -notlike '*SYSCALL ok=1 *') -or (-not $sr.Contains('n=4[ \t]ret=5')) -or ($sr -notlike '*ret=5(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (SYSCALL-RECV pattern missing ok=1/n=4/ret=5 tightening: $sr)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -363,6 +379,18 @@ $cases = @(
   @("V-ten", $sc, "SYSCALL ok=10 n=1 ret=1`n", $false, "ok=10 fails"),
   @("V-noret", $sc, "SYSCALL ok=1 n=1`n", $false, "missing ret fails"),
   @("V-split", $sc, "SYSCALL ok=1 n=1`n ret=1`n", $false, "newline-split fails"),
+  @("E-good", $ss, "SYSCALL ok=1 n=3 ret=5`n", $true, "ok=1 n=3 ret=5 passes"),
+  @("E-ok0", $ss, "SYSCALL ok=0 n=3 ret=0`n", $false, "ok=0 Send refusal fails"),
+  @("E-ret0", $ss, "SYSCALL ok=1 n=3 ret=0`n", $false, "zero copied length fails"),
+  @("E-n4", $ss, "SYSCALL ok=1 n=4 ret=5`n", $false, "wrong syscall number fails"),
+  @("E-ten", $ss, "SYSCALL ok=10 n=3 ret=5`n", $false, "ok=10 fails"),
+  @("E-split", $ss, "SYSCALL ok=1 n=3`n ret=5`n", $false, "newline-split fails"),
+  @("W-good", $sr, "SYSCALL ok=1 n=4 ret=5`n", $true, "ok=1 n=4 ret=5 passes"),
+  @("W-ok0", $sr, "SYSCALL ok=0 n=4 ret=0`n", $false, "ok=0 Recv refusal fails"),
+  @("W-ret0", $sr, "SYSCALL ok=1 n=4 ret=0`n", $false, "zero copied length fails"),
+  @("W-n3", $sr, "SYSCALL ok=1 n=3 ret=5`n", $false, "wrong syscall number fails"),
+  @("W-ten", $sr, "SYSCALL ok=10 n=4 ret=5`n", $false, "ok=10 fails"),
+  @("W-split", $sr, "SYSCALL ok=1 n=4`n ret=5`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),
@@ -405,5 +433,5 @@ if ($failed -gt 0) {
   Write-Output "GATE TEST FAIL ($failed cases)"
   exit 1
 }
-Write-Output "GATE TEST PASS (138/138)"
+Write-Output "GATE TEST PASS ($($cases.Count)/$($cases.Count))"
 exit 0

@@ -294,10 +294,58 @@ pub fn bind_syscall_probe_process(pid: u64) -> bool {
     table.set_current(pid).is_ok()
 }
 
-/// Refuses every copy; unused by `AbiVersion` but required by [`enter`]'s
-/// generic shape (a `Send`/`Recv` from this probe would fail closed).
+/// Create the receiver process for the live Send/Recv probe (S11 slice3v).
+///
+/// Guest-only and idempotent, like [`bind_syscall_probe_process`]. The receiver
+/// is never the current process: the probe's `Send` targets it and its mailbox
+/// receives the copy-in payload.
+#[cfg(not(test))]
+#[must_use]
+pub fn bind_syscall_probe_receiver(pid: u64) -> bool {
+    // SAFETY: same post-EBS single-threaded contract as the probe binder.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
+    table.get(pid).is_some() || table.spawn(pid).is_ok()
+}
+
+/// Record the live kernel-owned root as the current process's address space
+/// (S11 slice3v), so `current_address_space` can open the copy backend.
+///
+/// Guest-only; called after the U-map install loads the kernel-owned root. A
+/// second root is refused by the single-address-space invariant.
+#[cfg(not(test))]
+#[must_use]
+pub fn bind_syscall_probe_address_space(root: u64) -> bool {
+    // SAFETY: same post-EBS single-threaded contract as the probe binder.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
+    let Some(pid) = table.current_pid() else {
+        return false;
+    };
+    match table.get(pid) {
+        Some(process) if process.address_space().is_some() => process.address_space() == Some(root),
+        Some(_) => table
+            .get_mut(pid)
+            .is_some_and(|process| process.own_address_space(root).is_ok()),
+        None => false,
+    }
+}
+
+/// Enqueue one kernel-owned message from `from` to `to` before the CPL3 entry
+/// (S11 slice3v), seeding the `Recv` copy-out. Guest-only; the sender identity
+/// is a kernel-internal pid, never a user register.
+#[cfg(not(test))]
+#[must_use]
+pub fn seed_syscall_probe_mailbox(from: u64, to: u64, payload: &[u8]) -> bool {
+    // SAFETY: same post-EBS single-threaded contract as the probe binder.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
+    table.send(from, to, payload).is_ok()
+}
+
+/// Refuses every copy; keeps the host handler arm honest (a guest build opens
+/// the real [`syscall::GuestUserMemory`] instead).
+#[cfg(test)]
 struct RefusingUserMemory;
 
+#[cfg(test)]
 impl syscall::UserMemory for RefusingUserMemory {
     fn read(&mut self, _addr: u64, _dst: &mut [u8]) -> bool {
         false
@@ -365,6 +413,17 @@ pub extern "C" fn syscall_handler_rust(number: u64, a0: u64, a1: u64, a2: u64) -
     // token is asm-free and records the existing `cli` contract.
     let gate = unsafe { cpu::IrqGuard::enter() };
     let call = syscall::RawSyscall::new(number, [a0, a1, a2]);
+    // S11 slice3v: the guest opens the real page-table copy backend for the
+    // current root (host tests keep the refusing stand-in).
+    #[cfg(not(test))]
+    let outcome = syscall::enter(
+        table,
+        call,
+        &gate,
+        |space| syscall::GuestUserMemory::new(space.root()),
+        |_resource| false,
+    );
+    #[cfg(test)]
     let outcome = syscall::enter(
         table,
         call,
