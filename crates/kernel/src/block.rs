@@ -1,0 +1,638 @@
+//! S12 slice 1 �?" block device layer skeleton (host-testable, `core`-only).
+//!
+//! The roadmap's block layer: a device contract, a bounded request queue
+//! with explicit completion/error reporting, and a basic read benchmark.
+//! No hardware backend and no guest wiring this slice �?" the point is to
+//! pin the failure model on the host before an NVMe driver (S13) can lean
+//! on it.
+//!
+//! Failure model (fail-closed, never panics):
+//! - `block_size == 0` �+' [`BlockError::InvalidGeometry`].
+//! - Transfer buffer length `!= block_size` �+' [`BlockError::BufferSize`]
+//!   (whole-block transfers only this slice; partial I/O arrives with the
+//!   real driver if it is ever needed).
+//! - `lba >= block_count` or `start_lba + offset` overflow �+'
+//!   [`BlockError::OutOfRange`] (no mutation).
+//! - Queue full �+' [`BlockError::QueueFull`] (pending requests untouched).
+//! - Duplicate request id still queued �+' [`BlockError::DuplicateId`]
+//!   (pending requests untouched; ids identify completions so reuse would
+//!   make the completion stream ambiguous).
+//!
+//! Execution is synchronous this slice: [`RequestQueue::execute_next`] pops
+//! one request, performs it against the device, and returns the
+//! [`Completion`] (including the device error). Asynchronous completion
+//! belongs to the real-device sprint; the queue API stays the same.
+//!
+//! The benchmark is a harness, not a performance claim: it measures one
+//! read per iteration against a caller-supplied clock and reduces per-op
+//! deltas through [`crate::latency`]. A RAM-disk host run is a correctness
+//! check for the harness; published storage numbers wait for real hardware.
+
+use crate::latency::{LatencySamples, LatencyStats};
+
+/// Block size pinned for this slice (whole-block transfers only).
+pub const BLOCK_SIZE: usize = 512;
+
+/// Maximum in-flight requests in a [`RequestQueue`].
+pub const MAX_REQUESTS: usize = 8;
+
+/// Block-layer failure (never panics; no mutation on refuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockError {
+    /// Device reported zero block size (degenerate geometry).
+    InvalidGeometry,
+    /// Transfer buffer length does not equal the device block size.
+    BufferSize,
+    /// Block index outside `[0, block_count)`.
+    OutOfRange,
+    /// Request queue is full.
+    QueueFull,
+    /// Request id already pending in the queue.
+    DuplicateId,
+}
+
+/// Read or write request kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOp {
+    /// Read one block into the caller buffer.
+    Read,
+    /// Write one block from the caller buffer.
+    Write,
+}
+
+/// Queued request descriptor (the transfer buffer is caller-owned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// Caller-chosen id, echoed on the [`Completion`].
+    pub id: u64,
+    /// Read or write.
+    pub op: RequestOp,
+    /// Target block index.
+    pub lba: u64,
+}
+
+/// Completed request: id/op/lba echo plus the device result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Completion {
+    /// Id of the originating [`Request`].
+    pub id: u64,
+    /// Read or write.
+    pub op: RequestOp,
+    /// Target block index.
+    pub lba: u64,
+    /// Device outcome (error is reported, not swallowed).
+    pub result: Result<(), BlockError>,
+}
+
+impl Completion {
+    /// `true` when the device reported success.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+}
+
+/// One block device: geometry plus whole-block read/write.
+pub trait BlockDevice {
+    /// Block size in bytes (must be > 0 for any transfer to succeed).
+    fn block_size(&self) -> usize;
+
+    /// Total addressable blocks.
+    fn block_count(&self) -> u64;
+
+    /// Read block `lba` into `buf` (length must equal [`Self::block_size`]).
+    fn read_block(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError>;
+
+    /// Write `buf` (length must equal [`Self::block_size`]) to block `lba`.
+    fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError>;
+}
+
+/// Shared geometry/bounds check for [`BlockDevice`] implementations.
+///
+/// Returns `Err` without touching the device: [`BlockError::InvalidGeometry`]
+/// for a zero block size, [`BlockError::BufferSize`] for a non-whole-block
+/// transfer, [`BlockError::OutOfRange`] for `lba >= block_count`.
+pub fn validate_access(
+    block_size: usize,
+    block_count: u64,
+    lba: u64,
+    buf_len: usize,
+) -> Result<(), BlockError> {
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf_len != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    if lba >= block_count {
+        return Err(BlockError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// Fixed-capacity in-memory block device used for host correctness tests.
+#[derive(Debug)]
+pub struct RamDisk<const BLOCKS: usize> {
+    data: [[u8; BLOCK_SIZE]; BLOCKS],
+}
+
+impl<const BLOCKS: usize> Default for RamDisk<BLOCKS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const BLOCKS: usize> RamDisk<BLOCKS> {
+    /// Zero-filled disk with `BLOCKS` blocks.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            data: [[0; BLOCK_SIZE]; BLOCKS],
+        }
+    }
+
+    /// Block bytes by index (`None` when out of range).
+    #[must_use]
+    pub fn block(&self, lba: u64) -> Option<&[u8]> {
+        let idx = usize::try_from(lba).ok()?;
+        self.data.get(idx).map(|b| b.as_slice())
+    }
+}
+
+impl<const BLOCKS: usize> BlockDevice for RamDisk<BLOCKS> {
+    fn block_size(&self) -> usize {
+        BLOCK_SIZE
+    }
+
+    fn block_count(&self) -> u64 {
+        BLOCKS as u64
+    }
+
+    fn read_block(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        validate_access(self.block_size(), self.block_count(), lba, buf.len())?;
+        let idx = usize::try_from(lba).map_err(|_| BlockError::OutOfRange)?;
+        let block = self.data.get(idx).ok_or(BlockError::OutOfRange)?;
+        buf.copy_from_slice(block);
+        Ok(())
+    }
+
+    fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        validate_access(self.block_size(), self.block_count(), lba, buf.len())?;
+        let idx = usize::try_from(lba).map_err(|_| BlockError::OutOfRange)?;
+        let block = self.data.get_mut(idx).ok_or(BlockError::OutOfRange)?;
+        block.copy_from_slice(buf);
+        Ok(())
+    }
+}
+
+/// Queue counters (saturating; the queue never wraps a count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueStats {
+    /// Requests accepted by [`RequestQueue::submit`].
+    pub submitted: u64,
+    /// Requests executed (successful or not).
+    pub completed: u64,
+    /// Executed requests whose device call returned `Err`.
+    pub failed: u64,
+}
+
+/// Bounded FIFO request queue with explicit completion handling.
+#[derive(Debug)]
+pub struct RequestQueue {
+    pending: [Option<Request>; MAX_REQUESTS],
+    head: usize,
+    len: usize,
+    submitted: u64,
+    completed: u64,
+    failed: u64,
+}
+
+impl Default for RequestQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RequestQueue {
+    /// Empty queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: [None; MAX_REQUESTS],
+            head: 0,
+            len: 0,
+            submitted: 0,
+            completed: 0,
+            failed: 0,
+        }
+    }
+
+    /// Queued requests not yet executed.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// `true` when nothing is queued.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `true` when at [`MAX_REQUESTS`].
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.len == MAX_REQUESTS
+    }
+
+    /// Lifetime counters.
+    #[must_use]
+    pub const fn stats(&self) -> QueueStats {
+        QueueStats {
+            submitted: self.submitted,
+            completed: self.completed,
+            failed: self.failed,
+        }
+    }
+
+    /// Append `req` in FIFO order.
+    ///
+    /// Fails closed with no mutation on a full queue or an id that is
+    /// already pending: ids identify completions, so reuse is ambiguous.
+    pub fn submit(&mut self, req: Request) -> Result<(), BlockError> {
+        if self.pending.iter().flatten().any(|r| r.id == req.id) {
+            return Err(BlockError::DuplicateId);
+        }
+        if self.len == MAX_REQUESTS {
+            return Err(BlockError::QueueFull);
+        }
+        let tail = (self.head + self.len) % MAX_REQUESTS;
+        self.pending[tail] = Some(req);
+        self.len += 1;
+        self.submitted = self.submitted.saturating_add(1);
+        Ok(())
+    }
+
+    /// Remove and return the oldest pending request.
+    pub fn pop(&mut self) -> Option<Request> {
+        if self.len == 0 {
+            return None;
+        }
+        let req = self.pending[self.head].take();
+        self.head = (self.head + 1) % MAX_REQUESTS;
+        self.len -= 1;
+        req
+    }
+
+    /// Execute the oldest request against `dev` and report its completion.
+    ///
+    /// `buf` is the caller-owned transfer buffer for this one request:
+    /// reads fill it, writes copy from it. Returns `None` when the queue is
+    /// empty. A device error is returned as `Some(Completion { .. })` with
+    /// `result` set and counted in [`QueueStats::failed`] �?" the request is
+    /// consumed either way.
+    pub fn execute_next<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        buf: &mut [u8],
+    ) -> Option<Completion> {
+        let req = self.pop()?;
+        let result = match req.op {
+            RequestOp::Read => dev.read_block(req.lba, buf),
+            RequestOp::Write => dev.write_block(req.lba, buf),
+        };
+        self.completed = self.completed.saturating_add(1);
+        if result.is_err() {
+            self.failed = self.failed.saturating_add(1);
+        }
+        Some(Completion {
+            id: req.id,
+            op: req.op,
+            lba: req.lba,
+            result,
+        })
+    }
+}
+
+/// Basic read-benchmark result (harness output, not a performance claim).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchResult {
+    /// Reads attempted.
+    pub iterations: u64,
+    /// Bytes transferred (`iterations * block_size`).
+    pub bytes: u64,
+    /// Caller-clock units elapsed across the whole run.
+    pub elapsed: u64,
+    /// `bytes / elapsed` when `elapsed > 0`; `None` for a zero-tick run
+    /// (throughput is undefined, so it is not fabricated).
+    pub bytes_per_tick: Option<u64>,
+    /// Per-read latency reduction (`None` only for a zero-iteration run).
+    pub latency: Option<LatencyStats>,
+}
+
+/// Read `iterations` blocks starting at `start_lba`, wrapping within the
+/// device's block range, and measure per-read latency plus total elapsed.
+///
+/// `buf` must be exactly one block (`block_size` bytes). Aborts on the first
+/// device error (harness integrity over partial data). `clock` is any
+/// monotonic tick source (`rdtsc` in the guest, a counter on the host).
+pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
+    dev: &D,
+    start_lba: u64,
+    iterations: u64,
+    buf: &mut [u8],
+    mut clock: C,
+) -> Result<BenchResult, BlockError> {
+    let block_size = dev.block_size();
+    let block_count = dev.block_count();
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf.len() != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    if iterations == 0 {
+        return Ok(BenchResult {
+            iterations: 0,
+            bytes: 0,
+            elapsed: 0,
+            bytes_per_tick: None,
+            latency: None,
+        });
+    }
+    if start_lba >= block_count {
+        return Err(BlockError::OutOfRange);
+    }
+
+    let mut samples = LatencySamples::new();
+    let run_start = clock();
+    let mut i = 0u64;
+    while i < iterations {
+        let offset = i % block_count;
+        let lba = start_lba
+            .checked_add(offset)
+            .ok_or(BlockError::OutOfRange)?
+            % block_count;
+        let op_start = clock();
+        dev.read_block(lba, buf)?;
+        let op_end = clock();
+        samples.record(op_end.saturating_sub(op_start));
+        i += 1;
+    }
+    let elapsed = clock().saturating_sub(run_start);
+    let bytes = iterations.saturating_mul(block_size as u64);
+
+    Ok(BenchResult {
+        iterations,
+        bytes,
+        elapsed,
+        bytes_per_tick: bytes.checked_div(elapsed),
+        latency: samples.reduce(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: u64, op: RequestOp, lba: u64) -> Request {
+        Request { id, op, lba }
+    }
+
+    #[test]
+    fn validate_access_rejects_bad_geometry_buffer_and_range() {
+        assert_eq!(
+            validate_access(0, 4, 0, 0),
+            Err(BlockError::InvalidGeometry)
+        );
+        assert_eq!(
+            validate_access(BLOCK_SIZE, 4, 0, BLOCK_SIZE - 1),
+            Err(BlockError::BufferSize)
+        );
+        assert_eq!(
+            validate_access(BLOCK_SIZE, 4, 4, BLOCK_SIZE),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(validate_access(BLOCK_SIZE, 4, 3, BLOCK_SIZE), Ok(()));
+    }
+
+    #[test]
+    fn ramdisk_starts_zeroed_and_reports_geometry() {
+        let disk = RamDisk::<4>::new();
+        assert_eq!(disk.block_size(), BLOCK_SIZE);
+        assert_eq!(disk.block_count(), 4);
+        let mut buf = [0xAA; BLOCK_SIZE];
+        disk.read_block(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(disk.block(4).is_none());
+    }
+
+    #[test]
+    fn ramdisk_write_then_read_round_trips() {
+        let mut disk = RamDisk::<4>::new();
+        let mut out = [0x5A; BLOCK_SIZE];
+        out[0] = 1;
+        out[BLOCK_SIZE - 1] = 2;
+        disk.write_block(2, &out).unwrap();
+        assert_eq!(disk.block(2), Some(&out[..]));
+
+        let mut back = [0; BLOCK_SIZE];
+        disk.read_block(2, &mut back).unwrap();
+        assert_eq!(back, out);
+        assert!(disk.block(1).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ramdisk_refuses_out_of_range_without_mutation() {
+        let mut disk = RamDisk::<2>::new();
+        let mut buf = [0x11; BLOCK_SIZE];
+        assert_eq!(disk.read_block(2, &mut buf), Err(BlockError::OutOfRange));
+        assert_eq!(disk.write_block(2, &buf), Err(BlockError::OutOfRange));
+        assert_eq!(
+            disk.write_block(u64::MAX, &buf),
+            Err(BlockError::OutOfRange)
+        );
+        assert!(disk.block(1).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ramdisk_refuses_partial_block_transfers() {
+        let mut disk = RamDisk::<2>::new();
+        let mut small = [0u8; BLOCK_SIZE - 1];
+        assert_eq!(disk.read_block(0, &mut small), Err(BlockError::BufferSize));
+        assert_eq!(disk.write_block(0, &small), Err(BlockError::BufferSize));
+    }
+
+    #[test]
+    fn queue_submit_pop_is_fifo() {
+        let mut q = RequestQueue::new();
+        assert!(q.is_empty());
+        q.submit(req(1, RequestOp::Read, 0)).unwrap();
+        q.submit(req(2, RequestOp::Write, 1)).unwrap();
+        q.submit(req(3, RequestOp::Read, 2)).unwrap();
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.pop().map(|r| r.id), Some(1));
+        assert_eq!(q.pop().map(|r| r.id), Some(2));
+        assert_eq!(q.pop().map(|r| r.id), Some(3));
+        assert!(q.pop().is_none());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn queue_full_refuses_without_touching_pending() {
+        let mut q = RequestQueue::new();
+        for i in 0..MAX_REQUESTS as u64 {
+            q.submit(req(i + 1, RequestOp::Read, i)).unwrap();
+        }
+        assert!(q.is_full());
+        assert_eq!(
+            q.submit(req(99, RequestOp::Read, 0)),
+            Err(BlockError::QueueFull)
+        );
+        assert_eq!(q.len(), MAX_REQUESTS);
+        assert_eq!(q.stats().submitted, MAX_REQUESTS as u64);
+        let mut ids = [0u64; MAX_REQUESTS];
+        for slot in &mut ids {
+            *slot = q.pop().unwrap().id;
+        }
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn queue_duplicate_id_refused_even_when_space_remains() {
+        let mut q = RequestQueue::new();
+        q.submit(req(7, RequestOp::Read, 0)).unwrap();
+        q.submit(req(8, RequestOp::Read, 1)).unwrap();
+        q.pop();
+        assert_eq!(
+            q.submit(req(8, RequestOp::Write, 2)),
+            Err(BlockError::DuplicateId)
+        );
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.stats().submitted, 2);
+        // id 7 left the queue, so it may be reused.
+        q.submit(req(7, RequestOp::Read, 3)).unwrap();
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn execute_read_reports_data_and_stats() {
+        let mut disk = RamDisk::<4>::new();
+        let payload = [0xC3; BLOCK_SIZE];
+        disk.write_block(1, &payload).unwrap();
+
+        let mut q = RequestQueue::new();
+        q.submit(req(10, RequestOp::Read, 1)).unwrap();
+        let mut buf = [0; BLOCK_SIZE];
+        let done = q.execute_next(&mut disk, &mut buf).unwrap();
+        assert_eq!(
+            done,
+            Completion {
+                id: 10,
+                op: RequestOp::Read,
+                lba: 1,
+                result: Ok(()),
+            }
+        );
+        assert!(done.is_ok());
+        assert_eq!(buf, payload);
+        assert_eq!(
+            q.stats(),
+            QueueStats {
+                submitted: 1,
+                completed: 1,
+                failed: 0,
+            }
+        );
+        assert!(q.execute_next(&mut disk, &mut buf).is_none());
+    }
+
+    #[test]
+    fn execute_write_stores_data() {
+        let mut disk = RamDisk::<4>::new();
+        let payload = [0x7E; BLOCK_SIZE];
+        let mut q = RequestQueue::new();
+        q.submit(req(11, RequestOp::Write, 3)).unwrap();
+        let mut buf = payload;
+        let done = q.execute_next(&mut disk, &mut buf).unwrap();
+        assert!(done.is_ok());
+        assert_eq!(disk.block(3), Some(&payload[..]));
+    }
+
+    #[test]
+    fn execute_out_of_range_reports_failure_not_silence() {
+        let mut disk = RamDisk::<2>::new();
+        let mut q = RequestQueue::new();
+        q.submit(req(12, RequestOp::Read, 2)).unwrap();
+        let mut buf = [0; BLOCK_SIZE];
+        let done = q.execute_next(&mut disk, &mut buf).unwrap();
+        assert_eq!(done.result, Err(BlockError::OutOfRange));
+        assert_eq!(
+            q.stats(),
+            QueueStats {
+                submitted: 1,
+                completed: 1,
+                failed: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn bench_reads_counts_bytes_and_latency() {
+        let disk = RamDisk::<4>::new();
+        let mut buf = [0; BLOCK_SIZE];
+        let mut tick = 0u64;
+        let result = bench_reads(&disk, 2, 16, &mut buf, || {
+            tick += 1;
+            tick
+        })
+        .unwrap();
+        assert_eq!(result.iterations, 16);
+        assert_eq!(result.bytes, 16 * BLOCK_SIZE as u64);
+        // 34 clock calls (one before, two per read, one after); ticks
+        // increment before returning, so elapsed spans ticks 1..=34.
+        assert_eq!(result.elapsed, 33);
+        assert_eq!(result.bytes_per_tick, Some((16 * BLOCK_SIZE as u64) / 33));
+        let lat = result.latency.unwrap();
+        assert_eq!(lat.count, 16);
+        assert_eq!((lat.min, lat.max), (1, 1));
+        assert!(!lat.p99_valid);
+    }
+
+    #[test]
+    fn bench_reads_wraps_within_device() {
+        let disk = RamDisk::<2>::new();
+        let mut buf = [0; BLOCK_SIZE];
+        let result = bench_reads(&disk, 1, 5, &mut buf, || 0).unwrap();
+        assert_eq!(result.iterations, 5);
+        assert_eq!(result.elapsed, 0);
+        assert_eq!(result.bytes_per_tick, None);
+        assert_eq!(result.latency.unwrap().count, 5);
+    }
+
+    #[test]
+    fn bench_reads_zero_iterations_is_empty_not_error() {
+        let disk = RamDisk::<2>::new();
+        let mut buf = [0; BLOCK_SIZE];
+        let result = bench_reads(&disk, 99, 0, &mut buf, || 1).unwrap();
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.bytes, 0);
+        assert_eq!(result.bytes_per_tick, None);
+        assert!(result.latency.is_none());
+    }
+
+    #[test]
+    fn bench_reads_refuses_bad_buffer_and_start() {
+        let disk = RamDisk::<2>::new();
+        let mut small = [0u8; BLOCK_SIZE - 1];
+        assert_eq!(
+            bench_reads(&disk, 0, 1, &mut small, || 0),
+            Err(BlockError::BufferSize)
+        );
+        let mut buf = [0; BLOCK_SIZE];
+        assert_eq!(
+            bench_reads(&disk, 2, 1, &mut buf, || 0),
+            Err(BlockError::OutOfRange)
+        );
+    }
+}

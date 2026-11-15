@@ -7714,3 +7714,43 @@ Format per entry (per `implementation-guide.md` §31):
   is introduced.
 - **Final:** probe drain is scoped to the bound receiver; the `from=1`
   end-anchor is behavior-pinned. F2 closed; F3 nit closed.
+
+---
+
+## S12 — Block Device Layer (slice 1: contract, queue, benchmark harness)
+
+- **Decision:** Start S12 with the smallest host-verifiable slice: a `block`
+  module that pins the device contract (`BlockDevice`), a bounded FIFO
+  `RequestQueue` with explicit `Completion`/`BlockError` reporting, a `RamDisk`
+  correctness backend, and a `bench_reads` harness that reduces per-read latency
+  through the existing `latency` module. No guest wiring and no hardware backend
+  this slice.
+- **Why:** every later storage slice (guest queues, NVMe in S13) needs the
+  failure model (bad geometry/buffer/range, full queue, duplicate ids) pinned on
+  the host before a real device can hide bugs behind hardware timing. Roadmap
+  S12 asks for interface + queues + completion/errors + a basic benchmark; this
+  is that skeleton end-to-end at the cheapest cost.
+- **Alternatives:** jump straight to a virtio/NVMe backend (rejected: no host
+  verification, hardware timing noise first); asynchronous completion in slice 1
+  (rejected: needs a real device/IRQ path — synchronous `execute_next` keeps the
+  same API shape and is testable); queue-owned payload buffers (rejected: no_std
+  allocation work not needed to pin the contract).
+- **Failure model (fail-closed, no mutation):** zero block size →
+  `InvalidGeometry`; `buf.len() != block_size` → `BufferSize`;
+  `lba >= block_count` or offset overflow → `OutOfRange`; full queue →
+  `QueueFull`; id still pending → `DuplicateId`. Device errors are returned in
+  `Completion.result` and counted in `QueueStats.failed`, never swallowed.
+- **Expected:** kernel lib 328 passed / 0 failed / 1 ignored (15 new block
+  tests); workspace tests unchanged; fmt and clippy (`-D warnings`) clean; UEFI
+  guest build unaffected; gates stay 165/165 (no serial output change).
+- **Measured (2026-11-14, Win11):** kernel lib 328/0/1; full
+  `cargo test --workspace` green; `cargo clippy -p baseos-kernel --all-targets
+  -- -D warnings` clean; `cargo fmt --check` clean; `cargo build -p
+  baseos-boot-uefi --target x86_64-unknown-uefi` clean;
+  `test-boot-uefi-gates.ps1` `GATE TEST PASS (165/165)`. Benchmark harness
+  self-check only (16 reads: `bytes_per_tick` and latency reduced correctly
+  against an injected clock); no storage throughput/latency number is published
+  from a RAM disk.
+- **Final:** Block contract + bounded queue + explicit error reporting +
+  benchmark harness host-verified. Next slices: guest-visible device instance,
+  queue stress on the guest timer, then real hardware numbers with S13.

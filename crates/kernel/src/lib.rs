@@ -25,6 +25,7 @@ use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex, BootInfo};
 /// Safe CPU/table boundary: privileged `lgdt`/`lidt` confined to
 /// `cpu::load_gdt`/`load_idt`; safe callers use `cpu::gate_for` and
 /// `cpu::probe_addr_valid` without an `unsafe` block.
+pub mod block;
 pub mod cpu;
 pub mod frame_alloc;
 pub mod latency;
