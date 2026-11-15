@@ -80,6 +80,7 @@ $uc = Get-Pat "ucodePat"
 $sc = Get-Pat "syscallPat"
 $ss = Get-Pat "syscallSendPat"
 $sr = Get-Pat "syscallRecvPat"
+$sp = Get-Pat "sendproofPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -225,6 +226,14 @@ if (($ss -notlike '*SYSCALL ok=1 *') -or (-not $ss.Contains('n=3[ \t]ret=5')) -o
 }
 if (($sr -notlike '*SYSCALL ok=1 *') -or (-not $sr.Contains('n=4[ \t]ret=5')) -or ($sr -notlike '*ret=5(\s|$)*')) {
   Write-Output "GATE TEST FAIL (SYSCALL-RECV pattern missing ok=1/n=4/ret=5 tightening: $sr)"
+  exit 1
+}
+# S11 slice3v follow-up (REVIEW #1018 finding 2): `SENDPROOF ok=1` is the
+# delivery-content gate (the receiver mailbox bytes matched the staged payload),
+# so a length-only `ret=5` can no longer pass. Lock the literal space after
+# `ok=1` (boundary), same-line `bytes=5[ \t]from=1`, and `(\s|$)` termination.
+if (($sp -notlike '*SENDPROOF ok=1 *') -or (-not $sp.Contains('bytes=5[ \t]from=1')) -or ($sp -notlike '*from=1(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (SENDPROOF pattern missing ok=1/bytes=5/from=1 tightening: $sp)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry

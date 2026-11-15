@@ -276,6 +276,12 @@ extern "C" fn exception_handler_rust(vector: u64) -> ! {
 #[cfg(not(test))]
 static mut SYSCALL_TABLE: crate::process::ProcessTable = crate::process::ProcessTable::new();
 
+/// Kernel-owned receiver pid for the live `Send` content proof (S11 slice3v
+/// follow-up, REVIEW #1018 finding 2). Written once by the boot binder before
+/// any CPL3 entry, read-only afterwards; never a user register.
+#[cfg(not(test))]
+static mut SYSCALL_PROBE_RECEIVER: Option<u64> = None;
+
 /// Bind the kernel-owned process that backs the live CPL3 probe (S11 slice3t).
 ///
 /// Guest-only and idempotent: the pid is created on first call, then made the
@@ -304,7 +310,30 @@ pub fn bind_syscall_probe_process(pid: u64) -> bool {
 pub fn bind_syscall_probe_receiver(pid: u64) -> bool {
     // SAFETY: same post-EBS single-threaded contract as the probe binder.
     let table = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_TABLE) };
-    table.get(pid).is_some() || table.spawn(pid).is_ok()
+    if table.get(pid).is_some() || table.spawn(pid).is_ok() {
+        // SAFETY: written once here, read-only after the CPL3 entry; the
+        // pointer avoids a static-mut reference.
+        unsafe { *core::ptr::addr_of_mut!(SYSCALL_PROBE_RECEIVER) = Some(pid) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Pop the receiver's queued message for the live `Send` content proof (S11
+/// slice3v follow-up, REVIEW #1018 finding 2).
+///
+/// Guest-only: the receiver pid is the kernel-owned value recorded by
+/// [`bind_syscall_probe_receiver`], never a user register, so this cannot drain
+/// an arbitrary mailbox. Called only after a successful `Send` dispatch.
+#[cfg(not(test))]
+fn take_syscall_probe_send_message(
+    table: &mut crate::process::ProcessTable,
+) -> Option<crate::process::Message> {
+    // SAFETY: written once by the boot binder before user entry, read-only
+    // afterwards; post-EBS single-threaded.
+    let receiver = unsafe { *core::ptr::addr_of!(SYSCALL_PROBE_RECEIVER) }?;
+    table.recv(receiver).ok()
 }
 
 /// Record the live kernel-owned root as the current process's address space
@@ -376,6 +405,26 @@ pub fn write_syscall_line<E>(
     write_str(emit, "\n")
 }
 
+/// Emit `SENDPROOF ok=<0|1> bytes=<n> from=<pid>` through `emit` (S11 slice3v
+/// follow-up, REVIEW #1018 finding 2). `ok` is true only when the popped
+/// receiver mailbox message came from the kernel-bound sender and its bytes
+/// equal [`syscall::PROBE_SEND_PAYLOAD`], so the boot gate asserts delivery
+/// content, not just a `ret=5` length. Pure so host tests pin the shape.
+pub fn write_sendproof_line<E>(
+    ok: bool,
+    bytes: u64,
+    from: u64,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "SENDPROOF ok=")?;
+    write_u64_dec(emit, u64::from(ok))?;
+    write_str(emit, " bytes=")?;
+    write_u64_dec(emit, bytes)?;
+    write_str(emit, " from=")?;
+    write_u64_dec(emit, from)?;
+    write_str(emit, "\n")
+}
+
 /// Address of a present, supervisor-only executable page used as the CPL3
 /// supervisor-fetch fault target after the live syscall returns (S11 #57).
 ///
@@ -431,6 +480,27 @@ pub extern "C" fn syscall_handler_rust(number: u64, a0: u64, a1: u64, a2: u64) -
         |_space| RefusingUserMemory,
         |_resource| false,
     );
+    // S11 slice3v follow-up (REVIEW #1018 finding 2): a successful `Send` must
+    // have delivered the staged bytes, not merely returned the length. Pop the
+    // kernel-bound receiver's mailbox and assert the sender plus payload.
+    #[cfg(not(test))]
+    if number == syscall::SyscallNumber::Send.raw() {
+        let expected_from = table.current_pid().unwrap_or(0);
+        let message = if matches!(&outcome, syscall::EntryOutcome::Return(Ok(_))) {
+            take_syscall_probe_send_message(table)
+        } else {
+            None
+        };
+        let (proof_ok, bytes, from) = match message {
+            Some(message) => (
+                message.from() == expected_from && message.bytes() == syscall::PROBE_SEND_PAYLOAD,
+                message.len() as u64,
+                message.from(),
+            ),
+            None => (false, 0, 0),
+        };
+        let _ = write_sendproof_line(proof_ok, bytes, from, &mut emit);
+    }
     match outcome {
         syscall::EntryOutcome::Return(Ok(ret)) => {
             let _ = write_syscall_line(true, number, ret, &mut emit);
@@ -1341,6 +1411,27 @@ mod tests {
             refused,
             format!("SYSCALL ok=0 n=3 ret={}\n", (-22_i64) as u64)
         );
+    }
+
+    #[test]
+    fn write_sendproof_line_pins_delivery_shape() {
+        // e2e gate: `SENDPROOF ok=1 bytes=5 from=1`. `ok=1` is only produced
+        // after the receiver mailbox bytes match `PROBE_SEND_PAYLOAD`, so the
+        // gate asserts delivery content as well as length.
+        let mut bytes = std::string::String::new();
+        write_sendproof_line(true, 5, 1, &mut |b| -> Result<(), ()> {
+            bytes.push(b as char);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bytes, "SENDPROOF ok=1 bytes=5 from=1\n");
+        let mut refused = std::string::String::new();
+        write_sendproof_line(false, 0, 0, &mut |b| -> Result<(), ()> {
+            refused.push(b as char);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refused, "SENDPROOF ok=0 bytes=0 from=0\n");
     }
 
     #[test]

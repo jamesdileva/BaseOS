@@ -5324,7 +5324,7 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                         SYSCALL_PROBE_PID,
                         b"pong!",
                     );
-            let send_bytes = b"ping!";
+            let send_bytes = baseos_kernel::syscall::PROBE_SEND_PAYLOAD;
             // S11 slice3v (REVIEW #1016): the split below remaps
             // `user_stack_base()` to fresh allocator frames, so the payload
             // must NOT be written through the pre-split identity VA. Stage it

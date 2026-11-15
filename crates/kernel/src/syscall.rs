@@ -698,6 +698,21 @@ where
     })
 }
 
+/// Payload the live CPL3 `Send` probe stages, and the bytes the syscall handler
+/// re-reads out of the receiver's mailbox to prove delivery end-to-end (S11
+/// slice3v follow-up, REVIEW #1018 finding 2). The boot caller stages exactly
+/// this buffer, so a `Send` that read the wrong bytes cannot match.
+pub const PROBE_SEND_PAYLOAD: &[u8; 5] = b"ping!";
+
+/// Refuse the null frame before a raw identity copy (S11 slice3v follow-up,
+/// REVIEW #1018 finding 3). The frame allocator can hand out physical frame 0,
+/// and a USER page backed by it would make the `phys as *const u8` copy a null
+/// dereference; [`identity_table_ptr`] already refuses null through `as_ref`, so
+/// the data callbacks must match it explicitly.
+fn guest_frame_ok(phys: u64) -> bool {
+    phys != 0
+}
+
 /// Guest backend for [`UserMemory`]: the live caller root plus the real
 /// page-table copy (S11 slice3v).
 ///
@@ -740,6 +755,11 @@ impl UserMemory for GuestUserMemory {
     fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
         let lookup = |phys| unsafe { identity_table_ptr(phys) };
         copy_from_user(self.root, addr, dst, &lookup, &mut |phys, out| {
+            // REVIEW #1018 finding 3: frame 0 is a legal allocator result, so
+            // fail closed here instead of dereferencing null.
+            if !guest_frame_ok(phys) {
+                return false;
+            }
             // SAFETY: the walk translated this to a present USER page in
             // the caller's own root; identity-mapped RAM is safe to read.
             unsafe {
@@ -752,6 +772,11 @@ impl UserMemory for GuestUserMemory {
     fn write(&mut self, addr: u64, src: &[u8]) -> bool {
         let lookup = |phys| unsafe { identity_table_ptr(phys) };
         copy_to_user(self.root, addr, src, &lookup, &mut |phys, input| {
+            // REVIEW #1018 finding 3: frame 0 is a legal allocator result, so
+            // fail closed here instead of dereferencing null.
+            if !guest_frame_ok(phys) {
+                return false;
+            }
             // SAFETY: the walk proved present USER+WRITABLE at every level
             // for this page in the caller's own root; identity-mapped RAM
             // is safe to write. The slice is one page, never a boundary
@@ -759,10 +784,12 @@ impl UserMemory for GuestUserMemory {
             unsafe {
                 core::ptr::copy_nonoverlapping(input.as_ptr(), phys as *mut u8, input.len());
             }
-            // S11 slice3v content proof (REVIEW #1015 finding 3): read the
-            // bytes back through the same identity frame the walk selected.
-            // A stale/wrong leaf would show up here instead of a length-only
-            // `ret=5` passing on garbage.
+            // S11 slice3v (REVIEW #1018 finding 1): read the bytes back through
+            // the same frame the walk selected. This proves the store landed in
+            // that frame, NOT that the leaf is the right one (a wrong-but-live
+            // leaf would read back its own bytes). Translation correctness is
+            // pinned by the host page-boundary test; end-to-end payload content
+            // is proven by the receiver-mailbox `SENDPROOF` gate.
             let dst = phys as *const u8;
             let mut i = 0usize;
             while i < input.len() {
@@ -2043,6 +2070,16 @@ mod tests {
         assert_eq!(&ram[ram_start..ram_start + 8], b"01234567");
         assert_eq!(&ram[ram_start..PAGE_SIZE as usize], b"0123");
         assert_eq!(&ram[PAGE_SIZE as usize..PAGE_SIZE as usize + 4], b"4567");
+    }
+
+    /// REVIEW #1018 finding 3: the guest data callbacks must refuse physical
+    /// frame 0 (a legal allocator result) before dereferencing it. `false` is
+    /// the fail-closed direction, mirroring `identity_table_ptr`'s null refusal.
+    #[test]
+    fn guest_frame_ok_refuses_null_frame() {
+        assert!(!guest_frame_ok(0));
+        assert!(guest_frame_ok(1));
+        assert!(guest_frame_ok(0x1000));
     }
 
     #[test]

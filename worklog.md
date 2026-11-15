@@ -7600,10 +7600,57 @@ Format per entry (per `implementation-guide.md` §31):
   alongside the unchanged `GETPID`/unknown/ABI/`PFCPL`/`PFFRAME` chain.
 - **Final:** #66 live proof is green. `copy_from_user`/`copy_to_user` now run
   on the real page-table backend at CPL3; copy-out reads the written bytes
-  back through the selected identity frame (a wrong leaf fails closed), and
-  the boot stages `ping!` through the live leaf with a readback gate. Live
-  `Exit` switch-away stays a separate slice. REVIEW requested.
+  back through the selected identity frame, and the boot stages `ping!`
+  through the live leaf with a readback gate. Live `Exit` switch-away stays a
+  separate slice. REVIEW requested.
+- **Correction (REVIEW #1018 finding 1):** that same-frame readback only
+  proves the store *landed in the frame the walk selected*; it is
+  **circular** for translation correctness — a wrong-but-live leaf reads back
+  its own bytes and would still pass. The actual translation guard is the host
+  page-boundary pin below plus the new receiver-mailbox `SENDPROOF` content
+  gate; the earlier "a wrong leaf fails closed" wording was unsupported and is
+  retracted here.
 
 - **Host pin (REVIEW #1016):** `copy_to_user_walks_across_a_page_boundary`
   writes 4 bytes before and 4 after a page break and asserts both physical
   frames receive the correct half, pinning the chunk-split translation.
+
+### slice 3v follow-up -- Send content proof + phys-0 copy guard (board #68)
+
+- **Decision:** close the three REVIEW #1018 findings on top of #66 without a
+  behavior change to the live ABI:
+  1. *End-to-end Send content.* Add `syscall::PROBE_SEND_PAYLOAD` so the boot
+     stages and the oracle share one buffer. After a successful `Send`
+     dispatch, the kernel handler pops the **kernel-bound** receiver mailbox
+     (`SYSCALL_PROBE_RECEIVER`, a boot-written static, never a user register)
+     via `ProcessTable::recv` and emits `SENDPROOF ok=<0|1> bytes=<n>
+     from=<pid>`. `ok=1` only when the message came from the current pid and
+     its bytes equal the staged payload, so a `Send` that read the wrong
+     buffer/bytes now fails closed instead of passing on `ret=5` length.
+  2. *phys-0 asymmetry.* Add `guest_frame_ok(phys)` (`phys != 0`) and refuse it
+     in both `GuestUserMemory` data callbacks before the identity deref,
+     matching `identity_table_ptr`'s `as_ref` null refusal. FrameAllocator can
+     hand out physical frame 0, so a USER page backed by it was a null deref
+     (UB) rather than fail-closed.
+  3. *Retract the circular readback claim* (see slice 3v correction above).
+- **Why:** REVIEW #1018 independently reproduced #66 green but showed
+  `ret=5` is length-only, the readback is circular, and the data callbacks
+  deref `phys` unconditionally while the table-pointer path refuses 0.
+- **Alternatives:** have the CPL3 receiver `Recv` and echo (rejected: needs a
+  second live process/stack for one assertion); change the readback oracle to
+  an independent leaf walk (rejected: duplicates `copy_to_user` and still only
+  proves the same mapping); reserve frame 0 in the allocator (rejected: larger
+  blast radius than a callback refusal; kept as a future option).
+- **Expected:** kernel 312/0/1 (2 new tests); workspace 417/0/1
+  (21+74+312+4+4+2); gate 158/158 (new `SENDPROOF` shape lock); fmt + host/UEFI
+  clippy clean; `boot-uefi.ps1` PASS with `SENDPROOF ok=1 bytes=5 from=1`.
+- **Measured (2026-11-14, Win11):** kernel 312 passed / 0 failed / 1 ignored;
+  `cargo test --workspace` 417 passed / 0 failed / 1 ignored
+  (21+74+312+4+4+2); gate `GATE TEST PASS (158/158)`; fmt + default-member host
+  clippy + UEFI-target clippy `-D warnings` clean; `boot-uefi.ps1` UEFI BOOT
+  PASS, serial 3393 bytes, `SENDPROOF ok=1 bytes=5 from=1` present next to
+  `SYSCALL ok=1 n=3 ret=5` / `SYSCALL ok=1 n=4 ret=5`.
+- **Final:** Send delivery is now asserted by content and sender, not length;
+  frame 0 fails closed in both copy directions; the unsupported readback claim
+  is retracted. Live behavior unchanged (the probe still receives `pong!` from
+  pid 2's kernel seed; `Send` still targets pid 2). REVIEW requested.
