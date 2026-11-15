@@ -20,8 +20,15 @@
 //!
 //! Execution is synchronous this slice: [`RequestQueue::execute_next`] pops
 //! one request, performs it against the device, and returns the
-//! [`Completion`] (including the device error). Asynchronous completion
-//! belongs to the real-device sprint; the queue API stays the same.
+//! [`Completion`] (including the device error). Duplicate-id rejection only
+//! covers requests still queued, so reusing an id after its request has been
+//! popped is legal *because* execution is synchronous: the id is never in
+//! flight once popped. Asynchronous completion (real-device sprint) cannot
+//! keep that guarantee. It must either draw monotonic ids from a
+//! kernel-controlled source or track an in-flight set, otherwise a
+//! pop-then-resubmit race makes the completion stream ambiguous. The async
+//! migration therefore tightens the id contract; it is not a drop-in change
+//! behind the same API.
 //!
 //! The benchmark is a harness, not a performance claim: it measures one
 //! read per iteration against a caller-supplied clock and reduces per-op
@@ -66,6 +73,11 @@ pub enum RequestOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     /// Caller-chosen id, echoed on the [`Completion`].
+    ///
+    /// Must be unique among *pending* requests. Reuse after the request has
+    /// been popped is slice-1-only (synchronous execution); an async driver
+    /// needs monotonic kernel-issued ids or an in-flight set (see module
+    /// docs).
     pub id: u64,
     /// Read or write.
     pub op: RequestOp,
