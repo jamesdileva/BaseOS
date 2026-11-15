@@ -7705,6 +7705,12 @@ Format per entry (per `implementation-guide.md` §31):
 - **Measured (2026-11-14, Win11):** `cargo test -p baseos-kernel --lib` 313
   passed / 0 failed / 1 ignored (incl. new test); `test-boot-uefi-gates.ps1`
   `GATE TEST PASS (165/165)`; `cargo fmt --check` and `cargo clippy
-  -p baseos-kernel --all-targets` clean.
+  -p baseos-kernel --all-targets` clean; live `tools/qemu/boot-uefi.ps1`
+  `UEFI BOOT PASS`, serial contains `SENDPROOF ok=1 bytes=5 from=1`.
+- **Residual (accepted, fail-closed):** if a second sender ever `Send`s to pid2
+  while the probe is bound, the handler pops it and prints `SENDPROOF ok=0`
+  (`message.from != expected_from`). This is fail-closed (no false positive) but
+  would consume a legitimate pid2-bound message; revisit if a second pid2 sender
+  is introduced.
 - **Final:** probe drain is scoped to the bound receiver; the `from=1`
   end-anchor is behavior-pinned. F2 closed; F3 nit closed.
