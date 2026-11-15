@@ -35,6 +35,10 @@
 #![allow(unsafe_code)]
 
 use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
+#[cfg(not(test))]
+use baseos_kernel::block::{
+    run_block_proof, write_block_lat_line, write_block_line, RamDisk, BLOCK_SIZE, PROOF_BLOCKS,
+};
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
     read_efer, write_cr3, IrqGuard,
@@ -2907,6 +2911,12 @@ static mut THREAD_STACK_B: AlignedStack = AlignedStack([0; 8192]);
 static mut THREAD_STACK_C: AlignedStack = AlignedStack([0; 8192]);
 static mut SWITCH_LATENCIES: LatencySamples = LatencySamples::new();
 
+/// S12 slice2 (board #72): guest-visible RAM disk for the live block proof.
+/// 16 blocks (8 KiB) live in BSS so the boot stack is unchanged; the boot
+/// thread is the only borrower post-EBS.
+#[cfg(not(test))]
+static mut BLOCK_DEVICE: RamDisk<PROOF_BLOCKS> = RamDisk::new();
+
 /// Switch samples per boot (S07 slice57, #21): the guest `probe_sched_switch`
 /// times the already-proven live hop this many times into static storage so
 /// the `SWITCH-LAT` population carries a first tail (count=N, still
@@ -5244,6 +5254,23 @@ fn probe_ipc<E>(
     }
 }
 
+/// S12 slice2 (board #72): drive the kernel-owned block proof against the
+/// guest-visible [`BLOCK_DEVICE`] using the live `rdtsc` clock, then emit
+/// `BLOCK ok=<0|1> rd=<n> wr=<n> q=<depth>` and the per-read `BLOCK-LAT`
+/// line. Write/read-back, queue fill + `QueueFull` refusal + FIFO drain,
+/// and the timed bench all fail closed into `ok=0` (never a panic).
+#[cfg(not(test))]
+fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
+    // SAFETY: post-EBS boot thread, single-threaded; `BLOCK_DEVICE` is
+    // kernel-owned BSS and has no other borrower in this boot.
+    let disk = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_DEVICE) };
+    let payload = [0xA5u8; BLOCK_SIZE];
+    let mut clock = || unsafe { read_tsc_fenced() };
+    let proof = run_block_proof(disk, &payload, &mut clock);
+    write_block_line(proof, emit)?;
+    write_block_lat_line(proof.latency, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -5506,6 +5533,14 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             // shared frame — plus fail-closed full/self/unknown/terminated
             // refusals. Emits `IPC ok=1` after PROC.
             let _ = probe_ipc::<Infallible>(&mut alloc, &mut emit);
+            // S12 slice2 (board #72): guest-visible block device proof —
+            // whole-block write/read-back, MAX_REQUESTS fill + QueueFull
+            // refusal + FIFO drain, then a rdtsc-timed bench_reads pass.
+            // Emits `BLOCK` + `BLOCK-LAT`; any refused step prints ok=0.
+            #[cfg(not(test))]
+            {
+                let _ = probe_block_device::<Infallible>(&mut emit);
+            }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
             // S04 slice 15: live leaf USER/NX audit of the PAGING probe

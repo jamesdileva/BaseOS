@@ -7754,3 +7754,43 @@ Format per entry (per `implementation-guide.md` Â§31):
 - **Final:** Block contract + bounded queue + explicit error reporting +
   benchmark harness host-verified. Next slices: guest-visible device instance,
   queue stress on the guest timer, then real hardware numbers with S13.
+
+---
+
+## S12 — Block Device Layer (slice 2: guest-visible device + queue stress proof)
+
+- **Decision:** Wire a kernel-owned `RamDisk<16>` (`BLOCK_DEVICE`, BSS) into the
+  post-EBS guest boot path and run `block::run_block_proof`: whole-block
+  write/read-back, fill `RequestQueue` to `MAX_REQUESTS`, prove the ninth submit
+  fails with `QueueFull`, drain FIFO, then `bench_reads` with the live fenced
+  `rdtsc` clock. Emit `BLOCK ok=<0|1> rd=<n> wr=<n> q=<depth>` plus one
+  `BLOCK-LAT ok=<0|1> n=<n> min/med/max` line. Gate both lines in
+  `test-boot-uefi-gates.ps1` (positive + mutation negatives) and
+  `boot-uefi.ps1` (hard-required in the PASS condition).
+- **Why:** slice1 proved the contract on the host only. Slice2 proves the same
+  device/queue path runs end-to-end inside the guest with real timing, so a
+  future real backend (S13) has a live baseline and the gate fails if the block
+  path silently stops running.
+- **Alternatives:** device on the boot stack (rejected: 8 KiB stack pressure);
+  reuse `RamDisk<PROOF_BLOCKS>` only inside a `#[cfg(not(test))]` helper with no
+  host coverage (rejected: shape/count logic stays host-tested in `block.rs`);
+  pin numeric latency values in the gate (rejected: TCG timing varies, so only
+  `n=16` + min/med/max shape is pinned).
+- **Failure model:** every refused step (write, read-back mismatch, short queue,
+  missing `QueueFull`, non-FIFO drain, bench refusal) settles `ok=0`; no panic.
+  `BLOCK-LAT` reports `ok=0 n=0 min=0 med=0 max=0` when the bench refuses.
+- **Expected:** kernel lib 332 passed / 0 failed / 1 ignored (4 new host tests);
+  gates 182/182 (17 new BLOCK/BLOCK-LAT cases); fmt/clippy/UEFI clean; live boot
+  prints the two lines and stays `UEFI BOOT PASS`.
+- **Measured (2026-11-14, Win11):** `cargo test -p baseos-kernel --lib` =
+  332 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (182/182)`;
+  `tools/qemu/boot-uefi.ps1` `UEFI BOOT PASS` with serial
+  `BLOCK ok=1 rd=25 wr=1 q=8` and
+  `BLOCK-LAT ok=1 n=16 min=3492 med=3672 max=106308` (TCG-relative rdtsc
+  cycles; first read is the cold outlier — not a published storage number).
+- **Final:** Guest-visible block device + queue stress + timed read bench are
+  live and behavior-gated. Residuals unchanged from slice1: ids may be reused
+  after pop (synchronous only), and the transfer buffer is caller-owned.

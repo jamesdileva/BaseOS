@@ -28,6 +28,8 @@
 //! deltas through [`crate::latency`]. A RAM-disk host run is a correctness
 //! check for the harness; published storage numbers wait for real hardware.
 
+use baseos_boot_info::{write_str, write_u64_dec};
+
 use crate::latency::{LatencySamples, LatencyStats};
 
 /// Block size pinned for this slice (whole-block transfers only).
@@ -391,6 +393,165 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
     })
 }
 
+/// Blocks on the guest-visible proof disk (S12 slice2).
+pub const PROOF_BLOCKS: usize = 16;
+
+/// Reads performed by the guest proof benchmark loop (S12 slice2).
+pub const PROOF_BENCH_READS: u64 = 16;
+
+/// Result of the guest block-device proof (S12 slice2).
+///
+/// The proof is deliberately end-to-end: it writes a payload and reads it
+/// back, fills [`RequestQueue`] to [`MAX_REQUESTS`], proves the next submit
+/// fails closed with [`BlockError::QueueFull`], drains the queue in FIFO
+/// order, and then runs [`bench_reads`] over the same device with the
+/// caller's clock. `ok` is true only when every step held; counts report
+/// what actually succeeded so a partial device failure is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockProof {
+    /// Every sub-check passed.
+    pub ok: bool,
+    /// Successful reads (round-trip + queue drain + benchmark).
+    pub reads: u64,
+    /// Successful writes.
+    pub writes: u64,
+    /// Peak queue depth observed before the drain.
+    pub depth: u64,
+    /// Per-read latency reduction (`None` when the benchmark refused).
+    pub latency: Option<LatencyStats>,
+}
+
+/// Run the guest block-device proof over `dev` (host-testable, S12 slice2).
+///
+/// `payload` is the one-block write pattern; `clock` is a monotonic tick
+/// source (`rdtsc` in the guest, a counter on the host). Never panics: a
+/// refused device call fails the proof (`ok=false`) instead of aborting.
+pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
+    dev: &mut D,
+    payload: &[u8; BLOCK_SIZE],
+    mut clock: C,
+) -> BlockProof {
+    let mut reads = 0u64;
+    let mut writes = 0u64;
+    let mut ok = true;
+
+    if dev.write_block(0, payload).is_ok() {
+        writes = writes.saturating_add(1);
+    } else {
+        ok = false;
+    }
+    let mut buf = [0u8; BLOCK_SIZE];
+    match dev.read_block(0, &mut buf) {
+        Ok(()) => {
+            reads = reads.saturating_add(1);
+            ok &= buf == *payload;
+        }
+        Err(_) => ok = false,
+    }
+
+    let block_count = dev.block_count().max(1);
+    let mut queue = RequestQueue::new();
+    for i in 0..MAX_REQUESTS as u64 {
+        // SAFETY: unreachable modulo base; `block_count` is clamped to >= 1.
+        let lba = i % block_count;
+        if queue
+            .submit(Request {
+                id: i.saturating_add(1),
+                op: RequestOp::Read,
+                lba,
+            })
+            .is_err()
+        {
+            ok = false;
+        }
+    }
+    let depth = queue.len() as u64;
+    ok &= depth == MAX_REQUESTS as u64;
+    ok &= queue.submit(Request {
+        id: MAX_REQUESTS as u64 + 1,
+        op: RequestOp::Read,
+        lba: 0,
+    }) == Err(BlockError::QueueFull);
+
+    for expected in 1..=MAX_REQUESTS as u64 {
+        match queue.execute_next(dev, &mut buf) {
+            Some(done) => {
+                ok &= done.id == expected && done.is_ok();
+                if done.is_ok() {
+                    reads = reads.saturating_add(1);
+                }
+            }
+            None => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let stats = queue.stats();
+    ok &= stats.submitted == MAX_REQUESTS as u64
+        && stats.completed == MAX_REQUESTS as u64
+        && stats.failed == 0;
+
+    let latency = bench_reads(dev, 0, PROOF_BENCH_READS, &mut buf, &mut clock)
+        .ok()
+        .and_then(|bench| bench.latency);
+    match latency {
+        Some(lat) => reads = reads.saturating_add(lat.count as u64),
+        None => ok = false,
+    }
+
+    BlockProof {
+        ok,
+        reads,
+        writes,
+        depth,
+        latency,
+    }
+}
+
+/// Emit `BLOCK ok=<0|1> rd=<n> wr=<n> q=<depth>` (S12 slice2 guest proof).
+pub fn write_block_line<E>(
+    proof: BlockProof,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "BLOCK ok=")?;
+    write_u64_dec(emit, u64::from(proof.ok))?;
+    write_str(emit, " rd=")?;
+    write_u64_dec(emit, proof.reads)?;
+    write_str(emit, " wr=")?;
+    write_u64_dec(emit, proof.writes)?;
+    write_str(emit, " q=")?;
+    write_u64_dec(emit, proof.depth)?;
+    write_str(emit, "\n")
+}
+
+/// Emit the per-read latency line `BLOCK-LAT ok=<0|1> n=<count> min=<t>
+/// med=<t> max=<t>` (S12 slice2 guest proof).
+pub fn write_block_lat_line<E>(
+    latency: Option<LatencyStats>,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "BLOCK-LAT ok=")?;
+    match latency {
+        Some(lat) => {
+            write_u64_dec(emit, 1)?;
+            write_str(emit, " n=")?;
+            write_u64_dec(emit, lat.count as u64)?;
+            write_str(emit, " min=")?;
+            write_u64_dec(emit, lat.min)?;
+            write_str(emit, " med=")?;
+            write_u64_dec(emit, lat.median)?;
+            write_str(emit, " max=")?;
+            write_u64_dec(emit, lat.max)?;
+        }
+        None => {
+            write_u64_dec(emit, 0)?;
+            write_str(emit, " n=0 min=0 med=0 max=0")?;
+        }
+    }
+    write_str(emit, "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +794,136 @@ mod tests {
         assert_eq!(
             bench_reads(&disk, 2, 1, &mut buf, || 0),
             Err(BlockError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn block_proof_passes_on_ramdisk_with_full_queue() {
+        let mut disk = RamDisk::<PROOF_BLOCKS>::new();
+        let payload = [0xA7; BLOCK_SIZE];
+        let mut tick = 0u64;
+        let proof = run_block_proof(&mut disk, &payload, || {
+            tick += 1;
+            tick
+        });
+        assert!(proof.ok, "proof must pass: {proof:?}");
+        // 1 round-trip read + MAX_REQUESTS queue reads + PROOF_BENCH_READS.
+        assert_eq!(proof.reads, 1 + MAX_REQUESTS as u64 + PROOF_BENCH_READS);
+        assert_eq!(proof.writes, 1);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        let lat = proof.latency.unwrap();
+        assert_eq!(lat.count as u64, PROOF_BENCH_READS);
+        assert_eq!(disk.block(0), Some(&payload[..]));
+    }
+
+    struct WriteFailDisk;
+
+    impl BlockDevice for WriteFailDisk {
+        fn block_size(&self) -> usize {
+            BLOCK_SIZE
+        }
+        fn block_count(&self) -> u64 {
+            1
+        }
+        fn read_block(&self, _lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn write_block(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
+            Err(BlockError::OutOfRange)
+        }
+    }
+
+    #[test]
+    fn block_proof_fails_closed_on_write_refusal() {
+        let mut disk = WriteFailDisk;
+        let payload = [0x5A; BLOCK_SIZE];
+        let proof = run_block_proof(&mut disk, &payload, || 0);
+        assert!(!proof.ok);
+        assert_eq!(proof.writes, 0);
+        // The zero-filled read-back counts as a device read but cannot equal
+        // the payload, so `ok` still fails closed.
+        assert_eq!(proof.reads, 1 + MAX_REQUESTS as u64 + PROOF_BENCH_READS);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        assert!(proof.latency.is_some());
+    }
+
+    #[test]
+    fn block_line_shape_is_pinned() {
+        let mut out = Vec::new();
+        write_block_line(
+            BlockProof {
+                ok: true,
+                reads: 25,
+                writes: 1,
+                depth: 8,
+                latency: None,
+            },
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK ok=1 rd=25 wr=1 q=8\n"
+        );
+
+        let mut out = Vec::new();
+        write_block_line(
+            BlockProof {
+                ok: false,
+                reads: 0,
+                writes: 0,
+                depth: 0,
+                latency: None,
+            },
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK ok=0 rd=0 wr=0 q=0\n"
+        );
+    }
+
+    #[test]
+    fn block_lat_line_shape_is_pinned() {
+        let mut out = Vec::new();
+        write_block_lat_line(
+            Some(LatencyStats {
+                count: 16,
+                dropped: 0,
+                min: 120,
+                median: 140,
+                p99: 180,
+                max: 200,
+                p99_valid: false,
+            }),
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-LAT ok=1 n=16 min=120 med=140 max=200\n"
+        );
+
+        let mut out = Vec::new();
+        write_block_lat_line(None, &mut |b| -> Result<(), ()> {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-LAT ok=0 n=0 min=0 med=0 max=0\n"
         );
     }
 }

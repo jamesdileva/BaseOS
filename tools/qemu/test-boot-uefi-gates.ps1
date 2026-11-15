@@ -43,6 +43,9 @@
   ok=0 / ret=0 / wrong n / missing ret / ok=10 / newline-split fail.
   SYSCALL-SEND/RECV (S11 slice3v live user-copy backend): ok=1 n=3 ret=5 and
   ok=1 n=4 ret=5 pass; ok=0 / wrong n / wrong ret / ok=10 / newline-split fail.
+  BLOCK (S12 slice2 guest block device): ok=1 rd=25 wr=1 q=8 passes; ok=0 /
+  short/wrong read/write counts / q=7 / q=80 / missing q / ok=10 /
+  newline-split fail. BLOCK-LAT pins the bench shape (ok=1 n=16 min/med/max).
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -81,6 +84,8 @@ $sc = Get-Pat "syscallPat"
 $ss = Get-Pat "syscallSendPat"
 $sr = Get-Pat "syscallRecvPat"
 $sp = Get-Pat "sendproofPat"
+$bl = Get-Pat "blockPat"
+$bll = Get-Pat "blockLatPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -234,6 +239,23 @@ if (($sr -notlike '*SYSCALL ok=1 *') -or (-not $sr.Contains('n=4[ \t]ret=5')) -o
 # `ok=1` (boundary), same-line `bytes=5[ \t]from=1`, and `(\s|$)` termination.
 if (($sp -notlike '*SENDPROOF ok=1 *') -or (-not $sp.Contains('bytes=5[ \t]from=1')) -or ($sp -notlike '*from=1(\s|$)*')) {
   Write-Output "GATE TEST FAIL (SENDPROOF pattern missing ok=1/bytes=5/from=1 tightening: $sp)"
+  exit 1
+}
+# S12 slice2 (board #72) guest block proof. Lock the literal space after
+# `ok=1` (boundary), mid-line `rd=25[ \t]wr=1` pins (a `\s` there would match
+# `\n` and false-pass a split pair), same-line `q=8`, and a line-terminal
+# `q=8(\s|$)` value pin so ok=0 / short read/write counts / q=80 / missing-q /
+# newline-split pairs all fail.
+if (($bl -notlike '*BLOCK ok=1 *') -or (-not $bl.Contains('rd=25[ \t]wr=1')) -or (-not $bl.Contains('q=8(\s|$)')) -or ($bl -notlike '*q=8(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (BLOCK pattern missing ok=1/rd=25/wr=1/q=8 tightening: $bl)"
+  exit 1
+}
+# The latency line pins shape only (values are guest-timing dependent):
+# literal space after `ok=1`, `n=16[ \t]min=...`, same-line `max=\d+`, and a
+# `(\s|$)` termination so ok=0 / short population / missing max /
+# newline-split pairs fail.
+if (($bll -notlike '*BLOCK-LAT ok=1 *') -or (-not $bll.Contains('n=16[ \t]min=')) -or (-not $bll.Contains('max=\d+')) -or ($bll -notlike '*(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (BLOCK-LAT pattern missing ok=1/n=16/min/max tightening: $bll)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -407,6 +429,23 @@ $cases = @(
   @("SP-from10", $sp, "SENDPROOF ok=1 bytes=5 from=10`n", $false, "from=10 fails end-anchor"),
   @("SP-ok10", $sp, "SENDPROOF ok=10 bytes=5 from=1`n", $false, "ok=10 fails"),
   @("SP-split", $sp, "SENDPROOF ok=1 bytes=5`n from=1`n", $false, "newline-split fails"),
+  @("B-good", $bl, "BLOCK ok=1 rd=25 wr=1 q=8`n", $true, "ok=1 rd=25 wr=1 q=8 passes"),
+  @("B-ok0", $bl, "BLOCK ok=0 rd=0 wr=0 q=0`n", $false, "ok=0 fails fail-closed"),
+  @("B-rd24", $bl, "BLOCK ok=1 rd=24 wr=1 q=8`n", $false, "short read count fails"),
+  @("B-rd250", $bl, "BLOCK ok=1 rd=250 wr=1 q=8`n", $false, "rd=250 fails suffix"),
+  @("B-wr0", $bl, "BLOCK ok=1 rd=25 wr=0 q=8`n", $false, "zero write count fails"),
+  @("B-wr2", $bl, "BLOCK ok=1 rd=25 wr=2 q=8`n", $false, "wrong write count fails"),
+  @("B-q7", $bl, "BLOCK ok=1 rd=25 wr=1 q=7`n", $false, "short queue depth fails"),
+  @("B-q80", $bl, "BLOCK ok=1 rd=25 wr=1 q=80`n", $false, "q=80 fails end-anchor"),
+  @("B-noq", $bl, "BLOCK ok=1 rd=25 wr=1`n", $false, "missing q fails"),
+  @("B-ten", $bl, "BLOCK ok=10 rd=25 wr=1 q=8`n", $false, "ok=10 fails"),
+  @("B-split", $bl, "BLOCK ok=1 rd=25 wr=1`n q=8`n", $false, "newline-split fails"),
+  @("BL-good", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140 max=200`n", $true, "ok=1 n=16 timing shape passes"),
+  @("BL-ok0", $bll, "BLOCK-LAT ok=0 n=0 min=0 med=0 max=0`n", $false, "ok=0 fails fail-closed"),
+  @("BL-n15", $bll, "BLOCK-LAT ok=1 n=15 min=120 med=140 max=200`n", $false, "short population fails"),
+  @("BL-n160", $bll, "BLOCK-LAT ok=1 n=160 min=120 med=140 max=200`n", $false, "n=160 fails suffix"),
+  @("BL-nomax", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n", $false, "missing max fails"),
+  @("BL-split", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n max=200`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),
