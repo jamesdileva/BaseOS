@@ -323,16 +323,22 @@ pub fn bind_syscall_probe_receiver(pid: u64) -> bool {
 /// Pop the receiver's queued message for the live `Send` content proof (S11
 /// slice3v follow-up, REVIEW #1018 finding 2).
 ///
-/// Guest-only: the receiver pid is the kernel-owned value recorded by
-/// [`bind_syscall_probe_receiver`], never a user register, so this cannot drain
-/// an arbitrary mailbox. Called only after a successful `Send` dispatch.
-#[cfg(not(test))]
-fn take_syscall_probe_send_message(
+/// The receiver pid is the kernel-owned value recorded by
+/// [`bind_syscall_probe_receiver`], never a user register. REVIEW #1021 finding
+/// 2: a completed `Send` may target any process, so only pop when its `to`
+/// equals the probe receiver; a message to another pid must leave the probe
+/// mailbox untouched (otherwise a future pid2 message would be silently
+/// consumed and emit a spurious `SENDPROOF ok=0`). Pure on the probe boundary
+/// so a host test pins the non-drain behavior.
+pub fn take_syscall_probe_send_message(
     table: &mut crate::process::ProcessTable,
+    receiver: Option<u64>,
+    to: u64,
 ) -> Option<crate::process::Message> {
-    // SAFETY: written once by the boot binder before user entry, read-only
-    // afterwards; post-EBS single-threaded.
-    let receiver = unsafe { *core::ptr::addr_of!(SYSCALL_PROBE_RECEIVER) }?;
+    let receiver = receiver?;
+    if to != receiver {
+        return None;
+    }
     table.recv(receiver).ok()
 }
 
@@ -485,21 +491,29 @@ pub extern "C" fn syscall_handler_rust(number: u64, a0: u64, a1: u64, a2: u64) -
     // kernel-bound receiver's mailbox and assert the sender plus payload.
     #[cfg(not(test))]
     if number == syscall::SyscallNumber::Send.raw() {
+        // SAFETY: written once by the boot binder before user entry, read-only
+        // afterwards; post-EBS single-threaded.
+        let receiver = unsafe { *core::ptr::addr_of!(SYSCALL_PROBE_RECEIVER) };
         let expected_from = table.current_pid().unwrap_or(0);
         let message = if matches!(&outcome, syscall::EntryOutcome::Return(Ok(_))) {
-            take_syscall_probe_send_message(table)
+            take_syscall_probe_send_message(table, receiver, a0)
         } else {
             None
         };
-        let (proof_ok, bytes, from) = match message {
-            Some(message) => (
-                message.from() == expected_from && message.bytes() == syscall::PROBE_SEND_PAYLOAD,
-                message.len() as u64,
-                message.from(),
-            ),
-            None => (false, 0, 0),
-        };
-        let _ = write_sendproof_line(proof_ok, bytes, from, &mut emit);
+        // REVIEW #1021 F2: only emit `SENDPROOF` for the probe receiver's Send;
+        // a Send to any other pid leaves its mailbox alone and prints nothing.
+        if receiver.is_some_and(|pid| a0 == pid) {
+            let (proof_ok, bytes, from) = match message {
+                Some(message) => (
+                    message.from() == expected_from
+                        && message.bytes() == syscall::PROBE_SEND_PAYLOAD,
+                    message.len() as u64,
+                    message.from(),
+                ),
+                None => (false, 0, 0),
+            };
+            let _ = write_sendproof_line(proof_ok, bytes, from, &mut emit);
+        }
     }
     match outcome {
         syscall::EntryOutcome::Return(Ok(ret)) => {
@@ -1432,6 +1446,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(refused, "SENDPROOF ok=0 bytes=0 from=0\n");
+    }
+
+    #[test]
+    fn probe_send_drain_is_scoped_to_the_receiver() {
+        // REVIEW #1021 F2: a successful `Send` to a pid other than the
+        // kernel-bound probe receiver must not drain the probe mailbox, or a
+        // future pid2 message would be silently consumed and emit a bogus
+        // `SENDPROOF ok=0`.
+        let mut table = crate::process::ProcessTable::new();
+        table.spawn(1).unwrap();
+        table.spawn(2).unwrap();
+        table.spawn(3).unwrap();
+        table.send(1, 2, syscall::PROBE_SEND_PAYLOAD).unwrap();
+        // Send targeted pid 3: no pop, and pid2's queued bytes survive.
+        assert!(
+            take_syscall_probe_send_message(&mut table, Some(2), 3).is_none(),
+            "a Send to a non-probe receiver must not drain the probe mailbox"
+        );
+        let queued = table.recv(2).unwrap();
+        assert_eq!(queued.bytes(), syscall::PROBE_SEND_PAYLOAD);
+        // With no receiver bound, nothing is ever popped.
+        assert!(take_syscall_probe_send_message(&mut table, None, 2).is_none());
+        // A Send to the probe receiver still drains and reports the sender.
+        table.send(1, 2, syscall::PROBE_SEND_PAYLOAD).unwrap();
+        let popped = take_syscall_probe_send_message(&mut table, Some(2), 2)
+            .expect("probe-receiver Send must pop");
+        assert_eq!(popped.from(), 1);
+        assert_eq!(popped.bytes(), syscall::PROBE_SEND_PAYLOAD);
     }
 
     #[test]

@@ -404,6 +404,7 @@ $cases = @(
   @("SP-ok0", $sp, "SENDPROOF ok=0 bytes=5 from=1`n", $false, "ok=0 fails fail-closed"),
   @("SP-bytes4", $sp, "SENDPROOF ok=1 bytes=4 from=1`n", $false, "short byte count fails"),
   @("SP-from2", $sp, "SENDPROOF ok=1 bytes=5 from=2`n", $false, "wrong sender pid fails"),
+  @("SP-from10", $sp, "SENDPROOF ok=1 bytes=5 from=10`n", $false, "from=10 fails end-anchor"),
   @("SP-ok10", $sp, "SENDPROOF ok=10 bytes=5 from=1`n", $false, "ok=10 fails"),
   @("SP-split", $sp, "SENDPROOF ok=1 bytes=5`n from=1`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),

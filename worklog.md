@@ -7680,3 +7680,31 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** `SENDPROOF` gate is now behavior-pinned like the rest; the regex
   shape (not just its literal text) is regression-guarded. REVIEW requested.
   F2 (unscoped probe-receiver drain) remains open as a separate slice.
+
+### slice 3v follow-up -- scoped probe drain + SP-from10 anchor (board #70, #71)
+
+- **Decision:** REVIEW #1021 F2/F3. F2: `take_syscall_probe_send_message` popped
+  `SYSCALL_PROBE_RECEIVER`'s mailbox after *any* successful `Send`, so a future
+  Send to pid2 (the receiver) would be silently consumed and emit a spurious
+  `SENDPROOF ok=0`. F3: the `from=1(\s|$)` end-anchor was literal-locked only,
+  so dropping the anchor passed all six SP cases.
+- **Why:** the probe mailbox belongs to the kernel-bound receiver; only a Send
+  whose `to` equals that pid may drain it. Behavior, not just the literal test
+  lock, should guard the anchor.
+- **Changes:** `take_syscall_probe_send_message(table, receiver, to)` now returns
+  `None` unless `to == receiver` (pure probe boundary, host-testable); the guest
+  handler only emits `SENDPROOF` when `a0 == receiver`. Added host test
+  `probe_send_drain_is_scoped_to_the_receiver` (Send to pid3 leaves pid2's bytes
+  queued; `None` receiver never pops; Send to pid2 still pops) and gate case
+  `SP-from10` (`from=10` must fail the `(\s|$)` anchor).
+- **Alternatives:** keep pop-then-check (rejected: still drains); add only the
+  host test without gating emission (rejected: a Send to pid3 would print a bogus
+  `SENDPROOF ok=0`).
+- **Expected:** gate `GATE TEST PASS (165/165)` (164 + SP-from10); kernel lib
+  +1 test; live probe output unchanged (`Send` still targets pid2).
+- **Measured (2026-11-14, Win11):** `cargo test -p baseos-kernel --lib` 313
+  passed / 0 failed / 1 ignored (incl. new test); `test-boot-uefi-gates.ps1`
+  `GATE TEST PASS (165/165)`; `cargo fmt --check` and `cargo clippy
+  -p baseos-kernel --all-targets` clean.
+- **Final:** probe drain is scoped to the bound receiver; the `from=1`
+  end-anchor is behavior-pinned. F2 closed; F3 nit closed.
