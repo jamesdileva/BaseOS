@@ -7654,3 +7654,29 @@ Format per entry (per `implementation-guide.md` §31):
   frame 0 fails closed in both copy directions; the unsupported readback claim
   is retracted. Live behavior unchanged (the probe still receives `pong!` from
   pid 2's kernel seed; `Send` still targets pid 2). REVIEW requested.
+
+### slice 3v follow-up -- SENDPROOF negative-mutation gate cases (board #69)
+
+- **Decision:** REVIEW #1021 finding F1 / TASK #1022 — the `sendproofPat` gate
+  had only a literal-text lock (`ok=1 `, `bytes=5[ \t]from=1`, `from=1(\s|$)`),
+  unlike every other gate which also pins *behavior* through positive+negative
+  `$cases` mutations. Add six `$sp` cases so a regex regression fails the gate
+  rather than passing on matching literal text.
+- **Why:** a future edit that loosens `sendproofPat` (e.g. dropping the `ok=1`
+  value pin, the `bytes=5` value pin, the `[ \t]` same-line separator, or the
+  `from=1` boundary) would pass the literal-lock check while silently
+  accepting a wrong/mutated serial line.
+- **Alternatives:** leave the literal lock only (rejected: F1); assert the
+  pattern string equals an exact constant (rejected: still not behavior, and
+  brittle to harmless reformatting).
+- **Cases added:** `SP-good` `SENDPROOF ok=1 bytes=5 from=1\n` true; `SP-ok0`
+  `ok=0` false; `SP-bytes4` `bytes=4` false; `SP-from2` `from=2` false;
+  `SP-ok10` `ok=10` false; `SP-split` `bytes=5\n from=1` false.
+- **Expected:** gate `GATE TEST PASS (164/164)` (158 + 6 new); no code changes,
+  so kernel/workspace test counts and `boot-uefi.ps1` serial output unchanged.
+- **Measured (2026-11-14, Win11):** `test-boot-uefi-gates.ps1` → all `GATE OK`
+  incl. `SP-good`/`SP-ok0`/`SP-bytes4`/`SP-from2`/`SP-ok10`/`SP-split`,
+  `GATE TEST PASS (164/164)`.
+- **Final:** `SENDPROOF` gate is now behavior-pinned like the rest; the regex
+  shape (not just its literal text) is regression-guarded. REVIEW requested.
+  F2 (unscoped probe-receiver drain) remains open as a separate slice.
