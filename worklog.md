@@ -6869,7 +6869,7 @@ Format per entry (per `implementation-guide.md` §31):
   UEFI-target clippy `-D warnings` clean.
 - **Final:** REVIEW #940 finding closed; #58(b)/(c) remain with the #57 stub.
 
-### slice 3d nit � arm comments name the capacity refusal (REVIEW #942)
+### slice 3d nit — arm comments name the capacity refusal (REVIEW #942)
 
 - **Decision:** the `Send` arm comment and the
   `send_validates_destination_before_reading_user_memory` comment now say that
@@ -7757,7 +7757,7 @@ Format per entry (per `implementation-guide.md` §31):
 
 ---
 
-## S12 � Block Device Layer (slice 2: guest-visible device + queue stress proof)
+## S12 — Block Device Layer (slice 2: guest-visible device + queue stress proof)
 
 - **Decision:** Wire a kernel-owned `RamDisk<16>` (`BLOCK_DEVICE`, BSS) into the
   post-EBS guest boot path and run `block::run_block_proof`: whole-block
@@ -7790,7 +7790,7 @@ Format per entry (per `implementation-guide.md` §31):
   `tools/qemu/boot-uefi.ps1` `UEFI BOOT PASS` with serial
   `BLOCK ok=1 rd=25 wr=1 q=8` and
   `BLOCK-LAT ok=1 n=16 min=3492 med=3672 max=106308` (TCG-relative rdtsc
-  cycles; first read is the cold outlier � not a published storage number).
+  cycles; first read is the cold outlier — not a published storage number).
 - **Final:** Guest-visible block device + queue stress + timed read bench are
   live and behavior-gated. Residuals unchanged from slice1: ids may be reused
   after pop (synchronous only), and the transfer buffer is caller-owned.
@@ -7911,3 +7911,44 @@ Format per entry (per `implementation-guide.md` §31):
   clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (190/190)`.
 - **Final:** both REVIEW #1043 nits closed host-side; S12 has no open findings.
   Option (a) remains a S13 call once a real device measurement exists.
+---
+
+## S13 — NVMe Discovery (slice 1: host-first PCIe class scan + Identify fixed fields)
+
+- **Decision:** Add `kernel::nvme` with two hardware traits (`Ecam` for PCIe
+  config dwords, `Mmio` for the BAR0 register window), a full class-`0x0108`
+  bus/device/function scan, BAR0 validation (zero / I/O-space / 64-bit), a
+  CAP/VS/CC/CSTS read, and an Identify Controller parser for VID, SSVID, SN,
+  MN, MQES (from CAP), and MDTS. The guest proof runs the production discovery
+  path against fixed `ConfigShim`/`RegisterShim`/identify fixtures and emits a
+  gated `NVME` line; real ECAM mapping and admin-queue identify are deferred to
+  slice 2.
+- **Why:** pins the discovery failure model on the host before any real MMIO or
+  command submission exists, and gives S13 slice 2 a tested target instead of a
+  driver written against unverified offsets.
+- **Alternatives:** wire the real ECAM window immediately (rejected: no MCFG/BAR
+  provenance in `BootInfo`, and Identify needs an admin queue, which is slice 2);
+  parse identify from a hand-built buffer without the trait boundary (rejected:
+  host tests would not exercise the same enumeration path the guest uses).
+- **Failure model (fail-closed, never panics):** no `0x0108` function ->
+  `NoController`; unreadable config dword -> `EcamUnreadable`; zero or I/O-space
+  BAR0 -> `BadBar`; missing CAP/VS/CC/CSTS -> `UnreadableRegisters`; identify
+  buffer shorter than 78 bytes -> `IdentifyTooShort`; non-printable SN/MN ->
+  `IdentifyMalformed`. `ok=1` means the registers were readable, not that the
+  controller is enabled; `CSTS.RDY` is reported, not required.
+- **Gate:** `NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5
+  sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`; the
+  `NVME` pattern pins every parsed field, and 11 negative mutations (ok=0,
+  wrong bdf/vid/ssvid/mqes/mdts, short SN/MN, ok=10, newline-split) must fail.
+- **Expected:** kernel lib 356 passed / 0 failed / 1 ignored (18 new tests);
+  gates 201/201; fmt/clippy/UEFI clean; QEMU boot emits the exact `NVME` line.
+- **Measured (2026-11-15, Win11):** `cargo test -p baseos-kernel --lib` =
+  356 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (201/201)`;
+  `boot-uefi.ps1` `UEFI BOOT PASS` with the exact `NVME ok=1 bdf=24 ...` line.
+- **Final:** slice 1 discovery is host- and guest-proven against a fake shim.
+  Slice 2 owns the real ECAM window, queue setup, and the admin Identify. The
+  S12 `BLOCK-THRU ok = rate > 0` option (a) decision stays open until a real
+  device measurement exists.

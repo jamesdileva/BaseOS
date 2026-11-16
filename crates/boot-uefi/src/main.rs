@@ -58,6 +58,11 @@ use baseos_kernel::cpu::{
 use baseos_kernel::frame_alloc::FrameAllocator;
 use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
+#[cfg(not(test))]
+use baseos_kernel::nvme::{
+    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, RegisterShim, PCI_BAR0_OFFSET,
+    PCI_CLASS_OFFSET,
+};
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -2918,6 +2923,34 @@ static mut SWITCH_LATENCIES: LatencySamples = LatencySamples::new();
 #[cfg(not(test))]
 static mut BLOCK_DEVICE: RamDisk<PROOF_BLOCKS> = RamDisk::new();
 
+/// S13 slice1 (board #75): fake PCIe config + controller register window +
+/// Identify Controller payload for the host-first discovery proof. The real
+/// ECAM mapping and admin-queue identify arrive in slice 2; this fixture
+/// exercises the exact production discovery path end-to-end in the guest.
+#[cfg(not(test))]
+const NVME_FAKE_BDF: Bdf = Bdf::new(0, 3, 0);
+
+#[cfg(not(test))]
+static NVME_ECAM: ConfigShim<8> = ConfigShim::new(NVME_FAKE_BDF, {
+    let mut config = [0u32; 8];
+    config[0] = 0x0010_1B36;
+    config[PCI_CLASS_OFFSET as usize / 4] = 0x0108_0200;
+    config[PCI_BAR0_OFFSET as usize / 4] = 0xFE00_0004;
+    config
+});
+
+#[cfg(not(test))]
+static NVME_REGS: RegisterShim = RegisterShim::new(0x03FF, 0x0001_0300, 0x0046_0000, 1);
+
+#[cfg(not(test))]
+static NVME_IDENTIFY: [u8; 4096] = identify_fixture(
+    0x1B36,
+    0x1B36,
+    b"BASEOFAKE12345678901",
+    b"BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ",
+    5,
+);
+
 /// Switch samples per boot (S07 slice57, #21): the guest `probe_sched_switch`
 /// times the already-proven live hop this many times into static storage so
 /// the `SWITCH-LAT` population carries a first tail (count=N, still
@@ -5274,6 +5307,15 @@ fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(
     write_block_thru_line(proof.bench, emit)
 }
 
+/// S13 slice1 (board #75): run the host-first NVMe discovery path against the
+/// guest-visible fake ECAM/register/identify shims, then emit
+/// `NVME ok=<0|1> ...` (`ok=0` on any fail-closed discovery error).
+#[cfg(not(test))]
+fn probe_nvme_discovery<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
+    let result = discover(&NVME_ECAM, &NVME_REGS, &NVME_IDENTIFY);
+    write_nvme_line(result, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -5543,6 +5585,11 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
             #[cfg(not(test))]
             {
                 let _ = probe_block_device::<Infallible>(&mut emit);
+                // S13 slice1 (board #75): host-first NVMe discovery over the
+                // fake ECAM/register/identify shims. Emits `NVME ok=1` only
+                // when enumeration, register reads, and identify parsing all
+                // hold; any fail-closed error prints `NVME ok=0`.
+                let _ = probe_nvme_discovery::<Infallible>(&mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
