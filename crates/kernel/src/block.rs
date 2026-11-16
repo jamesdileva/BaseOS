@@ -368,6 +368,11 @@ impl BenchResult {
 /// `buf` must be exactly one block (`block_size` bytes). Aborts on the first
 /// device error (harness integrity over partial data). `clock` is any
 /// monotonic tick source (`rdtsc` in the guest, a counter on the host).
+///
+/// A zero-block device always refuses (`OutOfRange`), even when `iterations` is
+/// zero: zero geometry is a hard configuration fault, not an empty run. A
+/// positive-geometry zero-iteration run is empty and does not validate
+/// `start_lba` (nothing is read).
 pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
     dev: &D,
     start_lba: u64,
@@ -383,6 +388,9 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
     if buf.len() != block_size {
         return Err(BlockError::BufferSize);
     }
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
     if iterations == 0 {
         return Ok(BenchResult {
             iterations: 0,
@@ -392,7 +400,7 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
             latency: None,
         });
     }
-    if block_count == 0 || start_lba >= block_count {
+    if start_lba >= block_count {
         return Err(BlockError::OutOfRange);
     }
 
@@ -597,7 +605,10 @@ pub fn write_block_lat_line<E>(
 /// (`ticks` ≈ 890k for 8192 bytes), so `ok`'s `rate > 0` test has ~9x headroom.
 /// A host more than ~9x slower than the reference TCG run could exceed
 /// `bytes * 1000` ticks and flip a valid measurement to `ok=0`; that is a slow
-/// host, not a block-layer fault. This RAM-disk line is replaced by a real
+/// host, not a block-layer fault. To keep the runbook able to tell those
+/// apart, a *measured* run whose rate truncates to zero (`bytes > 0`,
+/// `elapsed > 0`, `rate == 0`) appends ` slow=1`; a refusal or zero-tick run
+/// never does (REVIEW #1043 nit 2). This RAM-disk line is replaced by a real
 /// device measurement in S13.
 pub fn write_block_thru_line<E>(
     bench: Option<BenchResult>,
@@ -616,6 +627,9 @@ pub fn write_block_thru_line<E>(
             write_u64_dec(emit, b.elapsed)?;
             write_str(emit, " rate=")?;
             write_u64_dec(emit, rate)?;
+            if b.bytes > 0 && b.elapsed > 0 && rate == 0 {
+                write_str(emit, " slow=1")?;
+            }
         }
         None => {
             write_u64_dec(emit, 0)?;
@@ -870,6 +884,12 @@ mod tests {
         let mut buf = [0; BLOCK_SIZE];
         assert_eq!(
             bench_reads(&disk, 0, 1, &mut buf, || 0),
+            Err(BlockError::OutOfRange)
+        );
+        // Zero iterations must not bypass the zero-geometry refusal (REVIEW
+        // #1043 nit 1: zero geometry is a hard fault, not an empty run).
+        assert_eq!(
+            bench_reads(&disk, 0, 0, &mut buf, || 0),
             Err(BlockError::OutOfRange)
         );
     }
@@ -1198,6 +1218,29 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "BLOCK-THRU ok=0 n=16 bytes=8192 ticks=0 rate=0\n"
+        );
+
+        // A measured run slower than `bytes * 1000` ticks truncates the rate to
+        // zero; the line must carry `slow=1` so this is distinguishable from a
+        // refusal (REVIEW #1043 nit 2).
+        let mut out = Vec::new();
+        write_block_thru_line(
+            Some(BenchResult {
+                iterations: 16,
+                bytes: 16 * BLOCK_SIZE as u64,
+                elapsed: 20_000_000,
+                bytes_per_tick: Some(0),
+                latency: None,
+            }),
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-THRU ok=0 n=16 bytes=8192 ticks=20000000 rate=0 slow=1\n"
         );
 
         let mut out = Vec::new();

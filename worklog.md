@@ -7757,7 +7757,7 @@ Format per entry (per `implementation-guide.md` §31):
 
 ---
 
-## S12 � Block Device Layer (slice 2: guest-visible device + queue stress proof)
+## S12 � Block Device Layer (slice 2: guest-visible device + queue stress proof)
 
 - **Decision:** Wire a kernel-owned `RamDisk<16>` (`BLOCK_DEVICE`, BSS) into the
   post-EBS guest boot path and run `block::run_block_proof`: whole-block
@@ -7790,7 +7790,7 @@ Format per entry (per `implementation-guide.md` §31):
   `tools/qemu/boot-uefi.ps1` `UEFI BOOT PASS` with serial
   `BLOCK ok=1 rd=25 wr=1 q=8` and
   `BLOCK-LAT ok=1 n=16 min=3492 med=3672 max=106308` (TCG-relative rdtsc
-  cycles; first read is the cold outlier � not a published storage number).
+  cycles; first read is the cold outlier � not a published storage number).
 - **Final:** Guest-visible block device + queue stress + timed read bench are
   live and behavior-gated. Residuals unchanged from slice1: ids may be reused
   after pop (synchronous only), and the transfer buffer is caller-owned.
@@ -7876,3 +7876,38 @@ Format per entry (per `implementation-guide.md` §31):
   private; `bench_reads` guards zero geometry explicitly. The only remaining
   #1040 item is the timing-sensitive `ok = rate > 0` gate, recorded as an
   accepted slow-host risk (revisit with the real S13 device measurement).
+
+---
+
+## S12 — Block Device Layer (REVIEW #1043 nits: zero-geometry order + slow-host marker)
+
+- **Decision:** Close the two low-priority REVIEW #1043 nits. (1) Move the
+  `block_count == 0` refusal above the zero-iteration early return so zero
+  geometry is a hard fault even with `iterations == 0`; a positive-geometry
+  zero-iteration run stays empty and does not validate `start_lba` (nothing is
+  read). (2) Append ` slow=1` to a *measured* `BLOCK-THRU` line whose rate
+  truncates to zero (`bytes > 0 && elapsed > 0 && rate == 0`), so the runbook
+  can tell a >`bytes*1000`-tick slow host from a block refusal or zero-tick run
+  (which never carry the marker).
+- **Why:** keeps the "zero geometry always refuses" contract total instead of
+  dependent on iteration count, and makes the accepted slow-host risk
+  (#1040 option b) diagnosable without changing the `ok` policy or the gate's
+  positive pattern.
+- **Alternatives:** document zero-iteration as geometry-agnostic (rejected:
+  leaves a zero-block device accepted on one path); make `ok` depend on
+  `bench.is_some() && elapsed > 0` (still deferred as option (a), larger gate
+  change); always emit `slow=0` (rejected: changes every line + gate fixtures
+  for no information gain).
+- **Failure model:** zero-block device refuses `OutOfRange` for any iteration
+  count; positive geometry + zero iterations returns the empty result as before;
+  slow-host marker appears only when a measurement completed but `rate == 0`.
+- **Expected:** kernel lib 338 passed / 0 failed / 1 ignored (assertions added
+  in existing tests, no new test count); gates unchanged 190/190; fmt/clippy/UEFI
+  clean.
+- **Measured (2026-11-15, Win11):** `cargo test -p baseos-kernel --lib` =
+  338 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (190/190)`.
+- **Final:** both REVIEW #1043 nits closed host-side; S12 has no open findings.
+  Option (a) remains a S13 call once a real device measurement exists.
