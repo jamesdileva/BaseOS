@@ -431,6 +431,9 @@ pub struct BlockProof {
     pub depth: u64,
     /// Per-read latency reduction (`None` when the benchmark refused).
     pub latency: Option<LatencyStats>,
+    /// Full benchmark result (`None` when the benchmark refused); carries
+    /// bytes/ticks so the caller can report measured throughput.
+    pub bench: Option<BenchResult>,
 }
 
 /// Run the guest block-device proof over `dev` (host-testable, S12 slice2).
@@ -504,9 +507,8 @@ pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
         && stats.completed == MAX_REQUESTS as u64
         && stats.failed == 0;
 
-    let latency = bench_reads(dev, 0, PROOF_BENCH_READS, &mut buf, &mut clock)
-        .ok()
-        .and_then(|bench| bench.latency);
+    let bench = bench_reads(dev, 0, PROOF_BENCH_READS, &mut buf, &mut clock).ok();
+    let latency = bench.and_then(|b| b.latency);
     match latency {
         Some(lat) => reads = reads.saturating_add(lat.count as u64),
         None => ok = false,
@@ -518,6 +520,7 @@ pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
         writes,
         depth,
         latency,
+        bench,
     }
 }
 
@@ -559,6 +562,41 @@ pub fn write_block_lat_line<E>(
         None => {
             write_u64_dec(emit, 0)?;
             write_str(emit, " n=0 min=0 med=0 max=0")?;
+        }
+    }
+    write_str(emit, "\n")
+}
+
+/// Emit the measured-throughput line `BLOCK-THRU ok=<0|1> n=<reads>
+/// bytes=<n> ticks=<n> rate=<bytes-per-1000-ticks>` (S12 slice3).
+///
+/// `rate` is scaled by 1000 so a sub-byte-per-tick result stays visible
+/// instead of truncating to zero (a raw `bytes / ticks` is `0` for the TCG
+/// RAM-disk run). It is `0` when the benchmark refused or `ticks == 0`, so the
+/// line never fabricates a rate; `ok=1` requires a defined non-zero rate.
+pub fn write_block_thru_line<E>(
+    bench: Option<BenchResult>,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "BLOCK-THRU ok=")?;
+    match bench {
+        Some(b) => {
+            let rate = (u128::from(b.bytes) * 1000)
+                .checked_div(u128::from(b.elapsed))
+                .unwrap_or(0) as u64;
+            write_u64_dec(emit, u64::from(rate > 0))?;
+            write_str(emit, " n=")?;
+            write_u64_dec(emit, b.iterations)?;
+            write_str(emit, " bytes=")?;
+            write_u64_dec(emit, b.bytes)?;
+            write_str(emit, " ticks=")?;
+            write_u64_dec(emit, b.elapsed)?;
+            write_str(emit, " rate=")?;
+            write_u64_dec(emit, rate)?;
+        }
+        None => {
+            write_u64_dec(emit, 0)?;
+            write_str(emit, " n=0 bytes=0 ticks=0 rate=0")?;
         }
     }
     write_str(emit, "\n")
@@ -825,6 +863,10 @@ mod tests {
         assert_eq!(proof.depth, MAX_REQUESTS as u64);
         let lat = proof.latency.unwrap();
         assert_eq!(lat.count as u64, PROOF_BENCH_READS);
+        let bench = proof.bench.unwrap();
+        assert_eq!(bench.iterations, PROOF_BENCH_READS);
+        assert_eq!(bench.bytes, PROOF_BENCH_READS * BLOCK_SIZE as u64);
+        assert!(bench.bytes_per_tick.is_some());
         assert_eq!(disk.block(0), Some(&payload[..]));
     }
 
@@ -870,6 +912,7 @@ mod tests {
                 writes: 1,
                 depth: 8,
                 latency: None,
+                bench: None,
             },
             &mut |b| -> Result<(), ()> {
                 out.push(b);
@@ -890,6 +933,7 @@ mod tests {
                 writes: 0,
                 depth: 0,
                 latency: None,
+                bench: None,
             },
             &mut |b| -> Result<(), ()> {
                 out.push(b);
@@ -936,6 +980,60 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "BLOCK-LAT ok=0 n=0 min=0 med=0 max=0\n"
+        );
+    }
+
+    #[test]
+    fn block_thru_line_shape_is_pinned() {
+        let mut out = Vec::new();
+        write_block_thru_line(
+            Some(BenchResult {
+                iterations: 16,
+                bytes: 16 * BLOCK_SIZE as u64,
+                elapsed: 100,
+                bytes_per_tick: Some(81),
+                latency: None,
+            }),
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=100 rate=81920\n"
+        );
+
+        let mut out = Vec::new();
+        write_block_thru_line(
+            Some(BenchResult {
+                iterations: 16,
+                bytes: 16 * BLOCK_SIZE as u64,
+                elapsed: 0,
+                bytes_per_tick: None,
+                latency: None,
+            }),
+            &mut |b| -> Result<(), ()> {
+                out.push(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-THRU ok=0 n=16 bytes=8192 ticks=0 rate=0\n"
+        );
+
+        let mut out = Vec::new();
+        write_block_thru_line(None, &mut |b| -> Result<(), ()> {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BLOCK-THRU ok=0 n=0 bytes=0 ticks=0 rate=0\n"
         );
     }
 }

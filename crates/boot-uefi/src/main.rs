@@ -37,7 +37,8 @@
 use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
 #[cfg(not(test))]
 use baseos_kernel::block::{
-    run_block_proof, write_block_lat_line, write_block_line, RamDisk, BLOCK_SIZE, PROOF_BLOCKS,
+    run_block_proof, write_block_lat_line, write_block_line, write_block_thru_line, RamDisk,
+    BLOCK_SIZE, PROOF_BLOCKS,
 };
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
@@ -5256,9 +5257,10 @@ fn probe_ipc<E>(
 
 /// S12 slice2 (board #72): drive the kernel-owned block proof against the
 /// guest-visible [`BLOCK_DEVICE`] using the live `rdtsc` clock, then emit
-/// `BLOCK ok=<0|1> rd=<n> wr=<n> q=<depth>` and the per-read `BLOCK-LAT`
-/// line. Write/read-back, queue fill + `QueueFull` refusal + FIFO drain,
-/// and the timed bench all fail closed into `ok=0` (never a panic).
+/// `BLOCK ok=<0|1> rd=<n> wr=<n> q=<depth>`, the per-read `BLOCK-LAT`
+/// line, and the measured `BLOCK-THRU` line. Write/read-back, queue fill +
+/// `QueueFull` refusal + FIFO drain, and the timed bench all fail closed
+/// into `ok=0` (never a panic).
 #[cfg(not(test))]
 fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
     // SAFETY: post-EBS boot thread, single-threaded; `BLOCK_DEVICE` is
@@ -5268,7 +5270,8 @@ fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(
     let mut clock = || unsafe { read_tsc_fenced() };
     let proof = run_block_proof(disk, &payload, &mut clock);
     write_block_line(proof, emit)?;
-    write_block_lat_line(proof.latency, emit)
+    write_block_lat_line(proof.latency, emit)?;
+    write_block_thru_line(proof.bench, emit)
 }
 
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,

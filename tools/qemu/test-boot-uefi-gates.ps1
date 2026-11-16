@@ -46,6 +46,9 @@
   BLOCK (S12 slice2 guest block device): ok=1 rd=25 wr=1 q=8 passes; ok=0 /
   short/wrong read/write counts / q=7 / q=80 / missing q / ok=10 /
   newline-split fail. BLOCK-LAT pins the bench shape (ok=1 n=16 min/med/max).
+  BLOCK-THRU (S12 slice3 throughput) pins fixed work `n=16 bytes=8192` and a
+  defined non-zero `rate=[1-9]\d*`; ok=0 / zero-rate / short bytes / newline-split
+  fail.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -86,6 +89,7 @@ $sr = Get-Pat "syscallRecvPat"
 $sp = Get-Pat "sendproofPat"
 $bl = Get-Pat "blockPat"
 $bll = Get-Pat "blockLatPat"
+$blt = Get-Pat "blockThruPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -256,6 +260,14 @@ if (($bl -notlike '*BLOCK ok=1 *') -or (-not $bl.Contains('rd=25[ \t]wr=1')) -or
 # newline-split pairs fail.
 if (($bll -notlike '*BLOCK-LAT ok=1 *') -or (-not $bll.Contains('n=16[ \t]min=')) -or (-not $bll.Contains('max=\d+')) -or ($bll -notlike '*(\s|$)*')) {
   Write-Output "GATE TEST FAIL (BLOCK-LAT pattern missing ok=1/n=16/min/max tightening: $bll)"
+  exit 1
+}
+# S12 slice3 measured throughput. Fixed work `n=16[ \t]bytes=8192` is exact;
+# `ticks` is guest-clock dependent so only `\d+`; `rate=[1-9]\d*[ \t]...` plus
+# `(\s|$)` pins a defined non-zero rate so ok=0 / rate=0 / a long-but-wrong
+# `bytes=` / newline-split all fail.
+if (($blt -notlike '*BLOCK-THRU ok=1 *') -or (-not $blt.Contains('n=16[ \t]bytes=8192[ \t]ticks=\d+')) -or (-not $blt.Contains('rate=[1-9]\d*(\s|$)')) -or (-not $blt.Contains('(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (BLOCK-THRU pattern missing ok=1/n=16/bytes=8192/rate tightening: $blt)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -446,6 +458,14 @@ $cases = @(
   @("BL-n160", $bll, "BLOCK-LAT ok=1 n=160 min=120 med=140 max=200`n", $false, "n=160 fails suffix"),
   @("BL-nomax", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n", $false, "missing max fails"),
   @("BL-split", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n max=200`n", $false, "newline-split fails"),
+  @("BT-good", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=1234 rate=6`n", $true, "ok=1 n=16 bytes=8192 rate=6 passes"),
+  @("BT-ok0", $blt, "BLOCK-THRU ok=0 n=0 bytes=0 ticks=0 rate=0`n", $false, "ok=0 fails fail-closed"),
+  @("BT-rate0", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=0 rate=0`n", $false, "zero rate fails"),
+  @("BT-n15", $blt, "BLOCK-THRU ok=1 n=15 bytes=8192 ticks=1234 rate=6`n", $false, "short read count fails"),
+  @("BT-bytes0", $blt, "BLOCK-THRU ok=1 n=16 bytes=0 ticks=1234 rate=6`n", $false, "wrong byte count fails"),
+  @("BT-noticks", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 rate=6`n", $false, "missing ticks fails"),
+  @("BT-ten", $blt, "BLOCK-THRU ok=10 n=16 bytes=8192 ticks=1234 rate=6`n", $false, "ok=10 fails"),
+  @("BT-split", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192`n ticks=1234 rate=6`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

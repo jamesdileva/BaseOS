@@ -7794,3 +7794,38 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** Guest-visible block device + queue stress + timed read bench are
   live and behavior-gated. Residuals unchanged from slice1: ids may be reused
   after pop (synchronous only), and the transfer buffer is caller-owned.
+
+## S12 ? Block Device Layer (slice 3: measured throughput line)
+
+- **Decision:** Keep slice2's timed bench but surface its full `BenchResult`
+  as `BLOCK-THRU ok=<0|1> n=<reads> bytes=<n> ticks=<n> rate=<bytes/1000ticks>`
+  in the guest boot path. Scale the rate by 1000 because raw bytes-per-tick
+  on the TCG RAM disk is < 1 and would truncate to zero, hiding a real
+  measurement. Gate the line in `test-boot-uefi-gates.ps1` (positive + 7
+  mutation negatives) and hard-require it in `boot-uefi.ps1`.
+- **Why:** S12 verification asks for throughput as well as latency. Slice2
+  already computed `bytes_per_tick` but threw it away, so the roadmap's
+  throughput item was unproven. Reporting `ticks` alongside `rate` keeps the
+  number independently checkable (`rate = bytes*1000/ticks`).
+- **Alternatives:** publish bytes-per-tick (rejected: truncates to 0 under
+  TCG); publish MB/s (rejected: needs a calibrated TSC frequency we do not
+  have, would fabricate wall-time); add a second benchmark loop (rejected:
+  the field already exists, no new work to measure).
+- **Failure model:** refused or zero-iteration bench => `BLOCK-THRU ok=0
+  n=0 bytes=0 ticks=0 rate=0`; zero elapsed or zero rate likewise settles
+  `ok=0`. No panic, no fabricated rate.
+- **Expected:** kernel lib 333 passed / 0 failed / 1 ignored (1 new line-shape
+  test); gates 190/190 (8 new BLOCK-THRU cases); fmt/clippy/UEFI clean; live
+  boot prints BLOCK-THRU and stays `UEFI BOOT PASS`.
+- **Measured (2026-11-14, Win11):** `cargo test -p baseos-kernel --lib` =
+  333 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (190/190)`;
+  `tools/qemu/boot-uefi.ps1` `UEFI BOOT PASS` with serial
+  `BLOCK-THRU ok=1 n=16 bytes=8192 ticks=890460 rate=9` (TCG-relative;
+  9 bytes per 1000 rdtsc ticks is the emulated RAM-disk baseline, not a
+  hardware throughput claim).
+- **Final:** S12 now measures read/write correctness, queue stress, latency,
+  and throughput end-to-end in the guest, all behavior-gated. Residuals
+  unchanged: id reuse after pop (synchronous only) and caller-owned buffers.
