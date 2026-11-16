@@ -7829,3 +7829,50 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** S12 now measures read/write correctness, queue stress, latency,
   and throughput end-to-end in the guest, all behavior-gated. Residuals
   unchanged: id reuse after pop (synchronous only) and caller-owned buffers.
+
+---
+
+## S12 — Block Device Layer (review fixes: F2/F3 + read-side fault model + #1040 risk)
+
+- **Decision:** Close the S12 review findings without widening scope: (F2,
+  REVIEW #1038) make `RequestQueue::pop` private so `execute_next` is the sole
+  dequeue/`QueueStats` accounting path; (F3a/F3b) add host tests for a
+  wrong-length transfer buffer (`BufferSize` + `failed+1` + `completed+1`) and an
+  empty-queue `execute_next` (`None`, stats untouched); (F3c) make the
+  `block_count == 0` refusal explicit in `bench_reads`; (REVIEW #1039) add
+  `ReadFailDisk` (all reads refuse) and `FailAfterDisk` (round-trip ok, first
+  drain read fails) to exercise the read-side fault path, the mid-drain
+  `done.is_ok() == false` branch, the `stats.failed > 0` settle and bench
+  refusal, and pre-fill block 1 with a sentinel to prove the write targeted
+  lba 0; (REVIEW #1040) keep `ok = rate > 0` but record the ~9x TCG headroom as
+  an accepted slow-host risk in the code/gate comments, and factor the scaled
+  rate into `BenchResult::rate_per_1000_ticks` so line and gate share one
+  formula.
+- **Why:** the slice2 failure model was only proven against a write-refusing
+  device; a read-side fault is the realistic failure and was unproven. `pop`
+  being public was a latent footgun that let any caller swallow a pending
+  request without a completion. All fixes are host-testable and need no guest
+  change.
+- **Alternatives:** make `pop` `pub(crate)` (rejected: no other crate caller;
+  private is tighter and tests live in-tree); rename to
+  `try_pop_unaccounted` (rejected: the API is not wanted at all); base
+  `BLOCK-THRU ok` on `bench.is_some() && elapsed>0` and allow `rate=0`
+  (deferred, REVIEW #1040 option (a): needs gate-pattern and negative-case
+  changes; option (b) documented as accepted risk this cycle).
+- **Failure model (now proven):** read refusal fails `ok` with `writes=1`,
+  `reads=0`, `depth=8`, `latency=None`, `bench=None`; a mid-drain fault keeps
+  the successful round-trip (`reads=1`) and settles `ok=0` once a drain read
+  refuses; a wrong-length buffer reports `BufferSize` and counts
+  `completed+1/failed+1`; an empty queue returns `None` with all counters zero.
+- **Expected:** kernel lib 338 passed / 0 failed / 1 ignored (5 new tests);
+  gates unchanged at 190/190; fmt/clippy/UEFI clean.
+- **Measured (2026-11-15, Win11):** `cargo test -p baseos-kernel --lib` =
+  338 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `cargo build -p baseos-boot-uefi --target x86_64-unknown-uefi` clean;
+  `test-boot-uefi-gates.ps1` `GATE TEST PASS (190/190)`.
+- **Final:** S12 F2/F3 and the read-side failure model are host-proven; `pop` is
+  private; `bench_reads` guards zero geometry explicitly. The only remaining
+  #1040 item is the timing-sensitive `ok = rate > 0` gate, recorded as an
+  accepted slow-host risk (revisit with the real S13 device measurement).

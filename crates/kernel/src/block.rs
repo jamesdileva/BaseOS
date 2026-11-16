@@ -288,7 +288,12 @@ impl RequestQueue {
     }
 
     /// Remove and return the oldest pending request.
-    pub fn pop(&mut self) -> Option<Request> {
+    ///
+    /// Private: only [`Self::execute_next`] may dequeue, so every popped
+    /// request flows through the completion/[`QueueStats`] accounting path.
+    /// A public bare dequeue would let a caller silently swallow a pending
+    /// request without a [`Completion`] (REVIEW #1038 F2).
+    fn pop(&mut self) -> Option<Request> {
         if self.len == 0 {
             return None;
         }
@@ -344,6 +349,19 @@ pub struct BenchResult {
     pub latency: Option<LatencyStats>,
 }
 
+impl BenchResult {
+    /// Throughput scaled by 1000 (`bytes * 1000 / elapsed`), or `0` when
+    /// `elapsed == 0` (undefined). Scaling keeps a sub-byte-per-tick result
+    /// visible instead of truncating to zero (REVIEW #1040 nit: a single
+    /// formula, not a duplicate of the gate's arithmetic).
+    #[must_use]
+    pub fn rate_per_1000_ticks(&self) -> u64 {
+        (u128::from(self.bytes) * 1000)
+            .checked_div(u128::from(self.elapsed))
+            .unwrap_or(0) as u64
+    }
+}
+
 /// Read `iterations` blocks starting at `start_lba`, wrapping within the
 /// device's block range, and measure per-read latency plus total elapsed.
 ///
@@ -374,7 +392,7 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
             latency: None,
         });
     }
-    if start_lba >= block_count {
+    if block_count == 0 || start_lba >= block_count {
         return Err(BlockError::OutOfRange);
     }
 
@@ -574,6 +592,13 @@ pub fn write_block_lat_line<E>(
 /// instead of truncating to zero (a raw `bytes / ticks` is `0` for the TCG
 /// RAM-disk run). It is `0` when the benchmark refused or `ticks == 0`, so the
 /// line never fabricates a rate; `ok=1` requires a defined non-zero rate.
+///
+/// Accepted risk (REVIEW #1040): the guest proof measures ~9 bytes/1000 ticks
+/// (`ticks` ≈ 890k for 8192 bytes), so `ok`'s `rate > 0` test has ~9x headroom.
+/// A host more than ~9x slower than the reference TCG run could exceed
+/// `bytes * 1000` ticks and flip a valid measurement to `ok=0`; that is a slow
+/// host, not a block-layer fault. This RAM-disk line is replaced by a real
+/// device measurement in S13.
 pub fn write_block_thru_line<E>(
     bench: Option<BenchResult>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
@@ -581,9 +606,7 @@ pub fn write_block_thru_line<E>(
     write_str(emit, "BLOCK-THRU ok=")?;
     match bench {
         Some(b) => {
-            let rate = (u128::from(b.bytes) * 1000)
-                .checked_div(u128::from(b.elapsed))
-                .unwrap_or(0) as u64;
+            let rate = b.rate_per_1000_ticks();
             write_u64_dec(emit, u64::from(rate > 0))?;
             write_str(emit, " n=")?;
             write_u64_dec(emit, b.iterations)?;
@@ -605,6 +628,8 @@ pub fn write_block_thru_line<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use core::cell::{Cell, RefCell};
 
     fn req(id: u64, op: RequestOp, lba: u64) -> Request {
         Request { id, op, lba }
@@ -789,6 +814,67 @@ mod tests {
     }
 
     #[test]
+    fn execute_next_wrong_length_buffer_reports_buffer_size() {
+        let mut disk = RamDisk::<4>::new();
+        let mut q = RequestQueue::new();
+        q.submit(req(20, RequestOp::Read, 0)).unwrap();
+        let mut small = [0u8; BLOCK_SIZE - 1];
+        let done = q.execute_next(&mut disk, &mut small).unwrap();
+        assert_eq!(done.result, Err(BlockError::BufferSize));
+        assert!(!done.is_ok());
+        assert_eq!(
+            q.stats(),
+            QueueStats {
+                submitted: 1,
+                completed: 1,
+                failed: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn execute_next_empty_queue_is_none_and_leaves_stats() {
+        let mut disk = RamDisk::<4>::new();
+        let mut q = RequestQueue::new();
+        let mut buf = [0; BLOCK_SIZE];
+        assert!(q.execute_next(&mut disk, &mut buf).is_none());
+        assert_eq!(
+            q.stats(),
+            QueueStats {
+                submitted: 0,
+                completed: 0,
+                failed: 0,
+            }
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn bench_reads_zero_block_device_refuses_range() {
+        struct EmptyDisk;
+        impl BlockDevice for EmptyDisk {
+            fn block_size(&self) -> usize {
+                BLOCK_SIZE
+            }
+            fn block_count(&self) -> u64 {
+                0
+            }
+            fn read_block(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlockError> {
+                Ok(())
+            }
+            fn write_block(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
+                Ok(())
+            }
+        }
+        let disk = EmptyDisk;
+        let mut buf = [0; BLOCK_SIZE];
+        assert_eq!(
+            bench_reads(&disk, 0, 1, &mut buf, || 0),
+            Err(BlockError::OutOfRange)
+        );
+    }
+
+    #[test]
     fn bench_reads_counts_bytes_and_latency() {
         let disk = RamDisk::<4>::new();
         let mut buf = [0; BLOCK_SIZE];
@@ -851,6 +937,8 @@ mod tests {
     fn block_proof_passes_on_ramdisk_with_full_queue() {
         let mut disk = RamDisk::<PROOF_BLOCKS>::new();
         let payload = [0xA7; BLOCK_SIZE];
+        let sentinel = [0x3C; BLOCK_SIZE];
+        disk.write_block(1, &sentinel).unwrap();
         let mut tick = 0u64;
         let proof = run_block_proof(&mut disk, &payload, || {
             tick += 1;
@@ -867,7 +955,10 @@ mod tests {
         assert_eq!(bench.iterations, PROOF_BENCH_READS);
         assert_eq!(bench.bytes, PROOF_BENCH_READS * BLOCK_SIZE as u64);
         assert!(bench.bytes_per_tick.is_some());
+        // The write targeted lba 0: block 0 holds the payload and the
+        // pre-filled neighbour block 1 is byte-for-byte unchanged.
         assert_eq!(disk.block(0), Some(&payload[..]));
+        assert_eq!(disk.block(1), Some(&sentinel[..]));
     }
 
     struct WriteFailDisk;
@@ -900,6 +991,90 @@ mod tests {
         assert_eq!(proof.reads, 1 + MAX_REQUESTS as u64 + PROOF_BENCH_READS);
         assert_eq!(proof.depth, MAX_REQUESTS as u64);
         assert!(proof.latency.is_some());
+    }
+
+    struct ReadFailDisk;
+
+    impl BlockDevice for ReadFailDisk {
+        fn block_size(&self) -> usize {
+            BLOCK_SIZE
+        }
+        fn block_count(&self) -> u64 {
+            1
+        }
+        fn read_block(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlockError> {
+            Err(BlockError::OutOfRange)
+        }
+        fn write_block(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn block_proof_fails_closed_on_read_refusal() {
+        let mut disk = ReadFailDisk;
+        let payload = [0x5A; BLOCK_SIZE];
+        let proof = run_block_proof(&mut disk, &payload, || 0);
+        assert!(!proof.ok);
+        assert_eq!(proof.writes, 1);
+        assert_eq!(proof.reads, 0);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        assert!(proof.latency.is_none());
+        assert!(proof.bench.is_none());
+    }
+
+    struct FailAfterDisk {
+        reads: Cell<usize>,
+        fail_after: usize,
+        data: RefCell<[u8; BLOCK_SIZE]>,
+    }
+
+    impl FailAfterDisk {
+        fn new(fail_after: usize) -> Self {
+            Self {
+                reads: Cell::new(0),
+                fail_after,
+                data: RefCell::new([0; BLOCK_SIZE]),
+            }
+        }
+    }
+
+    impl BlockDevice for FailAfterDisk {
+        fn block_size(&self) -> usize {
+            BLOCK_SIZE
+        }
+        fn block_count(&self) -> u64 {
+            1
+        }
+        fn read_block(&self, _lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            let seen = self.reads.get();
+            self.reads.set(seen + 1);
+            if seen >= self.fail_after {
+                return Err(BlockError::OutOfRange);
+            }
+            buf.copy_from_slice(&self.data.borrow()[..]);
+            Ok(())
+        }
+        fn write_block(&mut self, _lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+            self.data.borrow_mut().copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn block_proof_fails_closed_mid_drain_after_read_fault() {
+        // The round-trip read (read #0) succeeds; the first queue-drain read
+        // (read #1) fails, exercising the `done.is_ok() == false` drain branch,
+        // the `stats.failed > 0` settle, and the bench refusal (REVIEW #1039).
+        let mut disk = FailAfterDisk::new(1);
+        let payload = [0x6B; BLOCK_SIZE];
+        let proof = run_block_proof(&mut disk, &payload, || 0);
+        assert!(!proof.ok);
+        assert_eq!(proof.writes, 1);
+        assert_eq!(proof.reads, 1);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        assert!(proof.latency.is_none());
+        assert!(proof.bench.is_none());
     }
 
     #[test]

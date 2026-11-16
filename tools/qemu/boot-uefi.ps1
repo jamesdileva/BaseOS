@@ -430,6 +430,9 @@ if ($serialText -and $serialText.Contains($marker)) {
   # the fixed work (`PROOF_BENCH_READS * BLOCK_SIZE`); `ticks`/`rate` are
   # guest-`rdtsc`-dependent so only `\d+` shape is pinned. `ok=1` requires a
   # defined non-zero rate (`rate>0`), so a refused or zero-tick bench fails.
+  # Accepted risk (REVIEW #1040): the reference TCG run has ~9x headroom
+  # (ticks ~= 890k vs bytes*1000 = 8.19M); a >~9x slower host can flip a valid
+  # measurement to ok=0 (slow host, not a block fault). S13 replaces this line.
   $blockThruPat = "BLOCK-THRU ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=[1-9]\d*(\s|$)"
   $syscallSendPat = "SYSCALL ok=1 n=3[ \t]ret=5(\s|$)"
   $syscallRecvPat = "SYSCALL ok=1 n=4[ \t]ret=5(\s|$)"

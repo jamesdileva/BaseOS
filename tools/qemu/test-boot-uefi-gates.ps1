@@ -48,7 +48,10 @@
   newline-split fail. BLOCK-LAT pins the bench shape (ok=1 n=16 min/med/max).
   BLOCK-THRU (S12 slice3 throughput) pins fixed work `n=16 bytes=8192` and a
   defined non-zero `rate=[1-9]\d*`; ok=0 / zero-rate / short bytes / newline-split
-  fail.
+  fail. Accepted risk (REVIEW #1040): the reference TCG run leaves ~9x headroom
+  (ticks ~= 890k vs bytes*1000 = 8.19M), so a host >~9x slower can flip a valid
+  measurement to ok=0; that is a slow host, not a block fault. A real S13 device
+  measurement replaces this RAM-disk line.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
