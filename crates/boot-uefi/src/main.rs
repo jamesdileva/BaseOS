@@ -2940,7 +2940,7 @@ static NVME_ECAM: ConfigShim<8> = ConfigShim::new(NVME_FAKE_BDF, {
 });
 
 #[cfg(not(test))]
-static NVME_REGS: RegisterShim = RegisterShim::new(0x03FF, 0x0001_0300, 0x0046_0000, 1);
+static NVME_REGS: RegisterShim = RegisterShim::new(0x03FF, 0x0001_0300, 0x0044_0000, 1);
 
 #[cfg(not(test))]
 static NVME_IDENTIFY: [u8; 4096] = identify_fixture(
