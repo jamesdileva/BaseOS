@@ -7962,4 +7962,44 @@ Format per entry (per `implementation-guide.md` §31):
   model now matches `find_nvme` (unreadable vendor/class = absent, only BAR0
   dwords = `EcamUnreadable`); F3 reserved BAR type `0b01` now fails closed with
   `BadBar` (1 new host test). Re-verified: kernel 357/0/1, gates 205/205,
-  fmt + host/UEFI clippy clean, QEMU `UEFI BOOT PASS`.
+  fmt + host/UEFI clippy clean, QEMU `UEFI BOOT PASS`.---
+
+## S13 - NVMe (slice 2a: MCFG/ECAM provenance + controller enable)
+
+- **Decision:** Add the real-window half of slice 2 in `kernel::nvme`, host-only
+  for this segment. `parse_mcfg` extracts the first ECAM window from an ACPI
+  MCFG table (signature, declared length, each 16-byte allocation structure,
+  zero-base/inverted-range rejection); `EcamWindowReader` maps bus-relative
+  `(bus, device, function, offset)` onto a validated window plus a `PhysRead`
+  backend; `enable_controller` writes `CC.EN` and polls `CSTS.RDY` with a
+  caller-supplied bound, returning `ControllerFatal` on `CSTS.CFS`,
+  `UnwritableRegisters` on a failed CC write, and `EnableTimeout` on no RDY.
+  `MmioWrite` is a separate trait so read-only discovery shims are unchanged.
+- **Why:** REVIEW #1055 pinned the risk: a real ECAM window must fail closed
+  when provenance is absent, never fall back to a guessed physical base. MCFG
+  parse errors (`Missing`/`TooShort`/`NoAllocation`/`BadWindow`) are the only
+  outcome; there is no fallback path. Enable/disable sequencing is the next
+  live-hardware step and is cheap to pin on the host before MMIO writes exist.
+- **Alternatives:** add a hard-coded ECAM base for the guest (rejected: exactly
+  the fallback #1055 forbids, hides missing provenance); fold ECAM parse + BAR
+  scan into one function (rejected: keeps each failure class separately
+  testable); extend `Mmio` with writes (rejected: would break the read-only
+  `RegisterShim` used by the existing guest proof).
+- **Failure model:** MCFG absent/truncated/no-entry/bad-window -> typed error,
+  never a window; addresses outside `[base, base + size)` or overflow ->
+  `None` (absent); `CC.EN` write refused -> `UnwritableRegisters`; `CSTS.CFS`
+  -> `ControllerFatal`; RDY not asserted within the bound -> `EnableTimeout`.
+- **Expected:** kernel lib 368 passed / 0 failed / 1 ignored (11 new tests);
+  gates unchanged 205/205 (no guest serial change); fmt/clippy/UEFI clean.
+- **Measured (2026-11-16, Win11):** `cargo test -p baseos-kernel --lib` =
+  368 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (205/205)`. No QEMU run:
+  the guest path is unchanged this segment.
+- **Final:** ECAM provenance + controller enable are host-proven and
+  fail-closed. Slice 2b still owes: map the ECAM window in the guest from real
+  MCFG/BootInfo provenance, write-through `MmioWrite`, admin queue (AQA/ASQ/
+  ACQ, `CC.IOSQES/IOCQES`), real Identify command, and removal of the fake
+  guest shim. No real-device measurement yet, so S12 #1040 option (a) stays
+  open.

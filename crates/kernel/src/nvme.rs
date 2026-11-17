@@ -23,6 +23,20 @@
 //! controller is enabled or that I/O works. `CSTS.RDY` is read and emitted
 //! (`csts=0x..`) but not required, because slice 2 owns enable/disable
 //! sequencing.
+//!
+//! Slice 2a adds the real-window half of that story, still host-testable:
+//!
+//! - [`parse_mcfg`] extracts the first ECAM window from an ACPI MCFG table.
+//!   There is no fallback: a missing/truncated table or an invalid window
+//!   returns [`McfgError`], so a caller can never silently probe a guessed
+//!   physical address. This is the provenance rule (REVIEW #1055).
+//! - [`EcamWindowReader`] turns a validated [`EcamWindow`] plus a
+//!   [`PhysRead`] backend into an [`Ecam`]; any address outside the window
+//!   (or an overflow) returns `None` (absent), matching the discovery
+//!   contract.
+//! - [`enable_controller`] writes `CC.EN`, waits for `CSTS.RDY` with a
+//!   bounded poll count, and fails closed on a fatal status or a timeout.
+//!   The admin queue and the real Identify command remain for slice 2b.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -53,6 +67,19 @@ pub const PCI_BAR_TYPE_MASK: u64 = 0x6;
 /// `BAR0..BAR0+4` address bits for a 64-bit memory BAR.
 pub const PCI_BAR_TYPE_64: u64 = 0x4;
 
+/// ACPI MCFG table signature (`"MCFG"`).
+pub const MCFG_SIGNATURE: &[u8; 4] = b"MCFG";
+/// MCFG header length; the first allocation structure starts here.
+pub const MCFG_HEADER_LEN: usize = 44;
+/// Size of one MCFG allocation structure.
+pub const MCFG_ENTRY_LEN: usize = 16;
+/// Offset of the table length field inside the MCFG header.
+pub const MCFG_LENGTH_OFFSET: usize = 4;
+/// ECAM bytes per bus (`1 << 20`, one 4 KiB config page per function).
+pub const ECAM_BUS_STRIDE: u64 = 1 << 20;
+/// ECAM bytes per function (the 4 KiB PCI config space).
+pub const ECAM_FUNCTION_STRIDE: u64 = 1 << 12;
+
 /// NVMe controller register: CAP (64-bit).
 pub const NVME_REG_CAP: u32 = 0x00;
 /// NVMe controller register: VS (version).
@@ -64,6 +91,15 @@ pub const NVME_REG_CSTS: u32 = 0x1C;
 
 /// CAP bits 15:0: max queue entries supported (zero-based).
 pub const NVME_CAP_MQES_MASK: u64 = 0xFFFF;
+
+/// CC bit 0: controller enable.
+pub const NVME_CC_EN: u32 = 1 << 0;
+/// CSTS bit 0: controller ready.
+pub const NVME_CSTS_RDY: u32 = 1 << 0;
+/// CSTS bit 1: controller fatal status.
+pub const NVME_CSTS_CFS: u32 = 1 << 1;
+/// Default bound on `CSTS.RDY` polls in [`enable_controller`].
+pub const NVME_ENABLE_POLLS: u32 = 1_000_000;
 
 /// Shortest Identify Controller buffer that contains every fixed field here.
 pub const IDENTIFY_FIXED_LEN: usize = 78;
@@ -111,6 +147,146 @@ impl Bdf {
     }
 }
 
+/// ACPI MCFG parse failure (fail-closed: never a guessed window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McfgError {
+    /// The table's signature is not `"MCFG"`.
+    Missing,
+    /// The table is shorter than the header or than its declared length.
+    TooShort,
+    /// The table declares no usable allocation structure.
+    NoAllocation,
+    /// An allocation structure carries a zero base or `start > end`.
+    BadWindow,
+}
+
+/// One validated PCIe ECAM window from an MCFG allocation structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcamWindow {
+    /// Physical base of the window (config space of `bus_start`, dev 0, fn 0).
+    pub base: u64,
+    /// First bus covered by the window.
+    pub bus_start: u8,
+    /// Last bus covered by the window (inclusive).
+    pub bus_end: u8,
+}
+
+impl EcamWindow {
+    /// Build a window, rejecting a zero base or an inverted bus range.
+    #[must_use]
+    pub const fn new(base: u64, bus_start: u8, bus_end: u8) -> Option<Self> {
+        if base == 0 || bus_start > bus_end {
+            return None;
+        }
+        Some(Self {
+            base,
+            bus_start,
+            bus_end,
+        })
+    }
+
+    /// Number of buses covered (at least one for a valid window).
+    #[must_use]
+    pub const fn bus_count(&self) -> u64 {
+        (self.bus_end as u64 - self.bus_start as u64) + 1
+    }
+
+    /// Total MMIO span in bytes (saturating).
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.bus_count().saturating_mul(ECAM_BUS_STRIDE)
+    }
+}
+
+/// Physical dword reader backing a real ECAM window.
+///
+/// `None` means the address is unmapped/unreadable; discovery treats that as
+/// an absent function rather than inventing a value.
+pub trait PhysRead {
+    /// Read the dword at physical address `addr` (must be 4-byte aligned).
+    fn read_u32_phys(&self, addr: u64) -> Option<u32>;
+}
+
+/// [`Ecam`] adapter over a validated [`EcamWindow`] and a [`PhysRead`] backend.
+#[derive(Debug, Clone, Copy)]
+pub struct EcamWindowReader<P: PhysRead> {
+    window: EcamWindow,
+    phys: P,
+}
+
+impl<P: PhysRead> EcamWindowReader<P> {
+    /// Pair a validated window with a physical-read backend.
+    #[must_use]
+    pub const fn new(window: EcamWindow, phys: P) -> Self {
+        Self { window, phys }
+    }
+
+    /// The wrapped window.
+    #[must_use]
+    pub const fn window(&self) -> EcamWindow {
+        self.window
+    }
+}
+
+impl<P: PhysRead> Ecam for EcamWindowReader<P> {
+    fn read_u32(&self, bdf: Bdf, offset: u16) -> Option<u32> {
+        if bdf.bus < self.window.bus_start
+            || bdf.bus > self.window.bus_end
+            || bdf.device >= 32
+            || bdf.function >= 8
+            || offset & 3 != 0
+            || u64::from(offset) >= ECAM_FUNCTION_STRIDE
+        {
+            return None;
+        }
+        let rel = ((u64::from(bdf.bus) - u64::from(self.window.bus_start)) << 20)
+            | (u64::from(bdf.device) << 15)
+            | (u64::from(bdf.function) << 12)
+            | u64::from(offset);
+        let addr = self.window.base.checked_add(rel)?;
+        let end = self.window.base.checked_add(self.window.size_bytes())?;
+        if addr >= end {
+            return None;
+        }
+        self.phys.read_u32_phys(addr)
+    }
+}
+
+/// Extract the first ECAM window from an ACPI MCFG table.
+///
+/// The `sig` header, the declared table length, and every allocation
+/// structure are bounds-checked. There is deliberately no fallback address:
+/// absent provenance is an error, not a different code path.
+pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
+    if table.len() < MCFG_HEADER_LEN {
+        return Err(McfgError::TooShort);
+    }
+    if &table[0..4] != MCFG_SIGNATURE {
+        return Err(McfgError::Missing);
+    }
+    let declared = u32::from_le_bytes([
+        table[MCFG_LENGTH_OFFSET],
+        table[MCFG_LENGTH_OFFSET + 1],
+        table[MCFG_LENGTH_OFFSET + 2],
+        table[MCFG_LENGTH_OFFSET + 3],
+    ]) as usize;
+    if declared < MCFG_HEADER_LEN || declared > table.len() {
+        return Err(McfgError::TooShort);
+    }
+    let mut off = MCFG_HEADER_LEN;
+    while off + MCFG_ENTRY_LEN <= declared {
+        let e = &table[off..off + MCFG_ENTRY_LEN];
+        let base = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+        let bus_start = e[10];
+        let bus_end = e[11];
+        if let Some(window) = EcamWindow::new(base, bus_start, bus_end) {
+            return Ok(window);
+        }
+        off += MCFG_ENTRY_LEN;
+    }
+    Err(McfgError::NoAllocation)
+}
+
 /// One readable dword of a PCIe configuration space.
 ///
 /// The real implementation (slice 2) maps the ECAM window and reads
@@ -131,6 +307,16 @@ pub trait Mmio {
 
     /// Read a 64-bit register at `offset` (BAR-relative).
     fn read_u64(&self, offset: u32) -> Option<u64>;
+}
+
+/// Write access to a controller register window.
+///
+/// Kept separate from [`Mmio`] so read-only discovery shims stay unchanged.
+/// Returning `false` means the offset is absent/unwritable and the caller
+/// MUST fail closed.
+pub trait MmioWrite {
+    /// Write a 32-bit register at `offset` (BAR-relative).
+    fn write_u32(&mut self, offset: u32, value: u32) -> bool;
 }
 
 /// Fixed configuration-space shim backed by a dword array.
@@ -225,6 +411,12 @@ pub enum NvmeError {
     IdentifyTooShort,
     /// SN/MN contains bytes outside printable ASCII (garbage identify data).
     IdentifyMalformed,
+    /// `CSTS.CFS` was set: the controller reported a fatal status.
+    ControllerFatal,
+    /// `CC.EN` could not be written to the register window.
+    UnwritableRegisters,
+    /// `CSTS.RDY` never asserted within the caller-supplied poll bound.
+    EnableTimeout,
 }
 
 /// PCI function located by [`find_nvme`].
@@ -370,6 +562,47 @@ pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
             .read_u32(NVME_REG_CSTS)
             .ok_or(NvmeError::UnreadableRegisters)?,
     })
+}
+
+/// Enable the controller: set `CC.EN` and wait for `CSTS.RDY`.
+///
+/// Fails closed: a `CSTS.CFS` before or during the wait is
+/// [`NvmeError::ControllerFatal`], an unwritable `CC` is
+/// [`NvmeError::UnwritableRegisters`], and a `CSTS.RDY` that never asserts
+/// within `max_polls` reads is [`NvmeError::EnableTimeout`]. An already-ready
+/// controller is returned without a write. The returned registers are the
+/// post-enable values (`csts` carries `RDY`).
+pub fn enable_controller<M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    max_polls: u32,
+) -> Result<NvmeRegisters, NvmeError> {
+    let before = read_registers(mmio)?;
+    if before.csts & NVME_CSTS_CFS != 0 {
+        return Err(NvmeError::ControllerFatal);
+    }
+    if before.csts & NVME_CSTS_RDY != 0 {
+        return Ok(before);
+    }
+    if !mmio.write_u32(NVME_REG_CC, before.cc | NVME_CC_EN) {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    let mut polls = 0u32;
+    loop {
+        let csts = mmio
+            .read_u32(NVME_REG_CSTS)
+            .ok_or(NvmeError::UnreadableRegisters)?;
+        if csts & NVME_CSTS_CFS != 0 {
+            return Err(NvmeError::ControllerFatal);
+        }
+        if csts & NVME_CSTS_RDY != 0 {
+            return read_registers(mmio);
+        }
+        if polls >= max_polls {
+            return Err(NvmeError::EnableTimeout);
+        }
+        polls = polls.saturating_add(1);
+        core::hint::spin_loop();
+    }
 }
 
 /// Parse the Identify Controller fixed fields from `buf`.
@@ -699,5 +932,235 @@ mod tests {
     fn write_nvme_line_fails_closed_on_error() {
         assert_eq!(collect(Err(NvmeError::NoController)), "NVME ok=0\n");
         assert_eq!(collect(Err(NvmeError::BadBar)), "NVME ok=0\n");
+    }
+
+    fn mcfg_table(base: u64, bus_start: u8, bus_end: u8) -> std::vec::Vec<u8> {
+        let mut t = std::vec![0u8; MCFG_HEADER_LEN + MCFG_ENTRY_LEN];
+        t[0..4].copy_from_slice(MCFG_SIGNATURE);
+        let len = t.len() as u32;
+        t[MCFG_LENGTH_OFFSET..MCFG_LENGTH_OFFSET + 4].copy_from_slice(&len.to_le_bytes());
+        let off = MCFG_HEADER_LEN;
+        t[off..off + 8].copy_from_slice(&base.to_le_bytes());
+        t[off + 10] = bus_start;
+        t[off + 11] = bus_end;
+        t
+    }
+
+    #[test]
+    fn parse_mcfg_extracts_first_window() {
+        let win = parse_mcfg(&mcfg_table(0xE000_0000, 0, 0xFF)).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+        assert_eq!(win.bus_start, 0);
+        assert_eq!(win.bus_end, 0xFF);
+        assert_eq!(win.bus_count(), 256);
+        assert_eq!(win.size_bytes(), 256 * ECAM_BUS_STRIDE);
+    }
+
+    #[test]
+    fn parse_mcfg_requires_signature_and_length() {
+        assert_eq!(parse_mcfg(&[]), Err(McfgError::TooShort));
+        let mut t = mcfg_table(0xE000_0000, 0, 0);
+        t[0] = b'X';
+        assert_eq!(parse_mcfg(&t), Err(McfgError::Missing));
+        let mut t = mcfg_table(0xE000_0000, 0, 0);
+        t[MCFG_LENGTH_OFFSET..MCFG_LENGTH_OFFSET + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(parse_mcfg(&t), Err(McfgError::TooShort));
+        let mut t = mcfg_table(0xE000_0000, 0, 0);
+        t[MCFG_LENGTH_OFFSET..MCFG_LENGTH_OFFSET + 4]
+            .copy_from_slice(&(MCFG_HEADER_LEN as u32).to_le_bytes());
+        assert_eq!(parse_mcfg(&t), Err(McfgError::NoAllocation));
+    }
+
+    #[test]
+    fn parse_mcfg_skips_invalid_entry() {
+        let mut t = std::vec![0u8; MCFG_HEADER_LEN + 2 * MCFG_ENTRY_LEN];
+        t[0..4].copy_from_slice(MCFG_SIGNATURE);
+        let len = t.len() as u32;
+        t[MCFG_LENGTH_OFFSET..MCFG_LENGTH_OFFSET + 4].copy_from_slice(&len.to_le_bytes());
+        let second = MCFG_HEADER_LEN + MCFG_ENTRY_LEN;
+        t[second..second + 8].copy_from_slice(&0xE000_0000u64.to_le_bytes());
+        t[second + 10] = 3;
+        t[second + 11] = 4;
+        let win = parse_mcfg(&t).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+        assert_eq!(win.bus_start, 3);
+        assert_eq!(win.bus_end, 4);
+    }
+
+    struct FlatPhys {
+        base: u64,
+        words: std::vec::Vec<u32>,
+    }
+
+    impl PhysRead for FlatPhys {
+        fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+            let rel = addr.checked_sub(self.base)?;
+            let idx = usize::try_from(rel / 4).ok()?;
+            self.words.get(idx).copied()
+        }
+    }
+
+    #[test]
+    fn ecam_window_reader_maps_bus_relative_addresses() {
+        let base = 0xE000_0000u64;
+        let mut words = std::vec![0u32; (1usize << 15) / 4 + 1];
+        words[(1usize << 15) / 4] = 0xDEAD_BEEF;
+        let reader = EcamWindowReader::new(
+            EcamWindow::new(base, 2, 2).unwrap(),
+            FlatPhys { base, words },
+        );
+        assert_eq!(reader.read_u32(Bdf::new(2, 1, 0), 0), Some(0xDEAD_BEEF));
+        assert_eq!(reader.read_u32(Bdf::new(1, 1, 0), 0), None);
+        assert_eq!(reader.read_u32(Bdf::new(3, 1, 0), 0), None);
+        assert_eq!(reader.read_u32(Bdf::new(2, 1, 0), 0x1000), None);
+        assert_eq!(reader.read_u32(Bdf::new(2, 1, 0), 2), None);
+    }
+
+    #[test]
+    fn ecam_window_reader_is_absent_when_phys_has_no_mapping() {
+        let base = 0xE000_0000u64;
+        let reader = EcamWindowReader::new(
+            EcamWindow::new(base, 0, 0).unwrap(),
+            FlatPhys {
+                base,
+                words: std::vec![0u32; 1],
+            },
+        );
+        assert_eq!(reader.read_u32(Bdf::new(0, 1, 0), 0), None);
+    }
+
+    #[test]
+    fn ecam_window_rejects_zero_base_and_inverted_range() {
+        assert!(EcamWindow::new(0, 0, 0).is_none());
+        assert!(EcamWindow::new(0xE000_0000, 4, 3).is_none());
+    }
+
+    struct ScriptedController {
+        cap: u64,
+        version: u32,
+        cc: core::cell::Cell<u32>,
+        csts_base: u32,
+        ready_after: u32,
+        polls: core::cell::Cell<u32>,
+        enable_started: core::cell::Cell<bool>,
+        write_cc_ok: bool,
+        fatal_after: Option<u32>,
+    }
+
+    impl ScriptedController {
+        fn new(csts_base: u32, ready_after: u32) -> Self {
+            Self {
+                cap: 0x03FF,
+                version: 0x0001_0300,
+                cc: core::cell::Cell::new(0x0046_0000),
+                csts_base,
+                ready_after,
+                polls: core::cell::Cell::new(0),
+                enable_started: core::cell::Cell::new(false),
+                write_cc_ok: true,
+                fatal_after: None,
+            }
+        }
+
+        fn csts(&self) -> u32 {
+            if self.csts_base & NVME_CSTS_CFS != 0 {
+                return self.csts_base;
+            }
+            if !self.enable_started.get() {
+                return self.csts_base;
+            }
+            let polls = self.polls.get();
+            if let Some(limit) = self.fatal_after {
+                if polls >= limit {
+                    return self.csts_base | NVME_CSTS_CFS;
+                }
+            }
+            self.polls.set(polls.saturating_add(1));
+            if polls >= self.ready_after {
+                self.csts_base | NVME_CSTS_RDY
+            } else {
+                self.csts_base
+            }
+        }
+    }
+
+    impl Mmio for ScriptedController {
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            match offset {
+                NVME_REG_VS => Some(self.version),
+                NVME_REG_CC => Some(self.cc.get()),
+                NVME_REG_CSTS => Some(self.csts()),
+                _ => None,
+            }
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            match offset {
+                NVME_REG_CAP => Some(self.cap),
+                _ => None,
+            }
+        }
+    }
+
+    impl MmioWrite for ScriptedController {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if offset != NVME_REG_CC || !self.write_cc_ok {
+                return false;
+            }
+            self.cc.set(value);
+            if value & NVME_CC_EN != 0 {
+                self.enable_started.set(true);
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn enable_controller_sets_cc_en_and_waits_for_rdy() {
+        let mut c = ScriptedController::new(0, 2);
+        let regs = enable_controller(&mut c, 16).unwrap();
+        assert_ne!(c.cc.get() & NVME_CC_EN, 0);
+        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0046_0000);
+        assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
+        assert_eq!(regs.cap, 0x03FF);
+    }
+
+    #[test]
+    fn enable_controller_returns_immediately_when_already_ready() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        let regs = enable_controller(&mut c, 0).unwrap();
+        assert_eq!(regs.csts & NVME_CSTS_RDY, NVME_CSTS_RDY);
+        assert!(!c.enable_started.get());
+    }
+
+    #[test]
+    fn enable_controller_fails_closed_on_timeout() {
+        let mut c = ScriptedController::new(0, u32::MAX);
+        assert_eq!(enable_controller(&mut c, 4), Err(NvmeError::EnableTimeout));
+    }
+
+    #[test]
+    fn enable_controller_fails_closed_on_fatal_status() {
+        let mut c = ScriptedController::new(NVME_CSTS_CFS, 0);
+        assert_eq!(
+            enable_controller(&mut c, 4),
+            Err(NvmeError::ControllerFatal)
+        );
+        let mut c = ScriptedController::new(0, u32::MAX);
+        c.fatal_after = Some(2);
+        assert_eq!(
+            enable_controller(&mut c, 100),
+            Err(NvmeError::ControllerFatal)
+        );
+    }
+
+    #[test]
+    fn enable_controller_fails_closed_when_cc_is_unwritable() {
+        let mut c = ScriptedController::new(0, 0);
+        c.write_cc_ok = false;
+        assert_eq!(
+            enable_controller(&mut c, 4),
+            Err(NvmeError::UnwritableRegisters)
+        );
     }
 }
