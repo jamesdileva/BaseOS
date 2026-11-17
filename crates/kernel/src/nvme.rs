@@ -106,6 +106,10 @@ pub const NVME_CC_IOSQES_MASK: u32 = 0xF << NVME_CC_IOSQES_SHIFT;
 pub const NVME_CC_IOCQES_SHIFT: u32 = 20;
 /// Mask for [`NVME_CC_IOCQES_SHIFT`].
 pub const NVME_CC_IOCQES_MASK: u32 = 0xF << NVME_CC_IOCQES_SHIFT;
+/// Required `CC.IOSQES`: log2 of the 16-byte submission-queue entry size.
+pub const NVME_CC_IOSQES_4: u32 = 4 << NVME_CC_IOSQES_SHIFT;
+/// Required `CC.IOCQES`: log2 of the 16-byte completion-queue entry size.
+pub const NVME_CC_IOCQES_4: u32 = 4 << NVME_CC_IOCQES_SHIFT;
 /// CSTS bit 0: controller ready.
 pub const NVME_CSTS_RDY: u32 = 1 << 0;
 /// CSTS bit 1: controller fatal status.
@@ -269,10 +273,11 @@ impl<P: PhysRead> Ecam for EcamWindowReader<P> {
 /// The `sig` header, the declared table length, and the first allocation
 /// structure are bounds-checked. There is deliberately no fallback address:
 /// absent provenance is an error, not a different code path. The first
-/// allocation structure is authoritative: a malformed first entry (zero base or
-/// inverted bus range) is [`McfgError::BadWindow`], never a reason to silently
-/// fall through to a later window. [`McfgError::NoAllocation`] means the table
-/// declares no allocation structure at all.
+/// allocation structure is authoritative: a malformed first entry (zero base,
+/// inverted bus range, or a non-zero PCI segment group that this code does not
+/// address) is [`McfgError::BadWindow`], never a reason to silently fall through
+/// to a later window. [`McfgError::NoAllocation`] means the table declares no
+/// allocation structure at all.
 pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
     if table.len() < MCFG_HEADER_LEN {
         return Err(McfgError::TooShort);
@@ -294,6 +299,10 @@ pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
     }
     let e = &table[MCFG_HEADER_LEN..MCFG_HEADER_LEN + MCFG_ENTRY_LEN];
     let base = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+    let segment = u16::from_le_bytes([e[8], e[9]]);
+    if segment != 0 {
+        return Err(McfgError::BadWindow);
+    }
     let bus_start = e[10];
     let bus_end = e[11];
     EcamWindow::new(base, bus_start, bus_end).ok_or(McfgError::BadWindow)
@@ -581,40 +590,52 @@ pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
 
 /// Enable the controller: write `cc | CC.EN` and wait for `CSTS.RDY`.
 ///
-/// `cc` is the controller configuration the caller has already prepared,
-/// including the admin submission/completion queue entry sizes
-/// (`CC.IOSQES`/`CC.IOCQES`). Those fields are required: a zero value is
-/// [`NvmeError::QueueNotConfigured`], so the controller can never be enabled
-/// with an unconfigured queue. The admin queue registers (`AQA`/`ASQ`/`ACQ`)
-/// must be programmed before this call because they are writable only while
-/// `CC.EN` is clear; enabling is the last step of bring-up.
+/// `cc` is the controller configuration the caller has already prepared. The
+/// admin queue entry sizes (`CC.IOSQES`/`CC.IOCQES`) are required to be exactly
+/// the 16-byte-entry encoding ([`NVME_CC_IOSQES_4`]/[`NVME_CC_IOCQES_4`]); any
+/// other value is [`NvmeError::QueueNotConfigured`], so the controller can never
+/// be enabled with an unconfigured or spec-invalid queue. The admin queue
+/// registers (`AQA`/`ASQ`/`ACQ`) must be programmed before this call because
+/// they are writable only while `CC.EN` is clear; enabling is the last step of
+/// bring-up.
 ///
 /// Fails closed: a `CSTS.CFS` before or during the wait is
 /// [`NvmeError::ControllerFatal`], an unwritable `CC` is
 /// [`NvmeError::UnwritableRegisters`], and a `CSTS.RDY` that never asserts
 /// within `max_polls` reads is [`NvmeError::EnableTimeout`]. A controller that
 /// is already enabled (`CC.EN`) and ready (`CSTS.RDY`) is returned without a
-/// write; a stale `RDY` with `CC.EN` clear is not trusted and the controller
-/// is enabled normally. The returned registers are the post-enable values
-/// (`csts` carries `RDY`).
+/// write; a stale `RDY` with `CC.EN` clear is not trusted and the controller is
+/// enabled normally. When `CC.EN` is already set but `CSTS.RDY` is not, the
+/// controller is mid-enable: `CC` MUST NOT be rewritten (the spec forbids
+/// modifying `CC` while `CC.EN=1`), so this only polls `CSTS.RDY`. The returned
+/// registers are the post-enable values (`csts` carries `RDY`).
 pub fn enable_controller<M: Mmio + MmioWrite>(
     mmio: &mut M,
     cc: u32,
     max_polls: u32,
 ) -> Result<NvmeRegisters, NvmeError> {
-    if cc & NVME_CC_IOSQES_MASK == 0 || cc & NVME_CC_IOCQES_MASK == 0 {
+    if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_4 || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
+    {
         return Err(NvmeError::QueueNotConfigured);
     }
     let before = read_registers(mmio)?;
     if before.csts & NVME_CSTS_CFS != 0 {
         return Err(NvmeError::ControllerFatal);
     }
-    if before.cc & NVME_CC_EN != 0 && before.csts & NVME_CSTS_RDY != 0 {
-        return Ok(before);
+    if before.cc & NVME_CC_EN != 0 {
+        if before.csts & NVME_CSTS_RDY != 0 {
+            return Ok(before);
+        }
+        return wait_ready(mmio, max_polls);
     }
     if !mmio.write_u32(NVME_REG_CC, (cc & !NVME_CC_EN) | NVME_CC_EN) {
         return Err(NvmeError::UnwritableRegisters);
     }
+    wait_ready(mmio, max_polls)
+}
+
+/// Poll `CSTS` until `RDY` asserts, `CFS` is seen, or `max_polls` is exhausted.
+fn wait_ready<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, NvmeError> {
     let mut polls = 0u32;
     loop {
         let csts = mmio
@@ -776,7 +797,7 @@ mod tests {
     }
 
     fn good_regs() -> RegisterShim {
-        RegisterShim::new(0x03FF, 0x0001_0300, 0x0046_0000, 0x1)
+        RegisterShim::new(0x03FF, 0x0001_0300, 0x0044_0000, 0x1)
     }
 
     fn good_identify() -> [u8; 4096] {
@@ -859,7 +880,7 @@ mod tests {
         let regs = read_registers(&good_regs()).unwrap();
         assert_eq!(regs.mqes(), 1023);
         assert_eq!(regs.version, 0x0001_0300);
-        assert_eq!(regs.cc, 0x0046_0000);
+        assert_eq!(regs.cc, 0x0044_0000);
         assert_eq!(regs.csts, 0x1);
     }
 
@@ -951,7 +972,7 @@ mod tests {
         let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
         assert_eq!(
             collect(Ok(found)),
-            "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 \
+            "NVME ok=1 bdf=24 vs=0x10300 cc=0x440000 csts=0x1 vid=0x1b36 \
              ssvid=0x1b36 mqes=1023 mdts=5 \
              sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ\n"
         );
@@ -1031,6 +1052,13 @@ mod tests {
         assert_eq!(win.bus_end, 0xFF);
     }
 
+    #[test]
+    fn parse_mcfg_rejects_nonzero_segment_group() {
+        let mut t = mcfg_table(0xE000_0000, 0, 0xFF);
+        t[MCFG_HEADER_LEN + 8..MCFG_HEADER_LEN + 10].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse_mcfg(&t), Err(McfgError::BadWindow));
+    }
+
     struct FlatPhys {
         base: u64,
         words: std::vec::Vec<u32>,
@@ -1087,6 +1115,7 @@ mod tests {
         ready_after: u32,
         polls: core::cell::Cell<u32>,
         enable_started: core::cell::Cell<bool>,
+        cc_writes: core::cell::Cell<u32>,
         write_cc_ok: bool,
         fatal_after: Option<u32>,
     }
@@ -1096,11 +1125,12 @@ mod tests {
             Self {
                 cap: 0x03FF,
                 version: 0x0001_0300,
-                cc: core::cell::Cell::new(0x0046_0000),
+                cc: core::cell::Cell::new(0x0044_0000),
                 csts_base,
                 ready_after,
                 polls: core::cell::Cell::new(0),
                 enable_started: core::cell::Cell::new(false),
+                cc_writes: core::cell::Cell::new(0),
                 write_cc_ok: true,
                 fatal_after: None,
             }
@@ -1152,6 +1182,7 @@ mod tests {
                 return false;
             }
             self.cc.set(value);
+            self.cc_writes.set(self.cc_writes.get().saturating_add(1));
             if value & NVME_CC_EN != 0 {
                 self.enable_started.set(true);
             }
@@ -1162,9 +1193,9 @@ mod tests {
     #[test]
     fn enable_controller_sets_cc_en_and_waits_for_rdy() {
         let mut c = ScriptedController::new(0, 2);
-        let regs = enable_controller(&mut c, 0x0046_0000, 16).unwrap();
+        let regs = enable_controller(&mut c, 0x0044_0000, 16).unwrap();
         assert_ne!(c.cc.get() & NVME_CC_EN, 0);
-        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0046_0000);
+        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0044_0000);
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
         assert_eq!(regs.cap, 0x03FF);
     }
@@ -1172,8 +1203,8 @@ mod tests {
     #[test]
     fn enable_controller_returns_immediately_when_already_enabled_and_ready() {
         let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
-        c.cc.set(0x0046_0000 | NVME_CC_EN);
-        let regs = enable_controller(&mut c, 0x0046_0000, 0).unwrap();
+        c.cc.set(0x0044_0000 | NVME_CC_EN);
+        let regs = enable_controller(&mut c, 0x0044_0000, 0).unwrap();
         assert_eq!(regs.csts & NVME_CSTS_RDY, NVME_CSTS_RDY);
         assert!(!c.enable_started.get());
     }
@@ -1182,7 +1213,7 @@ mod tests {
     fn enable_controller_re_enables_when_rdy_set_but_en_clear() {
         let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
         assert_eq!(c.cc.get() & NVME_CC_EN, 0);
-        let regs = enable_controller(&mut c, 0x0046_0000, 0).unwrap();
+        let regs = enable_controller(&mut c, 0x0044_0000, 0).unwrap();
         assert_ne!(c.cc.get() & NVME_CC_EN, 0);
         assert!(c.enable_started.get());
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
@@ -1200,13 +1231,33 @@ mod tests {
             enable_controller(&mut c, NVME_CC_IOSQES_MASK, 4),
             Err(NvmeError::QueueNotConfigured)
         );
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(
+            enable_controller(&mut c, 0x0046_0000, 4),
+            Err(NvmeError::QueueNotConfigured)
+        );
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(
+            enable_controller(&mut c, 0x0044_0000 & !NVME_CC_IOCQES_MASK, 4),
+            Err(NvmeError::QueueNotConfigured)
+        );
+    }
+
+    #[test]
+    fn enable_controller_does_not_rewrite_cc_while_en_is_set() {
+        let mut c = ScriptedController::new(0, 1);
+        c.cc.set(0x0044_0000 | NVME_CC_EN);
+        c.enable_started.set(true);
+        let regs = enable_controller(&mut c, 0x0044_0000, 16).unwrap();
+        assert_eq!(c.cc_writes.get(), 0);
+        assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
     }
 
     #[test]
     fn enable_controller_fails_closed_on_timeout() {
         let mut c = ScriptedController::new(0, u32::MAX);
         assert_eq!(
-            enable_controller(&mut c, 0x0046_0000, 4),
+            enable_controller(&mut c, 0x0044_0000, 4),
             Err(NvmeError::EnableTimeout)
         );
     }
@@ -1215,13 +1266,13 @@ mod tests {
     fn enable_controller_fails_closed_on_fatal_status() {
         let mut c = ScriptedController::new(NVME_CSTS_CFS, 0);
         assert_eq!(
-            enable_controller(&mut c, 0x0046_0000, 4),
+            enable_controller(&mut c, 0x0044_0000, 4),
             Err(NvmeError::ControllerFatal)
         );
         let mut c = ScriptedController::new(0, u32::MAX);
         c.fatal_after = Some(2);
         assert_eq!(
-            enable_controller(&mut c, 0x0046_0000, 100),
+            enable_controller(&mut c, 0x0044_0000, 100),
             Err(NvmeError::ControllerFatal)
         );
     }
@@ -1231,7 +1282,7 @@ mod tests {
         let mut c = ScriptedController::new(0, 0);
         c.write_cc_ok = false;
         assert_eq!(
-            enable_controller(&mut c, 0x0046_0000, 4),
+            enable_controller(&mut c, 0x0044_0000, 4),
             Err(NvmeError::UnwritableRegisters)
         );
     }
