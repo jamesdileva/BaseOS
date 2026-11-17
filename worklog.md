@@ -7931,24 +7931,35 @@ Format per entry (per `implementation-guide.md` §31):
   parse identify from a hand-built buffer without the trait boundary (rejected:
   host tests would not exercise the same enumeration path the guest uses).
 - **Failure model (fail-closed, never panics):** no `0x0108` function ->
-  `NoController`; unreadable config dword -> `EcamUnreadable`; zero or I/O-space
-  BAR0 -> `BadBar`; missing CAP/VS/CC/CSTS -> `UnreadableRegisters`; identify
-  buffer shorter than 78 bytes -> `IdentifyTooShort`; non-printable SN/MN ->
-  `IdentifyMalformed`. `ok=1` means the registers were readable, not that the
-  controller is enabled; `CSTS.RDY` is reported, not required.
-- **Gate:** `NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5
-  sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`; the
-  `NVME` pattern pins every parsed field, and 11 negative mutations (ok=0,
-  wrong bdf/vid/ssvid/mqes/mdts, short SN/MN, ok=10, newline-split) must fail.
-- **Expected:** kernel lib 356 passed / 0 failed / 1 ignored (18 new tests);
-  gates 201/201; fmt/clippy/UEFI clean; QEMU boot emits the exact `NVME` line.
-- **Measured (2026-11-15, Win11):** `cargo test -p baseos-kernel --lib` =
-  356 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `NoController`; an unreadable vendor/class dword on a sparse bus is treated as
+  "no function here" and scanning continues (not an error); a matching function's
+  unreadable BAR0/BAR0-high dword -> `EcamUnreadable`; zero, I/O-space, or
+  reserved-type BAR0 -> `BadBar`; missing CAP/VS/CC/CSTS -> `UnreadableRegisters`;
+  identify buffer shorter than 78 bytes -> `IdentifyTooShort`; non-printable
+  SN/MN -> `IdentifyMalformed`. `ok=1` means the registers were readable, not that
+  the controller is enabled; `CSTS.RDY` is read and emitted, not required.
+- **Gate:** `NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36
+  ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901
+  mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`; the `NVME` pattern pins every
+  parsed/register field, and 14 negative mutations (ok=0, wrong
+  bdf/vs/cc/csts/vid/ssvid/mqes/mdts, short SN/MN, ok=10, missing vs,
+  newline-split) must fail.
+- **Expected:** kernel lib 357 passed / 0 failed / 1 ignored (19 new tests);
+  gates 205/205; fmt/clippy/UEFI clean; QEMU boot emits the exact `NVME` line.
+- **Measured (2026-11-16, Win11):** `cargo test -p baseos-kernel --lib` =
+  357 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
   `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
   `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
-  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (201/201)`;
+  clean; `test-boot-uefi-gates.ps1` `GATE TEST PASS (205/205)`;
   `boot-uefi.ps1` `UEFI BOOT PASS` with the exact `NVME ok=1 bdf=24 ...` line.
 - **Final:** slice 1 discovery is host- and guest-proven against a fake shim.
   Slice 2 owns the real ECAM window, queue setup, and the admin Identify. The
   S12 `BLOCK-THRU ok = rate > 0` option (a) decision stays open until a real
   device measurement exists.
+- **Review fix (REVIEW #1051, 2026-11-16):** F1 made truthful/load-bearing —
+  `write_nvme_line` now emits `vs`/`cc`/`csts`, so a wrong-but-readable register
+  is caught by the gate (3 new mutations + 1 new host test); F2 module failure
+  model now matches `find_nvme` (unreadable vendor/class = absent, only BAR0
+  dwords = `EcamUnreadable`); F3 reserved BAR type `0b01` now fails closed with
+  `BadBar` (1 new host test). Re-verified: kernel 357/0/1, gates 205/205,
+  fmt + host/UEFI clippy clean, QEMU `UEFI BOOT PASS`.

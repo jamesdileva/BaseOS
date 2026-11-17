@@ -9,16 +9,20 @@
 //!
 //! Failure model (fail-closed, never panics):
 //! - no function whose class code is `0x0108` -> [`NvmeError::NoController`].
-//! - a missing/unreadable ECAM dword -> [`NvmeError::EcamUnreadable`].
-//! - a zero BAR or an I/O-space BAR -> [`NvmeError::BadBar`].
+//!   An unreadable vendor/class dword on a sparse bus is treated as "no
+//!   function here" (enumeration keeps scanning), not as an error.
+//! - a matching function whose BAR0 (or BAR0-high) dword is unreadable ->
+//!   [`NvmeError::EcamUnreadable`].
+//! - a zero BAR, an I/O-space BAR, or a reserved BAR type -> [`NvmeError::BadBar`].
 //! - a missing controller register -> [`NvmeError::UnreadableRegisters`].
 //! - an Identify Controller buffer shorter than the fixed fields
 //!   (`78` bytes) -> [`NvmeError::IdentifyTooShort`].
 //! - non-printable ASCII in SN/MN -> [`NvmeError::IdentifyMalformed`].
 //!
 //! "Discovery" means registers are readable; it is not a claim that the
-//! controller is enabled or that I/O works. `CSTS.RDY` is reported, not
-//! required, because slice 2 owns enable/disable sequencing.
+//! controller is enabled or that I/O works. `CSTS.RDY` is read and emitted
+//! (`csts=0x..`) but not required, because slice 2 owns enable/disable
+//! sequencing.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -339,8 +343,10 @@ fn read_function<E: Ecam>(ecam: &E, bdf: Bdf) -> Result<NvmeFunction, NvmeError>
                 .ok_or(NvmeError::EcamUnreadable)?,
         );
         (high << 32) | (bar0_low & !PCI_BAR_FLAG_MASK)
-    } else {
+    } else if bar0_low & PCI_BAR_TYPE_MASK == 0 {
         bar0_low & !PCI_BAR_FLAG_MASK
+    } else {
+        return Err(NvmeError::BadBar);
     };
     if bar0 == 0 {
         return Err(NvmeError::BadBar);
@@ -428,10 +434,10 @@ fn ascii_field(field: &[u8]) -> bool {
 /// Emit `NVME ok=<0|1> ...` for a discovery attempt (S13 slice1 guest proof).
 ///
 /// On success the line carries every parsed field so a gate can pin them:
-/// `NVME ok=1 bdf=<raw> vid=0x<..> ssvid=0x<..> mqes=<n> mdts=<n>
-/// sn=<ascii> mn=<ascii>`. On any fail-closed error it emits `NVME ok=0`
-/// (the specific error is available to the caller, not printed, so the line
-/// stays a stable gate shape).
+/// `NVME ok=1 bdf=<raw> vs=0x<..> cc=0x<..> csts=0x<..> vid=0x<..>
+/// ssvid=0x<..> mqes=<n> mdts=<n> sn=<ascii> mn=<ascii>`. On any fail-closed
+/// error it emits `NVME ok=0` (the specific error is available to the caller,
+/// not printed, so the line stays a stable gate shape).
 pub fn write_nvme_line<E>(
     result: Result<NvmeDiscovery, NvmeError>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
@@ -441,6 +447,12 @@ pub fn write_nvme_line<E>(
     };
     write_str(emit, "NVME ok=1 bdf=")?;
     write_u64_dec(emit, u64::from(discovery.function.bdf.raw()))?;
+    write_str(emit, " vs=")?;
+    write_u64_hex(emit, u64::from(discovery.registers.version))?;
+    write_str(emit, " cc=")?;
+    write_u64_hex(emit, u64::from(discovery.registers.cc))?;
+    write_str(emit, " csts=")?;
+    write_u64_hex(emit, u64::from(discovery.registers.csts))?;
     write_str(emit, " vid=")?;
     write_u64_hex(emit, u64::from(discovery.identify.vid))?;
     write_str(emit, " ssvid=")?;
@@ -563,6 +575,14 @@ mod tests {
     }
 
     #[test]
+    fn find_nvme_rejects_reserved_bar_type() {
+        let mut config = *good_ecam().config();
+        config[PCI_BAR0_OFFSET as usize / 4] = 0xFE00_0002;
+        let ecam = ConfigShim::new(TEST_BDF, config);
+        assert_eq!(find_nvme(&ecam), Err(NvmeError::BadBar));
+    }
+
+    #[test]
     fn find_nvme_requires_high_dword_for_64bit_bar() {
         let mut config = [0u32; 5];
         config[0] = 0x0010_1B36;
@@ -669,7 +689,8 @@ mod tests {
         let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
         assert_eq!(
             collect(Ok(found)),
-            "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 \
+            "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 \
+             ssvid=0x1b36 mqes=1023 mdts=5 \
              sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ\n"
         );
     }

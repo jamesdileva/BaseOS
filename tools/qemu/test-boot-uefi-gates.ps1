@@ -275,12 +275,13 @@ if (($blt -notlike '*BLOCK-THRU ok=1 *') -or (-not $blt.Contains('n=16[ \t]bytes
   exit 1
 }
 # S13 slice1 (board #75) host-first NVMe discovery. Every parsed field is
-# pinned: literal space after `ok=1` (boundary), mid-line `[ \t]` pins (a `\s`
-# there would match `\n` and false-pass a split pair), and a line-terminal
-# `(\s|$)` so ok=0 / wrong bdf/vid/ssvid/mqes/mdts/SN/MN / newline-split
-# pairs all fail.
-if (($nv -notlike '*NVME ok=1 *') -or (-not $nv.Contains('bdf=24[ \t]vid=0x1b36')) -or (-not $nv.Contains('mqes=1023[ \t]mdts=5')) -or (-not $nv.Contains('sn=BASEOFAKE12345678901[ \t]mn=')) -or ($nv -notlike '*(\s|$)*')) {
-  Write-Output "GATE TEST FAIL (NVME pattern missing ok=1/bdf/vid/mqes/mdts/sn/mn tightening: $nv)"
+# pinned, including the register reads (`vs`/`cc`/`csts`) so a wrong read that
+# still returns a discovery is caught (REVIEW #1051 F1): literal space after
+# `ok=1` (boundary), mid-line `[ \t]` pins (a `\s` there would match `\n` and
+# false-pass a split pair), and a line-terminal `(\s|$)` so ok=0 / wrong
+# bdf/vs/cc/csts/vid/ssvid/mqes/mdts/SN/MN / newline-split pairs all fail.
+if (($nv -notlike '*NVME ok=1 *') -or (-not $nv.Contains('bdf=24[ \t]vs=0x10300[ \t]cc=0x460000[ \t]csts=0x1[ \t]vid=0x1b36')) -or (-not $nv.Contains('mqes=1023[ \t]mdts=5')) -or (-not $nv.Contains('sn=BASEOFAKE12345678901[ \t]mn=')) -or ($nv -notlike '*(\s|$)*')) {
+  Write-Output "GATE TEST FAIL (NVME pattern missing ok=1/bdf/vs/cc/csts/vid/mqes/mdts/sn/mn tightening: $nv)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -479,17 +480,21 @@ $cases = @(
   @("BT-noticks", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 rate=6`n", $false, "missing ticks fails"),
   @("BT-ten", $blt, "BLOCK-THRU ok=10 n=16 bytes=8192 ticks=1234 rate=6`n", $false, "ok=10 fails"),
   @("BT-split", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192`n ticks=1234 rate=6`n", $false, "newline-split fails"),
-  @("NV-good", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $true, "ok=1 full discovery line passes"),
+  @("NV-good", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $true, "ok=1 full discovery line passes"),
   @("NV-ok0", $nv, "NVME ok=0`n", $false, "ok=0 fails fail-closed"),
-  @("NV-bdf23", $nv, "NVME ok=1 bdf=23 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong bdf fails"),
-  @("NV-vid", $nv, "NVME ok=1 bdf=24 vid=0x1b37 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong vendor id fails"),
-  @("NV-ssvid", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b37 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong subsystem vendor id fails"),
-  @("NV-mqes", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1024 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong MQES fails"),
-  @("NV-mdts", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=6 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong MDTS fails"),
-  @("NV-sn", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE1234567890 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "short serial fails"),
-  @("NV-mn", $nv, "NVME ok=1 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XY`n", $false, "short model fails"),
-  @("NV-ten", $nv, "NVME ok=10 bdf=24 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "ok=10 fails"),
-  @("NV-split", $nv, "NVME ok=1 bdf=24 vid=0x1b36`n ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "newline-split fails"),
+  @("NV-bdf23", $nv, "NVME ok=1 bdf=23 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong bdf fails"),
+  @("NV-vs", $nv, "NVME ok=1 bdf=24 vs=0x10301 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong version fails"),
+  @("NV-cc", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460001 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong CC fails"),
+  @("NV-csts0", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x0 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong CSTS fails"),
+  @("NV-vid", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b37 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong vendor id fails"),
+  @("NV-ssvid", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b37 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong subsystem vendor id fails"),
+  @("NV-mqes", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1024 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong MQES fails"),
+  @("NV-mdts", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=6 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong MDTS fails"),
+  @("NV-sn", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE1234567890 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "short serial fails"),
+  @("NV-mn", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XY`n", $false, "short model fails"),
+  @("NV-ten", $nv, "NVME ok=10 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "ok=10 fails"),
+  @("NV-novs", $nv, "NVME ok=1 bdf=24 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "missing vs fails"),
+  @("NV-split", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000`n csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),
