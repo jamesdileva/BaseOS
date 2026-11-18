@@ -515,6 +515,8 @@ pub enum NvmeError {
     ControllerEnabled,
     /// A queue base address is zero or not 4 KiB aligned.
     BadQueueAddress,
+    /// An ASQ/ACQ backing frame is shorter than the programmed geometry.
+    QueueFrameTooSmall,
     /// A doorbell tail index is outside `0..depth`.
     BadDoorbell,
     /// A completion queue entry was shorter than [`NVME_CQE_LEN`].
@@ -552,6 +554,57 @@ impl NvmeRegisters {
     pub const fn mqes(&self) -> u16 {
         (self.cap & NVME_CAP_MQES_MASK) as u16
     }
+}
+
+/// The two `CAP` fields admin bring-up needs, decoded from a single read.
+///
+/// `CAP.MQES` (queue depth) and `CAP.DSTRD` (doorbell stride) must come from the
+/// same `CAP` value: reading `CAP` twice lets a live controller that changes
+/// between reads produce a depth and a stride that disagree. [`read_controller_cap`]
+/// performs exactly one `CAP` read and returns this, so a caller cannot create
+/// that divergence (REVIEW #1086).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerCapabilities {
+    /// Max queue entries supported, zero-based (`CAP.MQES`).
+    pub mqes: u16,
+    /// Doorbell stride in bytes (`4 << CAP.DSTRD`).
+    pub doorbell_stride: u32,
+}
+
+impl ControllerCapabilities {
+    /// Decode the admin bring-up fields from one `CAP` value.
+    #[must_use]
+    pub const fn from_cap(cap: u64) -> Self {
+        Self {
+            mqes: (cap & NVME_CAP_MQES_MASK) as u16,
+            doorbell_stride: 4u32 << ((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT),
+        }
+    }
+
+    /// Offset of the admin submission-queue tail doorbell (`SQ0TDBL`).
+    #[must_use]
+    pub const fn admin_sq_tail_doorbell(&self) -> u32 {
+        NVME_SQ0_TAIL_DOORBELL
+    }
+
+    /// Offset of the admin completion-queue head doorbell (`CQ0HDBL`).
+    #[must_use]
+    pub const fn admin_cq_head_doorbell(&self) -> u32 {
+        NVME_SQ0_TAIL_DOORBELL + self.doorbell_stride
+    }
+}
+
+/// Read `CAP` exactly once and decode the admin bring-up fields.
+///
+/// This is the single-read helper live bring-up must use: it returns both
+/// `MQES` and the doorbell stride so the caller never issues a second `CAP`
+/// read that could observe a different value and diverge (REVIEW #1086). A
+/// missing `CAP` is [`NvmeError::UnreadableRegisters`].
+pub fn read_controller_cap<M: Mmio>(mmio: &M) -> Result<ControllerCapabilities, NvmeError> {
+    let cap = mmio
+        .read_u64(NVME_REG_CAP)
+        .ok_or(NvmeError::UnreadableRegisters)?;
+    Ok(ControllerCapabilities::from_cap(cap))
 }
 
 /// Identify Controller fixed fields used by discovery.
@@ -898,8 +951,7 @@ fn wait_disabled<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, Nvm
 /// tail is first, and the admin completion-queue head is one stride later.
 #[must_use]
 pub fn cq0_head_doorbell(cap: u64) -> u32 {
-    let stride = 4u32 << ((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT);
-    NVME_SQ0_TAIL_DOORBELL + stride
+    ControllerCapabilities::from_cap(cap).admin_cq_head_doorbell()
 }
 
 /// Program the admin queue registers (`AQA`, `ASQ`, `ACQ`) while `CC.EN=0`.
@@ -973,6 +1025,41 @@ pub fn bring_up_admin<M: Mmio + MmioWrite>(
     disable_controller(mmio, max_polls)?;
     program_admin_queues(mmio, geometry, asq_phys, acq_phys)?;
     enable_controller(mmio, geometry.cc, max_polls)
+}
+
+/// Zero the full ASQ and ACQ backing frames before they are programmed.
+///
+/// [`crate::frame_alloc`]'s `alloc` hands out a base address and does *not*
+/// zero it, so a recycled frame can contain stale bytes that the controller
+/// would later read as a valid submission/completion entry. This helper zeroes
+/// each entire slice with volatile stores (defeating any dead-store
+/// elimination) and follows them with a seq-cst compiler fence, so the zeroed
+/// bytes are observable before the first doorbell. It is a hard requirement
+/// that the slices cover at least the geometry's `sq_bytes`/`cq_bytes`; a
+/// short slice is [`NvmeError::QueueFrameTooSmall`] and nothing is written.
+///
+/// The whole slice is zeroed, not only the bytes the geometry currently needs:
+/// the frame is the controller-visible unit, and leaving tail bytes stale would
+/// re-expose them on a later larger geometry.
+pub fn zero_admin_queue_frames(
+    asq: &mut [u8],
+    acq: &mut [u8],
+    geometry: &AdminQueueGeometry,
+) -> Result<(), NvmeError> {
+    if asq.len() < geometry.sq_bytes || acq.len() < geometry.cq_bytes {
+        return Err(NvmeError::QueueFrameTooSmall);
+    }
+    for byte in asq.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive `&mut u8`; volatile
+        // keeps the zeroing observable to the controller's DMA view.
+        unsafe { core::ptr::write_volatile(byte, 0u8) };
+    }
+    for byte in acq.iter_mut() {
+        // SAFETY: as above for the completion queue frame.
+        unsafe { core::ptr::write_volatile(byte, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// Ring the admin submission-queue tail doorbell with `tail`.
@@ -2302,6 +2389,109 @@ mod tests {
                 (NVME_REG_ACQ + 4, 0),
                 (NVME_REG_CC, geometry.cc | NVME_CC_EN),
             ]
+        );
+    }
+
+    /// MMIO shim that counts `CAP` reads so the single-read contract is pinned.
+    struct CapCounter {
+        cap: u64,
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl CapCounter {
+        fn new(cap: u64) -> Self {
+            Self {
+                cap,
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Mmio for CapCounter {
+        fn read_u32(&self, _offset: u32) -> Option<u32> {
+            None
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            if offset == NVME_REG_CAP {
+                self.reads.set(self.reads.get() + 1);
+                Some(self.cap)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn read_controller_cap_reads_cap_once_and_derives_stride() {
+        let cap = 0x03FF | (2u64 << NVME_CAP_DSTRD_SHIFT);
+        let mmio = CapCounter::new(cap);
+        let caps = read_controller_cap(&mmio).unwrap();
+        assert_eq!(mmio.reads.get(), 1, "CAP must be read exactly once");
+        assert_eq!(caps.mqes, 0x03FF);
+        assert_eq!(caps.doorbell_stride, 4 << 2);
+        assert_eq!(caps.admin_sq_tail_doorbell(), NVME_SQ0_TAIL_DOORBELL);
+        assert_eq!(
+            caps.admin_cq_head_doorbell(),
+            NVME_SQ0_TAIL_DOORBELL + (4 << 2)
+        );
+        assert_eq!(caps.admin_cq_head_doorbell(), cq0_head_doorbell(cap));
+    }
+
+    #[test]
+    fn read_controller_cap_fails_closed_when_cap_unreadable() {
+        struct NoCap;
+        impl Mmio for NoCap {
+            fn read_u32(&self, _offset: u32) -> Option<u32> {
+                None
+            }
+            fn read_u64(&self, _offset: u32) -> Option<u64> {
+                None
+            }
+        }
+        assert_eq!(
+            read_controller_cap(&NoCap),
+            Err(NvmeError::UnreadableRegisters)
+        );
+    }
+
+    #[test]
+    fn zero_admin_queue_frames_zeroes_full_recycled_frames() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        assert_eq!(geometry.sq_bytes, 16 * NVME_SQE_LEN);
+        assert_eq!(geometry.cq_bytes, 16 * NVME_CQE_LEN);
+
+        // Frames as `FrameAllocator::alloc` leaves them on recycle: stale bytes.
+        let mut asq = std::vec![0xA5u8; 4096];
+        let mut acq = std::vec![0x5Au8; 4096];
+        zero_admin_queue_frames(&mut asq, &mut acq, &geometry).unwrap();
+
+        assert!(asq.iter().all(|&b| b == 0));
+        assert!(acq.iter().all(|&b| b == 0));
+        // The whole frame is cleared, not just the geometry's current bytes.
+        assert!(asq[geometry.sq_bytes..].iter().all(|&b| b == 0));
+        assert!(acq[geometry.cq_bytes..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn zero_admin_queue_frames_refuses_short_frame_without_writing() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+
+        let mut asq = std::vec![0xA5u8; geometry.sq_bytes - 1];
+        let mut acq = std::vec![0x5Au8; 4096];
+        assert_eq!(
+            zero_admin_queue_frames(&mut asq, &mut acq, &geometry),
+            Err(NvmeError::QueueFrameTooSmall)
+        );
+        assert!(
+            asq.iter().all(|&b| b == 0xA5),
+            "short ASQ must be untouched"
+        );
+        assert!(
+            acq.iter().all(|&b| b == 0x5A),
+            "a refusal must not touch the ACQ"
         );
     }
 
