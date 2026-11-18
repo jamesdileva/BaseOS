@@ -8269,3 +8269,52 @@ Format per entry (per `implementation-guide.md` §31):
   -p baseos-kernel -- -D warnings` clean.
 - **Final:** all three queue registers' fail-closed arms are pinned. #76 live
   half next.
+
+## S13 slice2d backfill: single-read CAP geometry + admin-frame zeroing (#1086) (2026-11-17)
+
+- **Decision (as landed @3ba6524, entry added retroactively):** add
+  `read_controller_cap` (one `CAP` read -> `ControllerCapabilities{mqes,
+  doorbell_stride}`) and `zero_admin_queue_frames` (volatile-zero the full ASQ
+  and ACQ frames, seq-cst fence, `QueueFrameTooSmall` refuses without writing).
+- **Why:** two independent `CAP` reads could yield a depth and a stride from
+  different values on a live controller; recycled allocator frames are not
+  zeroed and could be read as valid entries.
+- **Measured @3ba6524:** nvme 68/0; full kernel 406/0/1 ignored; fmt + clippy
+  clean.
+
+## S13 slice2e: enforce the single-CAP-read contract in the API (REVIEW #1088) (2026-11-17)
+
+- **Decision:** make single-read a type guarantee, not advice. Remove `cap`
+  from `NvmeRegisters` (now `VS`/`CC`/`CSTS` only) and delete the
+  `NvmeRegisters::mqes` helper; `read_registers` no longer reads `CAP` at all.
+  Delete the free `cq0_head_doorbell(cap: u64)` (the only raw-`CAP` doorbell
+  entry point); use `ControllerCapabilities::from_cap(..).admin_cq_head_doorbell`.
+  `parse_identify_controller` now takes the decoded `mqes: u16`, not a raw
+  `cap`. `discover` reads `CAP` exactly once via `read_controller_cap` and
+  feeds `caps.mqes` to the parser.
+- **Why:** REVIEW #1088 (LOW-MED): `read_registers` read `CAP` independently
+  and `cq0_head_doorbell(raw_cap)` was public, so a live caller (VS/CC/CSTS via
+  `read_registers` + geometry via `read_controller_cap`) did two `CAP` reads and
+  could reintroduce the exact divergence #1086 removed. With `CAP` gone from
+  both the status type and the parser signature, only `read_controller_cap` can
+  produce geometry.
+- **Alternatives:** document-only warning (rejected: still advisory, the bug is
+  reachable); keep `cap` and add a debug assertion (rejected: release builds and
+  a live hardware window remain exposed).
+- **Failure model:** unchanged; `read_registers` still fails closed
+  (`UnreadableRegisters`) on a missing status register and now provably issues
+  zero `CAP` reads.
+- **Tests added:** `read_registers_never_reads_cap` (CAP-counting shim observes
+  0 reads and the call fails on missing status) and
+  `discover_reads_cap_exactly_once` (CAP-counting shim through the real
+  `discover` call site pins exactly one `CAP` read and `identify.mqes` from it).
+- **Expected:** nvme 68 + 2 = 70; full kernel 406 + 2 = 408 passed / 0 failed /
+  1 ignored; fmt + clippy clean; gates not re-run (kernel-only).
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel nvme` = 70
+  passed / 0 failed; full `cargo test -p baseos-kernel` = 408 passed / 0 failed
+  / 1 ignored; `cargo fmt -p baseos-kernel -- --check` exit 0; `cargo clippy
+  -p baseos-kernel --all-targets -- -D warnings` clean.
+- **Final:** one `CAP` read is now enforced by the API and pinned through
+  `discover`. #76 live half still owed: caller-abort pin (F3), zeroing the real
+  `FrameAllocator` frames before program (pre-fill test through the call site),
+  live ECAM/BootInfo wiring, doorbell/CQ poll, real Identify, QEMU.

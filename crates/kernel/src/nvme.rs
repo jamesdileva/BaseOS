@@ -535,25 +535,21 @@ pub struct NvmeFunction {
     pub bar0: u64,
 }
 
-/// Controller registers read during discovery.
+/// Controller status/version registers read during discovery.
+///
+/// Deliberately carries **no `CAP`**: `CAP` is read only by
+/// [`read_controller_cap`], which returns both queue-depth and doorbell-stride
+/// fields from that one read. Keeping `CAP` out of this type means a caller
+/// cannot read it a second time here and diverge from the geometry fields
+/// (REVIEW #1088).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeRegisters {
-    /// CAP: controller capabilities (MQES lives in bits 15:0).
-    pub cap: u64,
     /// VS: NVM Express version.
     pub version: u32,
     /// CC: controller configuration.
     pub cc: u32,
     /// CSTS: controller status.
     pub csts: u32,
-}
-
-impl NvmeRegisters {
-    /// Max queue entries supported (zero-based, from CAP bits 15:0).
-    #[must_use]
-    pub const fn mqes(&self) -> u16 {
-        (self.cap & NVME_CAP_MQES_MASK) as u16
-    }
 }
 
 /// The two `CAP` fields admin bring-up needs, decoded from a single read.
@@ -704,12 +700,13 @@ fn read_function<E: Ecam>(ecam: &E, bdf: Bdf) -> Result<NvmeFunction, NvmeError>
     Ok(NvmeFunction { bdf, bar0 })
 }
 
-/// Read CAP/VS/CC/CSTS from the controller register window.
+/// Read `VS`/`CC`/`CSTS` from the controller register window.
+///
+/// This helper never reads `CAP`; capabilities come exclusively from
+/// [`read_controller_cap`] so live bring-up cannot observe two different `CAP`
+/// values (REVIEW #1088). Use [`read_controller_cap`] for queue geometry.
 pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
     Ok(NvmeRegisters {
-        cap: mmio
-            .read_u64(NVME_REG_CAP)
-            .ok_or(NvmeError::UnreadableRegisters)?,
         version: mmio
             .read_u32(NVME_REG_VS)
             .ok_or(NvmeError::UnreadableRegisters)?,
@@ -943,15 +940,6 @@ fn wait_disabled<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, Nvm
         polls = polls.saturating_add(1);
         core::hint::spin_loop();
     }
-}
-
-/// Offset of the admin completion-queue head doorbell (`CQ0HDBL`).
-///
-/// The doorbell region strides by `4 << CAP.DSTRD`: the admin submission-queue
-/// tail is first, and the admin completion-queue head is one stride later.
-#[must_use]
-pub fn cq0_head_doorbell(cap: u64) -> u32 {
-    ControllerCapabilities::from_cap(cap).admin_cq_head_doorbell()
 }
 
 /// Program the admin queue registers (`AQA`, `ASQ`, `ACQ`) while `CC.EN=0`.
@@ -1195,10 +1183,12 @@ impl AdminCompletionQueue {
 
 /// Parse the Identify Controller fixed fields from `buf`.
 ///
-/// `cap` supplies MQES (the register, not the identify payload, owns it).
-/// A buffer shorter than [`IDENTIFY_FIXED_LEN`] or SN/MN bytes outside
-/// printable ASCII fail closed; trailing NUL/space padding is accepted.
-pub fn parse_identify_controller(cap: u64, buf: &[u8]) -> Result<IdentifyController, NvmeError> {
+/// `mqes` is the already-decoded `CAP.MQES` (the register, not the identify
+/// payload, owns it). Taking the decoded value (rather than a raw `cap`) keeps
+/// this parser from becoming a second `CAP` consumer. A buffer shorter than
+/// [`IDENTIFY_FIXED_LEN`] or SN/MN bytes outside printable ASCII fail closed;
+/// trailing NUL/space padding is accepted.
+pub fn parse_identify_controller(mqes: u16, buf: &[u8]) -> Result<IdentifyController, NvmeError> {
     if buf.len() < IDENTIFY_FIXED_LEN {
         return Err(NvmeError::IdentifyTooShort);
     }
@@ -1214,20 +1204,26 @@ pub fn parse_identify_controller(cap: u64, buf: &[u8]) -> Result<IdentifyControl
         ssvid: u16::from_le_bytes([buf[IDENTIFY_SSVID_OFFSET], buf[IDENTIFY_SSVID_OFFSET + 1]]),
         serial,
         model,
-        mqes: (cap & NVME_CAP_MQES_MASK) as u16,
+        mqes,
         mdts: buf[IDENTIFY_MDTS_OFFSET],
     })
 }
 
-/// Full discovery: locate the controller, read registers, parse identity.
+/// Full discovery: locate the controller, read capability geometry exactly
+/// once, read status registers, parse identity.
+///
+/// `CAP` is read once by [`read_controller_cap`]; [`read_registers`] never
+/// touches it, so MQES and the doorbell stride always come from the same `CAP`
+/// value (REVIEW #1088).
 pub fn discover<E: Ecam, M: Mmio>(
     ecam: &E,
     mmio: &M,
     identify: &[u8],
 ) -> Result<NvmeDiscovery, NvmeError> {
     let function = find_nvme(ecam)?;
+    let caps = read_controller_cap(mmio)?;
     let registers = read_registers(mmio)?;
-    let identify = parse_identify_controller(registers.cap, identify)?;
+    let identify = parse_identify_controller(caps.mqes, identify)?;
     Ok(NvmeDiscovery {
         function,
         registers,
@@ -1414,16 +1410,24 @@ mod tests {
     }
 
     #[test]
-    fn read_registers_reports_cap_version_cc_csts() {
+    fn read_registers_reports_version_cc_csts() {
         let regs = read_registers(&good_regs()).unwrap();
-        assert_eq!(regs.mqes(), 1023);
         assert_eq!(regs.version, 0x0001_0300);
         assert_eq!(regs.cc, 0x0046_0000);
         assert_eq!(regs.csts, 0x1);
     }
 
     #[test]
-    fn read_registers_fails_closed_on_missing_cap() {
+    fn read_registers_never_reads_cap() {
+        // A CAP-only shim: if the status reader touched CAP it would observe a
+        // read here, and it must instead fail closed on the missing status regs.
+        let mmio = CapCounter::new(0x03FF);
+        assert_eq!(read_registers(&mmio), Err(NvmeError::UnreadableRegisters));
+        assert_eq!(mmio.reads.get(), 0, "status reader must not read CAP");
+    }
+
+    #[test]
+    fn read_registers_fails_closed_on_missing_status() {
         struct Bare;
         impl Mmio for Bare {
             fn read_u32(&self, _: u32) -> Option<u32> {
@@ -1754,7 +1758,7 @@ mod tests {
         assert_ne!(c.cc.get() & NVME_CC_EN, 0);
         assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0046_0000);
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
-        assert_eq!(regs.cap, 0x03FF);
+        assert_eq!(regs.cc & !NVME_CC_EN, 0x0046_0000);
     }
 
     #[test]
@@ -2422,6 +2426,55 @@ mod tests {
         }
     }
 
+    /// MMIO shim that serves valid `VS`/`CC`/`CSTS` while counting `CAP` reads,
+    /// so the single-read contract can be pinned through the real `discover`
+    /// call site (REVIEW #1088).
+    struct CountingController {
+        cap: u64,
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl CountingController {
+        fn new(cap: u64) -> Self {
+            Self {
+                cap,
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Mmio for CountingController {
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            match offset {
+                NVME_REG_VS => Some(0x0001_0300),
+                NVME_REG_CC => Some(0x0046_0000),
+                NVME_REG_CSTS => Some(0x1),
+                _ => None,
+            }
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            if offset == NVME_REG_CAP {
+                self.reads.set(self.reads.get() + 1);
+                Some(self.cap)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn discover_reads_cap_exactly_once() {
+        let mmio = CountingController::new(0x03FF | (2u64 << NVME_CAP_DSTRD_SHIFT));
+        let found = discover(&good_ecam(), &mmio, &good_identify()).unwrap();
+        assert_eq!(
+            mmio.reads.get(),
+            1,
+            "discover must read CAP exactly once (single-read geometry)"
+        );
+        assert_eq!(found.identify.mqes, 0x03FF);
+    }
+
     #[test]
     fn read_controller_cap_reads_cap_once_and_derives_stride() {
         let cap = 0x03FF | (2u64 << NVME_CAP_DSTRD_SHIFT);
@@ -2435,7 +2488,6 @@ mod tests {
             caps.admin_cq_head_doorbell(),
             NVME_SQ0_TAIL_DOORBELL + (4 << 2)
         );
-        assert_eq!(caps.admin_cq_head_doorbell(), cq0_head_doorbell(cap));
     }
 
     #[test]
@@ -2509,9 +2561,12 @@ mod tests {
 
     #[test]
     fn completion_head_doorbell_respects_cap_dstrd() {
-        assert_eq!(cq0_head_doorbell(0), 0x1004);
         assert_eq!(
-            cq0_head_doorbell(2u64 << NVME_CAP_DSTRD_SHIFT),
+            ControllerCapabilities::from_cap(0).admin_cq_head_doorbell(),
+            0x1004
+        );
+        assert_eq!(
+            ControllerCapabilities::from_cap(2u64 << NVME_CAP_DSTRD_SHIFT).admin_cq_head_doorbell(),
             NVME_SQ0_TAIL_DOORBELL + (4 << 2)
         );
     }
