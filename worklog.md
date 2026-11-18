@@ -8210,3 +8210,34 @@ Format per entry (per `implementation-guide.md` §31):
   frames, ring/poll, real Identify, fake-shim removal, QEMU. Fold the
   `DisableTimeout` naming and `ring_admin_sq` store->load doc/fence LOWs into
   that touch.
+
+## S13 slice2c follow-up: pin both remaining bring_up_admin fail-closed branches (REVIEW #1081 F1/F2) (2026-11-17)
+
+- **Decision:** Extend the `LiveOrderController` mock with an optional
+  `refuse: Option<u32>` register hook and add two composite tests:
+  `bring_up_admin_fails_closed_before_enable_when_queue_programming_fails`
+  (mock rejects `NVME_REG_AQA`; expect `UnwritableRegisters`, writes exactly
+  `[(CC, cc_template)]`, `CC.EN` still clear) and
+  `bring_up_admin_from_disabled_controller_skips_leading_cc_write` (start
+  `new(false)`; expect no leading `CC` write, then the identical
+  `AQA/ASQ/ACQ` -> `CC|EN` order and a ready controller).
+- **Why:** REVIEW #1081 F1: the "queue-program failure -> enable never runs"
+  guarantee was documented but unpinned (only the disable-failure branch was
+  tested). F2: the composite was only exercised from an enabled start, so the
+  already-disabled handover path (disable no-op) could silently diverge from
+  the pinned order once live wiring lands.
+- **Alternatives:** assert only the return error and skip the write log
+  (rejected: cannot distinguish "stopped before enable" from "enabled then
+  errored"); add a second bespoke mock (rejected: one hook keeps the hardware
+  model shared).
+- **Failure model:** unchanged; both new cases are fail-closed pins, no
+  production code touched.
+- **Expected:** nvme subset 61 + 2 = 63; full kernel lib 401 passed / 0 failed
+  / 1 ignored; fmt + clippy clean.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel` full lib =
+  401 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` exit 0;
+  `cargo clippy --all-targets -p baseos-kernel -- -D warnings` clean. Gates
+  not re-run: kernel-only change.
+- **Final:** both fail-closed branches of `bring_up_admin` are pinned. #76
+  live half next: the live caller must treat any `bring_up_admin` error as
+  fatal (REVIEW #1081 F3) and state that at the call site.

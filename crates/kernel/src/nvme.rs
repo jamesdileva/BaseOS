@@ -2119,6 +2119,7 @@ mod tests {
     struct LiveOrderController {
         cc: u32,
         csts: u32,
+        refuse: Option<u32>,
         writes: std::vec::Vec<(u32, u32)>,
     }
 
@@ -2129,8 +2130,15 @@ mod tests {
             Self {
                 cc: 0x0046_0000 | en,
                 csts: rdy,
+                refuse: None,
                 writes: std::vec::Vec::new(),
             }
+        }
+
+        fn refusing(offset: u32) -> Self {
+            let mut c = Self::new(true);
+            c.refuse = Some(offset);
+            c
         }
     }
 
@@ -2154,6 +2162,9 @@ mod tests {
 
     impl MmioWrite for LiveOrderController {
         fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if self.refuse == Some(offset) {
+                return false;
+            }
             if offset == NVME_REG_CC {
                 if value & NVME_CC_EN != 0 {
                     self.csts |= NVME_CSTS_RDY;
@@ -2213,6 +2224,43 @@ mod tests {
             Err(NvmeError::ControllerFatal)
         );
         assert!(c.writes.is_empty());
+    }
+
+    #[test]
+    fn bring_up_admin_fails_closed_before_enable_when_queue_programming_fails() {
+        let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+        let mut c = LiveOrderController::refusing(NVME_REG_AQA);
+
+        assert_eq!(
+            bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        assert_eq!(c.writes, std::vec![(NVME_REG_CC, cc_template)]);
+        assert_eq!(c.cc & NVME_CC_EN, 0);
+    }
+
+    #[test]
+    fn bring_up_admin_from_disabled_controller_skips_leading_cc_write() {
+        let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+        let mut c = LiveOrderController::new(false);
+
+        let after_enable = bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8).unwrap();
+        assert_ne!(after_enable.cc & NVME_CC_EN, 0);
+        assert_ne!(after_enable.csts & NVME_CSTS_RDY, 0);
+
+        assert_eq!(
+            c.writes,
+            std::vec![
+                (NVME_REG_AQA, 0x000F_000F),
+                (NVME_REG_ASQ, 0x1000),
+                (NVME_REG_ASQ + 4, 0),
+                (NVME_REG_ACQ, 0x2000),
+                (NVME_REG_ACQ + 4, 0),
+                (NVME_REG_CC, geometry.cc | NVME_CC_EN),
+            ]
+        );
     }
 
     #[test]
