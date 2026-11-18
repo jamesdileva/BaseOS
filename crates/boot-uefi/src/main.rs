@@ -60,8 +60,8 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, NvmeSource, RegisterShim,
-    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET,
+    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, RegisterShim, PCI_BAR0_OFFSET,
+    PCI_CLASS_OFFSET,
 };
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
@@ -5316,7 +5316,7 @@ fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(
 #[cfg(not(test))]
 fn probe_nvme_discovery<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
     let result = discover(&NVME_ECAM, &NVME_REGS, &NVME_IDENTIFY);
-    write_nvme_line(result, NvmeSource::Fixture, emit)
+    write_nvme_line(result, emit)
 }
 
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,

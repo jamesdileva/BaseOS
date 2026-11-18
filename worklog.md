@@ -8348,3 +8348,43 @@ Format per entry (per `implementation-guide.md` Â§31):
   `test-boot-uefi-gates.ps1` = GATE TEST PASS (207/207).
 - **Final:** `NVME ok=1` now names its source. #76 stays active until the line
   says `src=hw` with real FrameAllocator-backed admin frames and a real Identify.
+
+## S13 provider-bound provenance (REVIEW #1092) (2026-11-17)
+
+- **Decision:** move provenance out of a free argument and into the providers.
+  `Ecam` and `Mmio` now each carry `const SOURCE: NvmeSource`;
+  `discover()` derives `NvmeDiscovery.source` from them, fails closed with
+  `NvmeError::MixedSource` if the two disagree, and `write_nvme_line(result,
+  emit)` reads the token from the result. The `source:` parameter is gone.
+  `ConfigShim`/`RegisterShim` declare `Fixture`; `EcamWindowReader` declares
+  `Hardware`.
+- **Why:** REVIEW #1092 residual: a free `NvmeSource` argument was decoupled
+  from the data, so a future dev could feed the fake ECAM/register/identify
+  shims, pass `Hardware`, and just bump the gate pin — reproducing the exact
+  "green gate proves nothing" failure #76 is about. Binding the token to the
+  provider type means an accidental flip is now a change to a shim's
+  `SOURCE` (reviewable), not a one-word call-site edit. Mixing a real ECAM
+  with shim registers also fails closed instead of inventing a token.
+- **Alternatives:** keep the argument and only annotate the flip commit
+  (rejected: review-only guard, still forgeable); a separate provider trait
+  bundling ECAM+MMIO (deferred: larger surface, no extra safety today).
+- **Failure model:** `ok=0` line unchanged; the new `MixedSource` arm never
+  touches the device.
+- **Tests added:** `discover_binds_source_from_providers` (fixture providers =>
+  `source=Fixture`) and `discover_fails_closed_when_providers_disagree`
+  (hardware ECAM + fixture registers => `MixedSource`). Existing
+  `write_nvme_line_*` field/token tests kept, now driven through
+  `discovery.source`.
+- **Expected:** nvme 71 + 2 = 73; full kernel 409 + 2 = 411 / 0 failed / 1
+  ignored; fmt + clippy clean; gate-test 207/207.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel nvme` = 73
+  passed / 0 failed; full `cargo test -p baseos-kernel` = 411 passed / 0 failed
+  / 1 ignored; `cargo fmt --all -- --check` exit 0; `cargo clippy
+  -p baseos-kernel --all-targets` clean; `test-boot-uefi-gates.ps1` = GATE TEST
+  PASS (207/207). No QEMU run (kernel API + gate-regex slice; boot path still
+  passes `src=fixture`).
+- **Final:** `NVME src=` can no longer be set independently of the data that
+  produced it. #76 live half unchanged and still owed: F3 caller-abort pin,
+  real FrameAllocator admin frames zeroed via the call site, live
+  ECAM/BootInfo wiring, doorbell/CQ poll, real Identify, then flip to
+  `src=hw` (which now requires real provider types) and QEMU.

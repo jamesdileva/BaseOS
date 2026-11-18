@@ -315,6 +315,8 @@ impl<P: PhysRead> EcamWindowReader<P> {
 }
 
 impl<P: PhysRead> Ecam for EcamWindowReader<P> {
+    const SOURCE: NvmeSource = NvmeSource::Hardware;
+
     fn read_u32(&self, bdf: Bdf, offset: u16) -> Option<u32> {
         if bdf.bus < self.window.bus_start
             || bdf.bus > self.window.bus_end
@@ -385,6 +387,11 @@ pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
 /// small fake. Returning `None` means the address is outside the shim, which
 /// discovery treats as absent rather than guessing.
 pub trait Ecam {
+    /// Provenance this reader vouches for. [`discover`] derives the emitted
+    /// `src=` token from this, so provenance travels with the data instead of
+    /// being a free argument at the call site (REVIEW #1092).
+    const SOURCE: NvmeSource;
+
     /// Read the config dword at `offset` for `bdf` (`offset` is dword-aligned).
     fn read_u32(&self, bdf: Bdf, offset: u16) -> Option<u32>;
 }
@@ -393,6 +400,10 @@ pub trait Ecam {
 ///
 /// Same contract as [`Ecam`]: `None` means the offset is absent/unreadable.
 pub trait Mmio {
+    /// Provenance this reader vouches for. Must match [`Ecam::SOURCE`] or
+    /// [`discover`] fails closed with [`NvmeError::MixedSource`].
+    const SOURCE: NvmeSource;
+
     /// Read a 32-bit register at `offset` (BAR-relative).
     fn read_u32(&self, offset: u32) -> Option<u32>;
 
@@ -435,6 +446,8 @@ impl<const N: usize> ConfigShim<N> {
 }
 
 impl<const N: usize> Ecam for ConfigShim<N> {
+    const SOURCE: NvmeSource = NvmeSource::Fixture;
+
     fn read_u32(&self, bdf: Bdf, offset: u16) -> Option<u32> {
         if bdf != self.bdf || offset & 3 != 0 {
             return None;
@@ -470,6 +483,8 @@ impl RegisterShim {
 }
 
 impl Mmio for RegisterShim {
+    const SOURCE: NvmeSource = NvmeSource::Fixture;
+
     fn read_u32(&self, offset: u32) -> Option<u32> {
         match offset {
             NVME_REG_VS => Some(self.version),
@@ -524,6 +539,9 @@ pub enum NvmeError {
     /// `CSTS.RDY` never asserted (enable) or never cleared (disable) within the
     /// caller-supplied poll bound.
     EnableTimeout,
+    /// The ECAM reader and the register reader disagree about provenance, so no
+    /// honest `src=` token exists. Fails closed rather than pick one.
+    MixedSource,
 }
 
 /// PCI function located by [`find_nvme`].
@@ -637,6 +655,8 @@ impl IdentifyController {
 /// Successful discovery: the function, its registers, and its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeDiscovery {
+    /// Provenance derived from the providers that produced this result.
+    pub source: NvmeSource,
     /// Located PCI function.
     pub function: NvmeFunction,
     /// Registers read from BAR0.
@@ -1220,11 +1240,16 @@ pub fn discover<E: Ecam, M: Mmio>(
     mmio: &M,
     identify: &[u8],
 ) -> Result<NvmeDiscovery, NvmeError> {
+    if E::SOURCE != M::SOURCE {
+        return Err(NvmeError::MixedSource);
+    }
+    let source = E::SOURCE;
     let function = find_nvme(ecam)?;
     let caps = read_controller_cap(mmio)?;
     let registers = read_registers(mmio)?;
     let identify = parse_identify_controller(caps.mqes, identify)?;
     Ok(NvmeDiscovery {
+        source,
         function,
         registers,
         identify,
@@ -1277,14 +1302,13 @@ impl NvmeSource {
 /// stable gate shape).
 pub fn write_nvme_line<E>(
     result: Result<NvmeDiscovery, NvmeError>,
-    source: NvmeSource,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     let Ok(discovery) = result else {
         return write_str(emit, "NVME ok=0\n");
     };
     write_str(emit, "NVME ok=1 src=")?;
-    write_str(emit, source.token())?;
+    write_str(emit, discovery.source.token())?;
     write_str(emit, " bdf=")?;
     write_u64_dec(emit, u64::from(discovery.function.bdf.raw()))?;
     write_str(emit, " vs=")?;
@@ -1453,6 +1477,8 @@ mod tests {
     fn read_registers_fails_closed_on_missing_status() {
         struct Bare;
         impl Mmio for Bare {
+            const SOURCE: NvmeSource = NvmeSource::Fixture;
+
             fn read_u32(&self, _: u32) -> Option<u32> {
                 None
             }
@@ -1521,12 +1547,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn discover_binds_source_from_providers() {
+        let id = good_identify();
+        let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
+        assert_eq!(found.source, NvmeSource::Fixture);
+    }
+
+    #[test]
+    fn discover_fails_closed_when_providers_disagree() {
+        let base = 0xE000_0000u64;
+        let hw_ecam = EcamWindowReader::new(
+            EcamWindow::new(base, 0, 0xFF).unwrap(),
+            FlatPhys {
+                base,
+                words: std::vec![0u32; 8],
+            },
+        );
+        let id = good_identify();
+        assert_eq!(
+            discover(&hw_ecam, &good_regs(), &id),
+            Err(NvmeError::MixedSource)
+        );
+    }
+
     fn collect(
         source: NvmeSource,
         result: Result<NvmeDiscovery, NvmeError>,
     ) -> std::string::String {
+        let result = result.map(|mut found| {
+            found.source = source;
+            found
+        });
         let mut out = std::vec::Vec::new();
-        write_nvme_line::<core::convert::Infallible>(result, source, &mut |b| {
+        write_nvme_line::<core::convert::Infallible>(result, &mut |b| {
             out.push(b);
             Ok(())
         })
@@ -1758,6 +1812,8 @@ mod tests {
     }
 
     impl Mmio for ScriptedController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32(&self, offset: u32) -> Option<u32> {
             match offset {
                 NVME_REG_VS => Some(self.version),
@@ -2085,6 +2141,8 @@ mod tests {
     }
 
     impl Mmio for QueueController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32(&self, offset: u32) -> Option<u32> {
             match offset {
                 NVME_REG_CC => Some(self.cc),
@@ -2274,6 +2332,8 @@ mod tests {
     }
 
     impl Mmio for LiveOrderController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32(&self, offset: u32) -> Option<u32> {
             match offset {
                 NVME_REG_VS => Some(0x0001_0300),
@@ -2452,6 +2512,8 @@ mod tests {
     }
 
     impl Mmio for CapCounter {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32(&self, _offset: u32) -> Option<u32> {
             None
         }
@@ -2484,6 +2546,8 @@ mod tests {
     }
 
     impl Mmio for CountingController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32(&self, offset: u32) -> Option<u32> {
             match offset {
                 NVME_REG_VS => Some(0x0001_0300),
@@ -2534,6 +2598,8 @@ mod tests {
     fn read_controller_cap_fails_closed_when_cap_unreadable() {
         struct NoCap;
         impl Mmio for NoCap {
+            const SOURCE: NvmeSource = NvmeSource::Fixture;
+
             fn read_u32(&self, _offset: u32) -> Option<u32> {
                 None
             }
