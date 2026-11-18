@@ -8171,3 +8171,42 @@ Format per entry (per `implementation-guide.md` §31):
   Identify, fake-shim removal, QEMU). Also open from REVIEW #1073: the
   `ring_admin_sq` ordering doc overstates the compiler fence (x86-64 TSO +
   coherent DMA) — cheap doc/fence follow-up.
+
+## S13 slice2c: scripted disable->program->enable order test + bring_up_admin composite (REVIEW #1076, #1079) (2026-11-17)
+
+- **Decision:** Add `bring_up_admin(mmio, &geometry, asq, acq, max_polls)` —
+  disable, program `AQA`/`ASQ`/`ACQ`, enable — and make
+  `AdminQueueGeometry` own the prepared `CC` (EN forced clear) so the value
+  written on enable is exactly the geometry whose strides sized the buffers.
+  Both `CC` stores carry a seq-cst compiler fence before the first `CSTS` poll.
+  Retarget `live_bringup_disable_program_enable_orders_stages` to drive the
+  composite (pinning the exact write order and that enable uses `geometry.cc`),
+  and add `bring_up_admin_fails_closed_before_programming_when_disable_fails`
+  (starts with `CSTS.CFS`; asserts `ControllerFatal` and zero writes).
+- **Why:** REVIEW #1079 findings 1–3: the fence/disable work was uncommitted,
+  the composite had zero coverage, and the doc claimed a live caller that did
+  not exist. A hand-rolled sequence is easy to get wrong (program before
+  disable), so the composite is the single production entry point.
+- **Alternatives:** keep the test hand-driving the three primitives (rejected:
+  leaves the composite unexercised); soften only the doc and skip the test
+  (rejected: the fail-closed short-circuit is the composite's main value);
+  enable with a caller-supplied `CC` (rejected: lets queue geometry and enabled
+  configuration disagree).
+- **Failure model:** disable failure (fatal/CFS/unwritable/timeout) -> returns
+  that error before any queue write; queue-program failure -> enable never
+  runs; only a fully programmed controller is enabled. Doc now says live
+  wiring lands with #76 (no live caller yet).
+- **Expected:** nvme subset 59 + 1 retargeted + 1 new = 61; full kernel lib
+  399 passed / 0 failed / 1 ignored; fmt + clippy clean.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel --lib nvme` =
+  61 passed / 0 failed; `cargo test -p baseos-kernel --lib` = 399 passed /
+  0 failed / 1 ignored; `cargo fmt -p baseos-kernel -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. Gates
+  not re-run: no guest/boot file changed. No real-device measurement.
+- **Final:** the admin bring-up order is host-proven end-to-end through one
+  entry point and fails closed. #76 live half still owes: wire `bring_up_admin`
+  into the live path, RSDP/MCFG provenance into `BootInfo`, ECAM mapping,
+  write-through `MmioWrite`, allocator-backed identity-mapped ASQ/ACQ/PRP
+  frames, ring/poll, real Identify, fake-shim removal, QEMU. Fold the
+  `DisableTimeout` naming and `ring_admin_sq` store->load doc/fence LOWs into
+  that touch.
