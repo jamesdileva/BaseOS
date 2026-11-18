@@ -2050,6 +2050,100 @@ mod tests {
         assert!(c.writes.is_empty());
     }
 
+    /// A controller that behaves like real hardware for the enable sequence:
+    /// `CSTS.RDY` follows `CC.EN`, and the queue registers are writable only
+    /// while `CC.EN` is clear. Every write is recorded in order so the live
+    /// bring-up sequence (`disable -> program -> enable`) is observable.
+    struct LiveOrderController {
+        cc: u32,
+        csts: u32,
+        writes: std::vec::Vec<(u32, u32)>,
+    }
+
+    impl LiveOrderController {
+        fn new(enabled: bool) -> Self {
+            let en = if enabled { NVME_CC_EN } else { 0 };
+            let rdy = if enabled { NVME_CSTS_RDY } else { 0 };
+            Self {
+                cc: 0x0046_0000 | en,
+                csts: rdy,
+                writes: std::vec::Vec::new(),
+            }
+        }
+    }
+
+    impl Mmio for LiveOrderController {
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            match offset {
+                NVME_REG_VS => Some(0x0001_0300),
+                NVME_REG_CC => Some(self.cc),
+                NVME_REG_CSTS => Some(self.csts),
+                _ => None,
+            }
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            match offset {
+                NVME_REG_CAP => Some(0x03FF),
+                _ => None,
+            }
+        }
+    }
+
+    impl MmioWrite for LiveOrderController {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if offset == NVME_REG_CC {
+                if value & NVME_CC_EN != 0 {
+                    self.csts |= NVME_CSTS_RDY;
+                } else {
+                    self.csts &= !NVME_CSTS_RDY;
+                }
+                self.cc = value;
+            } else if matches!(offset, NVME_REG_AQA | NVME_REG_ASQ | NVME_REG_ACQ)
+                || offset == NVME_REG_ASQ + 4
+                || offset == NVME_REG_ACQ + 4
+            {
+                if self.cc & NVME_CC_EN != 0 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            self.writes.push((offset, value));
+            true
+        }
+    }
+
+    #[test]
+    fn live_bringup_disable_program_enable_orders_stages() {
+        let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+        let mut c = LiveOrderController::new(true);
+
+        let after_disable = disable_controller(&mut c, 8).unwrap();
+        assert_eq!(after_disable.cc & NVME_CC_EN, 0);
+        assert_eq!(after_disable.csts & NVME_CSTS_RDY, 0);
+
+        program_admin_queues(&mut c, &geometry, 0x1000, 0x2000).unwrap();
+
+        let after_enable = enable_controller(&mut c, cc_template, 8).unwrap();
+        assert_ne!(after_enable.cc & NVME_CC_EN, 0);
+        assert_ne!(after_enable.csts & NVME_CSTS_RDY, 0);
+
+        assert_eq!(
+            c.writes,
+            std::vec![
+                (NVME_REG_CC, cc_template),
+                (NVME_REG_AQA, 0x000F_000F),
+                (NVME_REG_ASQ, 0x1000),
+                (NVME_REG_ASQ + 4, 0),
+                (NVME_REG_ACQ, 0x2000),
+                (NVME_REG_ACQ + 4, 0),
+                (NVME_REG_CC, cc_template | NVME_CC_EN),
+            ]
+        );
+    }
+
     #[test]
     fn ring_admin_sq_writes_tail_and_rejects_out_of_range() {
         let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
