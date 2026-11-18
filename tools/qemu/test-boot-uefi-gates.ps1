@@ -52,6 +52,12 @@
   (ticks ~= 890k vs bytes*1000 = 8.19M), so a host >~9x slower can flip a valid
   measurement to ok=0; that is a slow host, not a block fault. A real S13 device
   measurement replaces this RAM-disk line.
+  NVME (S13 slice1 #75 + #76 prereq board #78 / mail #1095): ok=1 src=fixture
+  full fixture line passes; src=hw paired with fixture identity (BASEOFAKE
+  sn/vid/vs/cc) fails so token and data cannot diverge; missing src / wrong
+  bdf/vs/cc/csts/vid/ssvid/mqes/mdts/SN/MN / newline-split fail. A pattern lock
+  keeps `src=fixture` bound to the fixture identity and forbids `src=hw` until
+  #76 has a real QEMU line, so a token-only flip is caught.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -284,6 +290,18 @@ if ((-not $nv.Contains('NVME ok=1 src=fixture')) -or (-not $nv.Contains('bdf=24[
   Write-Output "GATE TEST FAIL (NVME pattern missing ok=1 src=fixture/bdf/vs/cc/csts/vid/mqes/mdts/sn/mn tightening: $nv)"
   exit 1
 }
+# S13 #76 prereq (board #78 / mail #1095): the NVME source token is
+# load-bearing, not cosmetic. Until #76 lands a real QEMU hw line the pattern
+# must keep `src=fixture` bound to the fixture identity (`bdf=24`, `vs`,
+# `sn=BASEOFAKE...`) and must not mention `src=hw` at all, so the dangerous
+# edit — flipping the token alone — fails here. #76 must instead add an explicit
+# hw branch carrying hw-observed VS/SN/MN/BDF, keep the `src=hw` + fixture
+# identity negative case below, and only add the positive hw case once a real
+# QEMU line exists.
+if ((-not $nv.Contains('src=fixture')) -or (-not $nv.Contains('bdf=24[ \t]vs=0x10300')) -or (-not $nv.Contains('sn=BASEOFAKE12345678901')) -or ($nv.Contains('src=hw'))) {
+  Write-Output "GATE TEST FAIL (NVME pattern must bind src=fixture to fixture identity and omit src=hw until #76: $nv)"
+  exit 1
+}
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
 # the literal space after `ok=1` (boundary), mid-line `spawned=2[ \t]` /
 # `terminated=2[ \t]` pins (a `\s` there would match `\n` and false-pass a
@@ -483,6 +501,7 @@ $cases = @(
   @("NV-good", $nv, "NVME ok=1 src=fixture bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $true, "ok=1 src=fixture full discovery line passes"),
   @("NV-ok0", $nv, "NVME ok=0`n", $false, "ok=0 fails fail-closed"),
   @("NV-srchw", $nv, "NVME ok=1 src=hw bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "src=hw fails until #76 real path is wired"),
+  @("NV-hwfixture", $nv, "NVME ok=1 src=hw bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "src=hw paired with fixture identity fails (token/data cannot diverge)"),
   @("NV-srcmissing", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "missing src provenance fails"),
   @("NV-bdf23", $nv, "NVME ok=1 src=fixture bdf=23 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong bdf fails"),
   @("NV-vs", $nv, "NVME ok=1 src=fixture bdf=24 vs=0x10301 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong version fails"),

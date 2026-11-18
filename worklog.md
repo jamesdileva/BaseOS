@@ -8388,3 +8388,34 @@ Format per entry (per `implementation-guide.md` §31):
   real FrameAllocator admin frames zeroed via the call site, live
   ECAM/BootInfo wiring, doorbell/CQ poll, real Identify, then flip to
   `src=hw` (which now requires real provider types) and QEMU.
+
+## S13 NVME gate: hw token cannot ride fixture values (#78, mail #1095) (2026-11-17)
+
+- **Decision:** make the `src=` token load-bearing in the checked-in gate. The
+  `nvmePat` lock now requires `src=fixture` to stay bound to the fixture
+  identity (`bdf=24`, `vs=0x10300`, `sn=BASEOFAKE12345678901`) and forbids
+  `src=hw` from appearing in the pattern at all until #76 has a real QEMU line.
+  Added an explicit `NV-hwfixture` negative case (`src=hw` with BASEOFAKE
+  sn/vid/vs/cc => expected fail).
+- **Why:** REVIEW #1094 / TASK #1095: once #76 makes `NvmeSource::Hardware`
+  reachable, the dangerous edit is swapping the token pin alone while the
+  fixture values stay, turning the gate green with no hardware evidence. With
+  the lock, a token-only edit fails immediately; #76 must add an explicit hw
+  branch carrying hw-observed VS/SN/MN/BDF and keep the mixed-token negative
+  case.
+- **Alternatives:** rely on the existing `NV-srchw` sample only (rejected: it
+  catches the swap only by accident of the sample list; the lock states the
+  policy at the pattern itself); add a positive `src=hw` case now (deferred:
+  no real QEMU line exists yet, would pin invented HW values).
+- **Failure model:** lock exits 1 with the offending pattern; no boot/gate
+  runtime change; `boot-uefi.ps1` untouched.
+- **Tests added:** `NV-hwfixture` (src=hw + fixture identity fails); pattern
+  lock `src=fixture` bound to fixture identity and `src=hw` absent.
+- **Expected:** gate-test 207 + 1 = 208/208, exit 0; token-only swap proof
+  exits 1.
+- **Measured (2026-11-17, Win11):** `test-boot-uefi-gates.ps1` = GATE TEST
+  PASS (208/208). Negative proof: rewriting only `src=fixture` -> `src=hw` in
+  `boot-uefi.ps1` makes the test exit 1 (lock fires), then `git checkout`
+  restored the file.
+- **Final:** the `src=` token can no longer be flipped cosmetically; #76 must
+  pair a real hw identity with the hw token. #76 live half unchanged and owed.
