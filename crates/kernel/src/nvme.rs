@@ -117,6 +117,39 @@ pub const NVME_CSTS_CFS: u32 = 1 << 1;
 /// Default bound on `CSTS.RDY` polls in [`enable_controller`].
 pub const NVME_ENABLE_POLLS: u32 = 1_000_000;
 
+/// Admin submission-queue entry size in bytes (`CC.IOSQES=6` -> `1 << 6`).
+pub const NVME_SQE_LEN: usize = 1 << 6;
+/// Admin completion-queue entry size in bytes (`CC.IOCQES=4` -> `1 << 4`).
+pub const NVME_CQE_LEN: usize = 1 << 4;
+
+// Compile-time pin (REVIEW #1067): the byte strides the driver allocates must
+// equal the encodings the controller is told about in `CC`. A silent mismatch
+// makes the controller read past each entry.
+const _: () =
+    assert!(NVME_SQE_LEN == 1usize << ((NVME_CC_IOSQES_6 >> NVME_CC_IOSQES_SHIFT) as usize));
+const _: () =
+    assert!(NVME_CQE_LEN == 1usize << ((NVME_CC_IOCQES_4 >> NVME_CC_IOCQES_SHIFT) as usize));
+
+/// `AQA.ASQS` shift (admin submission-queue size, zero-based, 12 bits).
+pub const NVME_AQA_ASQS_SHIFT: u32 = 0;
+/// `AQA.ACQS` shift (admin completion-queue size, zero-based, 12 bits).
+pub const NVME_AQA_ACQS_SHIFT: u32 = 16;
+/// `AQA` size field width (12 bits).
+pub const NVME_AQA_SIZE_MASK: u32 = 0xFFF;
+
+/// Admin command opcode: Identify.
+pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
+/// Identify CNS value: Identify Controller (the admin identify this slice runs).
+pub const NVME_ADMIN_IDENTIFY_CNS_CONTROLLER: u8 = 0x01;
+/// SQE dword 0: command opcode (byte 0).
+pub const NVME_SQE_OPC_OFFSET: usize = 0;
+/// SQE dword 0: command id (bits 31:16).
+pub const NVME_SQE_CID_OFFSET: usize = 2;
+/// SQE PRP1 entry (bytes 24..32).
+pub const NVME_SQE_PRP1_OFFSET: usize = 24;
+/// SQE CDW10 (bytes 40..44); Identify carries CNS in its low byte.
+pub const NVME_SQE_CDW10_OFFSET: usize = 40;
+
 /// Shortest Identify Controller buffer that contains every fixed field here.
 pub const IDENTIFY_FIXED_LEN: usize = 78;
 /// Identify Controller offset: VID.
@@ -439,6 +472,8 @@ pub enum NvmeError {
     /// The `CC` value to enable carries the wrong `IOSQES`/`IOCQES`: the admin
     /// queue entry sizes must be programmed before the controller is enabled.
     QueueNotConfigured,
+    /// A requested admin queue depth is zero or exceeds `CAP.MQES + 1`.
+    BadQueueDepth,
     /// `CSTS.RDY` never asserted within the caller-supplied poll bound.
     EnableTimeout,
 }
@@ -586,6 +621,73 @@ pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
             .read_u32(NVME_REG_CSTS)
             .ok_or(NvmeError::UnreadableRegisters)?,
     })
+}
+
+/// Validated admin queue geometry for one controller configuration.
+///
+/// The entry strides are taken from `CC.IOSQES`/`CC.IOCQES` (not assumed), so
+/// the allocation and the value written to `CC` can never disagree: a caller
+/// that allocates `sq_bytes`/`cq_bytes` and programs `aqa` from this struct
+/// matches exactly what the controller will read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminQueueGeometry {
+    /// Entries per queue (1-based).
+    pub depth: u16,
+    /// Submission-queue entry stride in bytes (`1 << IOSQES`).
+    pub sq_entry_len: usize,
+    /// Completion-queue entry stride in bytes (`1 << IOCQES`).
+    pub cq_entry_len: usize,
+    /// Bytes to allocate for the admin submission queue.
+    pub sq_bytes: usize,
+    /// Bytes to allocate for the admin completion queue.
+    pub cq_bytes: usize,
+    /// `AQA` value (both queue sizes, zero-based) to program while `CC.EN=0`.
+    pub aqa: u32,
+}
+
+impl AdminQueueGeometry {
+    /// Derive the geometry from a prepared `CC` and a 1-based `depth`.
+    ///
+    /// `cap_mqes` is `CAP.MQES` (zero-based), so the maximum depth is
+    /// `cap_mqes + 1`. Both queue entry sizes must be the standard encodings
+    /// ([`NVME_CC_IOSQES_6`]/[`NVME_CC_IOCQES_4`]); anything else is
+    /// [`NvmeError::QueueNotConfigured`], never a silently different stride.
+    pub fn new(depth: u16, cc: u32, cap_mqes: u16) -> Result<Self, NvmeError> {
+        if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_6
+            || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
+        {
+            return Err(NvmeError::QueueNotConfigured);
+        }
+        if depth == 0 || depth > cap_mqes.saturating_add(1) {
+            return Err(NvmeError::BadQueueDepth);
+        }
+        let sq_entry_len = 1usize << ((cc & NVME_CC_IOSQES_MASK) >> NVME_CC_IOSQES_SHIFT);
+        let cq_entry_len = 1usize << ((cc & NVME_CC_IOCQES_MASK) >> NVME_CC_IOCQES_SHIFT);
+        let zero_based = u32::from(depth - 1) & NVME_AQA_SIZE_MASK;
+        Ok(Self {
+            depth,
+            sq_entry_len,
+            cq_entry_len,
+            sq_bytes: usize::from(depth) * sq_entry_len,
+            cq_bytes: usize::from(depth) * cq_entry_len,
+            aqa: (zero_based << NVME_AQA_ASQS_SHIFT) | (zero_based << NVME_AQA_ACQS_SHIFT),
+        })
+    }
+}
+
+/// Build a 64-byte Identify Controller command SQE for `cid`/`prp1`.
+///
+/// The returned buffer is exactly [`NVME_SQE_LEN`] bytes; reserved bytes stay
+/// zero so the SQE is a well-formed admin command (opcode, CID, payload PRP1,
+/// and CDW10 CNS = controller).
+#[must_use]
+pub fn identify_controller_sqe(cid: u16, prp1: u64) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_IDENTIFY;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    sqe[NVME_SQE_CDW10_OFFSET] = NVME_ADMIN_IDENTIFY_CNS_CONTROLLER;
+    sqe
 }
 
 /// Enable the controller: write `cc | CC.EN` and wait for `CSTS.RDY`.
@@ -1300,5 +1402,87 @@ mod tests {
             enable_controller(&mut c, 0x0046_0000, 4),
             Err(NvmeError::UnwritableRegisters)
         );
+    }
+
+    #[test]
+    fn admin_queue_geometry_pins_entry_strides_and_sizes() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let g = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        assert_eq!(g.sq_entry_len, 64);
+        assert_eq!(g.cq_entry_len, 16);
+        assert_eq!(g.sq_entry_len, NVME_SQE_LEN);
+        assert_eq!(g.cq_entry_len, NVME_CQE_LEN);
+        assert_eq!(g.sq_bytes, 16 * 64);
+        assert_eq!(g.cq_bytes, 16 * 16);
+        assert_eq!(g.sq_bytes, usize::from(g.depth) * NVME_SQE_LEN);
+        assert_eq!(g.cq_bytes, usize::from(g.depth) * NVME_CQE_LEN);
+    }
+
+    #[test]
+    fn admin_queue_geometry_encodes_zero_based_depths_in_aqa() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        assert_eq!(AdminQueueGeometry::new(1, cc, 0x03FF).unwrap().aqa, 0);
+        assert_eq!(
+            AdminQueueGeometry::new(16, cc, 0x03FF).unwrap().aqa,
+            0x000F_000F
+        );
+        assert_eq!(
+            AdminQueueGeometry::new(0x1000, cc, 0x0FFF).unwrap().aqa,
+            0x0FFF_0FFF
+        );
+    }
+
+    #[test]
+    fn admin_queue_geometry_rejects_unconfigured_cc() {
+        assert_eq!(
+            AdminQueueGeometry::new(16, 0, 0x03FF),
+            Err(NvmeError::QueueNotConfigured)
+        );
+        assert_eq!(
+            AdminQueueGeometry::new(16, 0x0044_0000, 0x03FF),
+            Err(NvmeError::QueueNotConfigured)
+        );
+        assert_eq!(
+            AdminQueueGeometry::new(16, NVME_CC_IOSQES_6, 0x03FF),
+            Err(NvmeError::QueueNotConfigured)
+        );
+    }
+
+    #[test]
+    fn admin_queue_geometry_rejects_zero_and_over_max_depth() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        assert_eq!(
+            AdminQueueGeometry::new(0, cc, 0x03FF),
+            Err(NvmeError::BadQueueDepth)
+        );
+        assert_eq!(
+            AdminQueueGeometry::new(4, cc, 2),
+            Err(NvmeError::BadQueueDepth)
+        );
+        assert!(AdminQueueGeometry::new(3, cc, 2).is_ok());
+    }
+
+    #[test]
+    fn identify_controller_sqe_is_64_bytes_with_expected_fields() {
+        let sqe = identify_controller_sqe(0x1234, 0xDEAD_BEEF_0000_1000);
+        assert_eq!(sqe.len(), NVME_SQE_LEN);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x1234
+        );
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0xDEAD_BEEF_0000_1000);
+        assert_eq!(
+            sqe[NVME_SQE_CDW10_OFFSET],
+            NVME_ADMIN_IDENTIFY_CNS_CONTROLLER
+        );
+        let reserved: usize = sqe
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 24..=31 | 40))
+            .count();
+        assert_eq!(reserved, 0);
     }
 }

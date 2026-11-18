@@ -8033,3 +8033,37 @@ Format per entry (per `implementation-guide.md` §31):
   `CSTS.CFS` while the shim silently passed. Re-verified: kernel nvme subset
   green, `cargo fmt --check` clean, UEFI target build clean, gates 205/205; no
   QEMU run (guest serial value changes only in the fake shim field).
+
+## S13 - NVMe (slice 2b: admin queue geometry + Identify SQE, host-only)
+
+- **Decision:** Add the allocation half of slice 2b in `kernel::nvme`, still
+  host-testable: `NVME_SQE_LEN` (64) and `NVME_CQE_LEN` (16) are pinned by
+  compile-time `const` assertions to the `CC.IOSQES=6`/`CC.IOCQES=4` encodings;
+  `AdminQueueGeometry::new(depth, cc, cap_mqes)` derives `sq_entry_len`,
+  `cq_entry_len`, `sq_bytes`, `cq_bytes` and the zero-based `AQA` value from a
+  prepared `CC`; `identify_controller_sqe(cid, prp1)` builds the 64-byte admin
+  Identify Controller SQE (opcode `0x06`, CID, PRP1, CDW10 CNS `0x01`).
+- **Why:** REVIEW #1067 flagged the 8dbaeb1 class of bug: nothing yet forced the
+  allocated SQE stride to equal `1 << CC.IOSQES`. Geometry now makes the
+  allocation and the value written to `CC` come from one place, and the const
+  assertion fails the build if the constants ever drift from the encodings.
+  The Identify SQE builder gives the guest wiring a tested command buffer
+  instead of hand-packed bytes.
+- **Alternatives:** hard-code `64`/`16` at the allocation site (rejected: that is
+  exactly the silent-mismatch risk #1067 names); build the SQE inline in the
+  guest (rejected: untestable on the host, and offsets are easy to get wrong).
+- **Failure model:** a non-standard `IOSQES`/`IOCQES` -> `QueueNotConfigured`
+  (never a different stride); depth `0` or `> CAP.MQES + 1` -> `BadQueueDepth`;
+  a `CC.IOSQES=4` (16-byte SQE) encoding is rejected, not allocated.
+- **Expected:** kernel nvme subset grows by 5 tests (41 passed); full workspace,
+  fmt, clippy, UEFI target build clean; gates unchanged 205/205 (no guest serial
+  change).
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel --lib nvme` =
+  41 passed / 0 failed; `cargo fmt --all -- --check` clean; `cargo clippy -p
+  baseos-kernel --all-targets -- -D warnings` clean; UEFI target build clean;
+  `test-boot-uefi-gates.ps1` = `GATE TEST PASS (205/205)`.
+- **Final:** queue geometry and the Identify SQE are host-proven and
+  fail-closed. Slice 2b still owes the live half: real MCFG/RSDP provenance in
+  `BootInfo`, mapping the ECAM window, write-through `MmioWrite`,
+  AQA/ASQ/ACQ programming while `CC.EN=0`, doorbell + completion polling, real
+  Identify execution, and removal of the fake guest shim.
