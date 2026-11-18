@@ -8130,3 +8130,44 @@ Format per entry (per `implementation-guide.md` §31):
   write-through `MmioWrite`, FrameAllocator-backed identity-mapped ASQ/ACQ/PRP
   frames, real Identify execution + completion poll, and removal of the fake
   guest shim. No real-device measurement yet.
+
+## S13 slice2c review fix (REVIEW #1073 finding 1): CC.EN reset path (2026-11-17)
+
+- **Decision:** Add `disable_controller` to `kernel::nvme`: read `CC`/`CSTS`,
+  fail closed on `CSTS.CFS`, return immediately when `CC.EN` and `CSTS.RDY`
+  are both clear, otherwise clear only `CC.EN` (all other `CC` bits preserved)
+  and poll `CSTS.RDY` with a bounded count. A mid-disable controller
+  (`CC.EN=0`, `RDY=1`) is polled without rewriting `CC`. Timeout reuses
+  `NvmeError::EnableTimeout`; its doc now covers both directions.
+- **Why:** REVIEW #1073 finding 1 (HIGH): cold UEFI boot frequently hands over
+  a controller with `CC.EN=1`, and `program_admin_queues` correctly refuses
+  that state with `ControllerEnabled`. Without a disable helper every real
+  controller would fail bring-up. Firmware-to-driver handover is the normal
+  case, so the reset path belongs before the live wiring, not after.
+- **Alternatives:** have `program_admin_queues` clear `CC.EN` itself (rejected:
+  queues must not silently re-sequence controller state; the caller keeps the
+  explicit enable/disable ordering); add a `DisableTimeout` variant (rejected:
+  same poll-bound semantics, one failure mode is easier to reason about);
+  ignore `RDY=1` when `EN=0` (rejected: the spec requires `RDY=0` before the
+  admin queue registers are rewritten, so a stale/mid-disable `RDY` is polled).
+- **Failure model:** fatal status -> `ControllerFatal` (no writes on the
+  pre-read path); unwritable `CC` while `EN=1` -> `UnwritableRegisters`;
+  `RDY` never clears within the bound -> `EnableTimeout`; already-disabled
+  controller -> `Ok` with zero `CC` writes. No partial acceptance.
+- **Expected:** nvme subset 53 -> 59 (6 new tests); full kernel lib
+  391 -> 397 passed / 0 failed / 1 ignored; gates unchanged 205/205; fmt and
+  host clippy clean.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel --lib nvme` =
+  59 passed / 0 failed; `cargo test -p baseos-kernel --lib` = 397 passed /
+  0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean;
+  `test-boot-uefi-gates.ps1` = `GATE TEST PASS (205/205)`. No QEMU run: guest
+  files unchanged.
+- **Final:** the firmware-left-enabled handover has a host-proven,
+  fail-closed reset path. Live slice still owes: call `disable_controller`
+  before `program_admin_queues`, then the rest of the live half (MCFG/RSDP
+  provenance into `BootInfo`, ECAM mapping, write-through `MmioWrite`,
+  allocator-owned identity-mapped ASQ/ACQ/PRP frames, enable, ring, poll, real
+  Identify, fake-shim removal, QEMU). Also open from REVIEW #1073: the
+  `ring_admin_sq` ordering doc overstates the compiler fence (x86-64 TSO +
+  coherent DMA) — cheap doc/fence follow-up.

@@ -41,6 +41,11 @@
 //!   (`AQA`/`ASQ`/`ACQ`) must be programmed before this call because they are
 //!   writable only while `CC.EN` is clear; enabling is the last bring-up step.
 //!   The real Identify command remains for slice 2b.
+//! - [`disable_controller`] clears `CC.EN` and waits for `CSTS.RDY` to drop
+//!   (bounded), so a controller that firmware left enabled on cold boot can be
+//!   reprogrammed instead of hitting [`NvmeError::ControllerEnabled`]. It is a
+//!   no-op when `CC.EN` and `CSTS.RDY` are already clear, and fails closed on a
+//!   fatal status, an unwritable `CC`, or a timeout.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -508,7 +513,8 @@ pub enum NvmeError {
     BadDoorbell,
     /// A completion queue entry was shorter than [`NVME_CQE_LEN`].
     CompletionMalformed,
-    /// `CSTS.RDY` never asserted within the caller-supplied poll bound.
+    /// `CSTS.RDY` never asserted (enable) or never cleared (disable) within the
+    /// caller-supplied poll bound.
     EnableTimeout,
 }
 
@@ -789,6 +795,64 @@ fn wait_ready<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, NvmeEr
             return Err(NvmeError::ControllerFatal);
         }
         if csts & NVME_CSTS_RDY != 0 {
+            return read_registers(mmio);
+        }
+        if polls >= max_polls {
+            return Err(NvmeError::EnableTimeout);
+        }
+        polls = polls.saturating_add(1);
+        core::hint::spin_loop();
+    }
+}
+
+/// Disable the controller: clear `CC.EN` and wait for `CSTS.RDY` to clear.
+///
+/// Cold-boot firmware frequently hands over an enabled, ready controller
+/// (`CC.EN=1`, `CSTS.RDY=1`). The admin queue registers (`AQA`/`ASQ`/`ACQ`) are
+/// writable only while `CC.EN` is clear, so the bring-up flow MUST call this
+/// before [`program_admin_queues`]; without it a real controller fails closed
+/// with [`NvmeError::ControllerEnabled`].
+///
+/// The other `CC` bits are preserved (`CC.EN` is the only bit cleared). Fails
+/// closed: `CSTS.CFS` before or during the wait is
+/// [`NvmeError::ControllerFatal`], an unwritable `CC` is
+/// [`NvmeError::UnwritableRegisters`], and a `CSTS.RDY` that never clears
+/// within `max_polls` reads is [`NvmeError::EnableTimeout`]. A controller whose
+/// `CC.EN` and `CSTS.RDY` are both clear is already disabled and returned
+/// without a write. When `CC.EN` is already clear but `CSTS.RDY` is still set,
+/// the controller is mid-disable: `CC` is not rewritten, only `CSTS.RDY` is
+/// polled. The returned registers are the post-disable values.
+pub fn disable_controller<M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    max_polls: u32,
+) -> Result<NvmeRegisters, NvmeError> {
+    let before = read_registers(mmio)?;
+    if before.csts & NVME_CSTS_CFS != 0 {
+        return Err(NvmeError::ControllerFatal);
+    }
+    if before.cc & NVME_CC_EN == 0 {
+        if before.csts & NVME_CSTS_RDY == 0 {
+            return Ok(before);
+        }
+        return wait_disabled(mmio, max_polls);
+    }
+    if !mmio.write_u32(NVME_REG_CC, before.cc & !NVME_CC_EN) {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    wait_disabled(mmio, max_polls)
+}
+
+/// Poll `CSTS` until `RDY` clears, `CFS` is seen, or `max_polls` is exhausted.
+fn wait_disabled<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, NvmeError> {
+    let mut polls = 0u32;
+    loop {
+        let csts = mmio
+            .read_u32(NVME_REG_CSTS)
+            .ok_or(NvmeError::UnreadableRegisters)?;
+        if csts & NVME_CSTS_CFS != 0 {
+            return Err(NvmeError::ControllerFatal);
+        }
+        if csts & NVME_CSTS_RDY == 0 {
             return read_registers(mmio);
         }
         if polls >= max_polls {
@@ -1438,8 +1502,10 @@ mod tests {
         cc: core::cell::Cell<u32>,
         csts_base: u32,
         ready_after: u32,
+        rdy_clear_after: u32,
         polls: core::cell::Cell<u32>,
         enable_started: core::cell::Cell<bool>,
+        disable_started: core::cell::Cell<bool>,
         cc_writes: core::cell::Cell<u32>,
         write_cc_ok: bool,
         fatal_after: Option<u32>,
@@ -1453,8 +1519,10 @@ mod tests {
                 cc: core::cell::Cell::new(0x0046_0000),
                 csts_base,
                 ready_after,
+                rdy_clear_after: 0,
                 polls: core::cell::Cell::new(0),
                 enable_started: core::cell::Cell::new(false),
+                disable_started: core::cell::Cell::new(false),
                 cc_writes: core::cell::Cell::new(0),
                 write_cc_ok: true,
                 fatal_after: None,
@@ -1464,6 +1532,19 @@ mod tests {
         fn csts(&self) -> u32 {
             if self.csts_base & NVME_CSTS_CFS != 0 {
                 return self.csts_base;
+            }
+            if self.disable_started.get() {
+                let polls = self.polls.get();
+                if let Some(limit) = self.fatal_after {
+                    if polls >= limit {
+                        return self.csts_base | NVME_CSTS_CFS;
+                    }
+                }
+                self.polls.set(polls.saturating_add(1));
+                if polls >= self.rdy_clear_after {
+                    return self.csts_base & !NVME_CSTS_RDY;
+                }
+                return self.csts_base | NVME_CSTS_RDY;
             }
             if !self.enable_started.get() {
                 return self.csts_base;
@@ -1510,6 +1591,8 @@ mod tests {
             self.cc_writes.set(self.cc_writes.get().saturating_add(1));
             if value & NVME_CC_EN != 0 {
                 self.enable_started.set(true);
+            } else {
+                self.disable_started.set(true);
             }
             true
         }
@@ -1622,6 +1705,77 @@ mod tests {
         c.write_cc_ok = false;
         assert_eq!(
             enable_controller(&mut c, 0x0046_0000, 4),
+            Err(NvmeError::UnwritableRegisters)
+        );
+    }
+
+    #[test]
+    fn disable_controller_clears_en_and_waits_for_rdy_to_clear() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        c.rdy_clear_after = 2;
+        let regs = disable_controller(&mut c, 16).unwrap();
+        assert_eq!(c.cc.get() & NVME_CC_EN, 0);
+        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0046_0000);
+        assert_eq!(c.cc_writes.get(), 1);
+        assert_eq!(regs.csts & NVME_CSTS_RDY, 0);
+    }
+
+    #[test]
+    fn disable_controller_returns_immediately_when_already_disabled() {
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(c.cc.get() & NVME_CC_EN, 0);
+        let regs = disable_controller(&mut c, 0).unwrap();
+        assert_eq!(c.cc_writes.get(), 0);
+        assert_eq!(regs.csts & NVME_CSTS_RDY, 0);
+    }
+
+    #[test]
+    fn disable_controller_polls_when_en_clear_but_rdy_still_set() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.disable_started.set(true);
+        c.rdy_clear_after = 1;
+        let regs = disable_controller(&mut c, 8).unwrap();
+        assert_eq!(c.cc_writes.get(), 0);
+        assert_eq!(regs.csts & NVME_CSTS_RDY, 0);
+    }
+
+    #[test]
+    fn disable_controller_fails_closed_on_timeout() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        c.rdy_clear_after = u32::MAX;
+        assert_eq!(disable_controller(&mut c, 4), Err(NvmeError::EnableTimeout));
+    }
+
+    #[test]
+    fn disable_controller_fails_closed_on_fatal_status() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        c.csts_base = NVME_CSTS_CFS;
+        assert_eq!(
+            disable_controller(&mut c, 4),
+            Err(NvmeError::ControllerFatal)
+        );
+        assert_eq!(c.cc_writes.get(), 0);
+
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        c.rdy_clear_after = u32::MAX;
+        c.fatal_after = Some(2);
+        assert_eq!(
+            disable_controller(&mut c, 100),
+            Err(NvmeError::ControllerFatal)
+        );
+    }
+
+    #[test]
+    fn disable_controller_fails_closed_when_cc_is_unwritable() {
+        let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        c.write_cc_ok = false;
+        assert_eq!(
+            disable_controller(&mut c, 4),
             Err(NvmeError::UnwritableRegisters)
         );
     }
