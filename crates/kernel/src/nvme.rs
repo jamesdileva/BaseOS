@@ -46,6 +46,12 @@
 //!   reprogrammed instead of hitting [`NvmeError::ControllerEnabled`]. It is a
 //!   no-op when `CC.EN` and `CSTS.RDY` are already clear, and fails closed on a
 //!   fatal status, an unwritable `CC`, or a timeout.
+//! - [`bring_up_admin`] is the production sequence live bring-up should call
+//!   (no caller outside tests yet; wiring lands with the live half of #76):
+//!   disable, program `AQA`/`ASQ`/`ACQ`, enable. It takes the `CC` from the queue geometry
+//!   so the validated strides and the enabled configuration cannot disagree.
+//!   Both `CC` writes are followed by a seq-cst compiler fence before the first
+//!   `CSTS` poll (REVIEW #1073 F2: the UC-MMIO store->load ordering assumption).
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -683,6 +689,13 @@ pub struct AdminQueueGeometry {
     pub cq_bytes: usize,
     /// `AQA` value (both queue sizes, zero-based) to program while `CC.EN=0`.
     pub aqa: u32,
+    /// The prepared `CC` with `CC.EN` forced clear.
+    ///
+    /// This is the same value the entry strides were derived from, so
+    /// [`bring_up_admin`] can enable the controller with exactly the queue
+    /// configuration whose buffers it validated; a caller cannot program one
+    /// geometry and enable a different one.
+    pub cc: u32,
 }
 
 impl AdminQueueGeometry {
@@ -718,6 +731,7 @@ impl AdminQueueGeometry {
             sq_bytes: usize::from(depth) * sq_entry_len,
             cq_bytes: usize::from(depth) * cq_entry_len,
             aqa: (zero_based << NVME_AQA_ASQS_SHIFT) | (zero_based << NVME_AQA_ACQS_SHIFT),
+            cc: cc & !NVME_CC_EN,
         })
     }
 }
@@ -748,6 +762,14 @@ pub fn identify_controller_sqe(cid: u16, prp1: u64) -> [u8; NVME_SQE_LEN] {
 /// registers (`AQA`/`ASQ`/`ACQ`) must be programmed before this call because
 /// they are writable only while `CC.EN` is clear; enabling is the last step of
 /// bring-up.
+///
+/// Ordering (REVIEW #1073 F2): the `CC` store is followed by a seq-cst compiler
+/// fence before the first `CSTS` poll, so the compiler cannot hoist the poll
+/// above the configuration write. The device observes the write before it can
+/// report `RDY` because both registers are uncacheable MMIO on x86 (stores are
+/// not buffered across UC accesses); the fence is the portable half, the UC
+/// memory type the hardware half. A caller that supplies cached registers is
+/// outside this contract.
 ///
 /// Fails closed: a `CSTS.CFS` before or during the wait is
 /// [`NvmeError::ControllerFatal`], an unwritable `CC` is
@@ -781,6 +803,7 @@ pub fn enable_controller<M: Mmio + MmioWrite>(
     if !mmio.write_u32(NVME_REG_CC, (cc & !NVME_CC_EN) | NVME_CC_EN) {
         return Err(NvmeError::UnwritableRegisters);
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     wait_ready(mmio, max_polls)
 }
 
@@ -822,6 +845,11 @@ fn wait_ready<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, NvmeEr
 /// without a write. When `CC.EN` is already clear but `CSTS.RDY` is still set,
 /// the controller is mid-disable: `CC` is not rewritten, only `CSTS.RDY` is
 /// polled. The returned registers are the post-disable values.
+///
+/// Ordering: the `CC` store is followed by a seq-cst compiler fence before the
+/// first `CSTS` poll (same UC-MMIO contract as [`enable_controller`]), so a
+/// following [`program_admin_queues`] can never be reordered ahead of the
+/// disable the device actually observed.
 pub fn disable_controller<M: Mmio + MmioWrite>(
     mmio: &mut M,
     max_polls: u32,
@@ -839,6 +867,7 @@ pub fn disable_controller<M: Mmio + MmioWrite>(
     if !mmio.write_u32(NVME_REG_CC, before.cc & !NVME_CC_EN) {
         return Err(NvmeError::UnwritableRegisters);
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     wait_disabled(mmio, max_polls)
 }
 
@@ -911,6 +940,39 @@ pub fn program_admin_queues<M: Mmio + MmioWrite>(
         return Err(NvmeError::UnwritableRegisters);
     }
     Ok(())
+}
+
+/// Bring the admin queues up in the one order real hardware accepts.
+///
+/// This is the production sequence live bring-up should call (nothing outside
+/// tests drives it yet; the live half of #76 wires it in). The individual steps
+/// stay public for tests and diagnostics, but a caller that hand-rolls them can
+/// get the order wrong. It performs exactly:
+///
+/// 1. [`disable_controller`] - clear `CC.EN` and wait for `CSTS.RDY` to drop,
+///    so firmware-left-enabled controllers can be reprogrammed and the queue
+///    registers are writable.
+/// 2. [`program_admin_queues`] - write `AQA`, `ASQ`, `ACQ` while `CC.EN=0`.
+/// 3. [`enable_controller`] - write the geometry's prepared `CC` with `CC.EN`
+///    set and wait for `CSTS.RDY`.
+///
+/// `geometry` owns the `CC` value (with `CC.EN` already forced clear), so the
+/// entry sizes used to derive the allocation sizes and the value written on
+/// enable are the same bits. `asq_phys`/`acq_phys` are identity-mapped physical
+/// base addresses of zeroed 4 KiB-aligned frames (controller DMA never sees a
+/// virtual address). Every step fails closed with its own [`NvmeError`]; a
+/// failure stops the sequence so a later step never runs on a half-configured
+/// controller. On success the returned registers are the post-enable values.
+pub fn bring_up_admin<M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    geometry: &AdminQueueGeometry,
+    asq_phys: u64,
+    acq_phys: u64,
+    max_polls: u32,
+) -> Result<NvmeRegisters, NvmeError> {
+    disable_controller(mmio, max_polls)?;
+    program_admin_queues(mmio, geometry, asq_phys, acq_phys)?;
+    enable_controller(mmio, geometry.cc, max_polls)
 }
 
 /// Ring the admin submission-queue tail doorbell with `tail`.
@@ -2118,15 +2180,10 @@ mod tests {
     fn live_bringup_disable_program_enable_orders_stages() {
         let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
         let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+        assert_eq!(geometry.cc, cc_template);
         let mut c = LiveOrderController::new(true);
 
-        let after_disable = disable_controller(&mut c, 8).unwrap();
-        assert_eq!(after_disable.cc & NVME_CC_EN, 0);
-        assert_eq!(after_disable.csts & NVME_CSTS_RDY, 0);
-
-        program_admin_queues(&mut c, &geometry, 0x1000, 0x2000).unwrap();
-
-        let after_enable = enable_controller(&mut c, cc_template, 8).unwrap();
+        let after_enable = bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8).unwrap();
         assert_ne!(after_enable.cc & NVME_CC_EN, 0);
         assert_ne!(after_enable.csts & NVME_CSTS_RDY, 0);
 
@@ -2139,9 +2196,23 @@ mod tests {
                 (NVME_REG_ASQ + 4, 0),
                 (NVME_REG_ACQ, 0x2000),
                 (NVME_REG_ACQ + 4, 0),
-                (NVME_REG_CC, cc_template | NVME_CC_EN),
+                (NVME_REG_CC, geometry.cc | NVME_CC_EN),
             ]
         );
+    }
+
+    #[test]
+    fn bring_up_admin_fails_closed_before_programming_when_disable_fails() {
+        let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+        let mut c = LiveOrderController::new(true);
+        c.csts |= NVME_CSTS_CFS;
+
+        assert_eq!(
+            bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8),
+            Err(NvmeError::ControllerFatal)
+        );
+        assert!(c.writes.is_empty());
     }
 
     #[test]
