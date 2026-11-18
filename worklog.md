@@ -8020,12 +8020,16 @@ Format per entry (per `implementation-guide.md` §31):
   and removal of the fake guest shim. No real-device measurement yet, so S12
   #1040 option (a) stays
   open.
-- **Review fix (REVIEW #1062, 2026-11-16):** F8 the guest `RegisterShim`
-  fixture (`crates/boot-uefi/src/main.rs`) and every gate pin
-  (`tools/qemu/test-boot-uefi-gates.ps1`, `tools/qemu/boot-uefi.ps1`) now carry
-  `CC=0x0044_0000` (IOSQES=4, IOCQES=4) instead of `0x0046_0000` (IOCQES=6), the
-  spec-invalid value the tightened `enable_controller` contract rejects. Fixing
-  it now rather than in slice 2b stops the gate from encoding a "correct"
-  expectation that the real path must never produce. Re-verified: kernel
-  nvme subset 35/0, `cargo fmt --check` clean, UEFI target build clean, gates
-  205/205; no QEMU run (guest serial value changes only in the fake shim field).
+- **Review fix (REVIEW #1063 retraction / #1064, 2026-11-16):** REVIEW #1062
+  F8 had it backwards. NVMe Base Spec: `CC.IOSQES` MUST be 6 (2^6 = 64-byte
+  SQE); only `CC.IOCQES` is 4 (16-byte CQE). So `CC=0x0046_0000`
+  (IOSQES=6, IOCQES=4) is the spec-valid value and `0x0044_0000`
+  (IOSQES=4) is invalid. The kernel constant is now `NVME_CC_IOSQES_6 = 6 << 16`,
+  `enable_controller` accepts `0x0046_0000` and rejects `0x0044_0000`, and the
+  guest `RegisterShim` fixture plus every gate pin
+  (`tools/qemu/test-boot-uefi-gates.ps1`, `tools/qemu/boot-uefi.ps1`) carry
+  `CC=0x0046_0000` again. Leaving the old 16-byte `IOSQES` would have made slice
+  2b real admin queues write 16-byte SQEs, which real HW/QEMU rejects via
+  `CSTS.CFS` while the shim silently passed. Re-verified: kernel nvme subset
+  green, `cargo fmt --check` clean, UEFI target build clean, gates 205/205; no
+  QEMU run (guest serial value changes only in the fake shim field).

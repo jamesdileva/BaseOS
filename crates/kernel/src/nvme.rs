@@ -106,8 +106,8 @@ pub const NVME_CC_IOSQES_MASK: u32 = 0xF << NVME_CC_IOSQES_SHIFT;
 pub const NVME_CC_IOCQES_SHIFT: u32 = 20;
 /// Mask for [`NVME_CC_IOCQES_SHIFT`].
 pub const NVME_CC_IOCQES_MASK: u32 = 0xF << NVME_CC_IOCQES_SHIFT;
-/// Required `CC.IOSQES`: log2 of the 16-byte submission-queue entry size.
-pub const NVME_CC_IOSQES_4: u32 = 4 << NVME_CC_IOSQES_SHIFT;
+/// Required `CC.IOSQES`: log2 of the 64-byte submission-queue entry size.
+pub const NVME_CC_IOSQES_6: u32 = 6 << NVME_CC_IOSQES_SHIFT;
 /// Required `CC.IOCQES`: log2 of the 16-byte completion-queue entry size.
 pub const NVME_CC_IOCQES_4: u32 = 4 << NVME_CC_IOCQES_SHIFT;
 /// CSTS bit 0: controller ready.
@@ -436,7 +436,7 @@ pub enum NvmeError {
     ControllerFatal,
     /// `CC.EN` could not be written to the register window.
     UnwritableRegisters,
-    /// The `CC` value to enable carries a zero `IOSQES`/`IOCQES`: the admin
+    /// The `CC` value to enable carries the wrong `IOSQES`/`IOCQES`: the admin
     /// queue entry sizes must be programmed before the controller is enabled.
     QueueNotConfigured,
     /// `CSTS.RDY` never asserted within the caller-supplied poll bound.
@@ -592,8 +592,9 @@ pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
 ///
 /// `cc` is the controller configuration the caller has already prepared. The
 /// admin queue entry sizes (`CC.IOSQES`/`CC.IOCQES`) are required to be exactly
-/// the 16-byte-entry encoding ([`NVME_CC_IOSQES_4`]/[`NVME_CC_IOCQES_4`]); any
-/// other value is [`NvmeError::QueueNotConfigured`], so the controller can never
+/// the standard encoding ([`NVME_CC_IOSQES_6`] for 64-byte SQEs /
+/// [`NVME_CC_IOCQES_4`] for 16-byte CQEs); any other value is
+/// [`NvmeError::QueueNotConfigured`], so the controller can never
 /// be enabled with an unconfigured or spec-invalid queue. The admin queue
 /// registers (`AQA`/`ASQ`/`ACQ`) must be programmed before this call because
 /// they are writable only while `CC.EN` is clear; enabling is the last step of
@@ -614,7 +615,7 @@ pub fn enable_controller<M: Mmio + MmioWrite>(
     cc: u32,
     max_polls: u32,
 ) -> Result<NvmeRegisters, NvmeError> {
-    if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_4 || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
+    if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_6 || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
     {
         return Err(NvmeError::QueueNotConfigured);
     }
@@ -797,7 +798,7 @@ mod tests {
     }
 
     fn good_regs() -> RegisterShim {
-        RegisterShim::new(0x03FF, 0x0001_0300, 0x0044_0000, 0x1)
+        RegisterShim::new(0x03FF, 0x0001_0300, 0x0046_0000, 0x1)
     }
 
     fn good_identify() -> [u8; 4096] {
@@ -880,7 +881,7 @@ mod tests {
         let regs = read_registers(&good_regs()).unwrap();
         assert_eq!(regs.mqes(), 1023);
         assert_eq!(regs.version, 0x0001_0300);
-        assert_eq!(regs.cc, 0x0044_0000);
+        assert_eq!(regs.cc, 0x0046_0000);
         assert_eq!(regs.csts, 0x1);
     }
 
@@ -972,7 +973,7 @@ mod tests {
         let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
         assert_eq!(
             collect(Ok(found)),
-            "NVME ok=1 bdf=24 vs=0x10300 cc=0x440000 csts=0x1 vid=0x1b36 \
+            "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 \
              ssvid=0x1b36 mqes=1023 mdts=5 \
              sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ\n"
         );
@@ -1125,7 +1126,7 @@ mod tests {
             Self {
                 cap: 0x03FF,
                 version: 0x0001_0300,
-                cc: core::cell::Cell::new(0x0044_0000),
+                cc: core::cell::Cell::new(0x0046_0000),
                 csts_base,
                 ready_after,
                 polls: core::cell::Cell::new(0),
@@ -1193,9 +1194,9 @@ mod tests {
     #[test]
     fn enable_controller_sets_cc_en_and_waits_for_rdy() {
         let mut c = ScriptedController::new(0, 2);
-        let regs = enable_controller(&mut c, 0x0044_0000, 16).unwrap();
+        let regs = enable_controller(&mut c, 0x0046_0000, 16).unwrap();
         assert_ne!(c.cc.get() & NVME_CC_EN, 0);
-        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0044_0000);
+        assert_eq!(c.cc.get() & !NVME_CC_EN, 0x0046_0000);
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
         assert_eq!(regs.cap, 0x03FF);
     }
@@ -1203,8 +1204,8 @@ mod tests {
     #[test]
     fn enable_controller_returns_immediately_when_already_enabled_and_ready() {
         let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
-        c.cc.set(0x0044_0000 | NVME_CC_EN);
-        let regs = enable_controller(&mut c, 0x0044_0000, 0).unwrap();
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
+        let regs = enable_controller(&mut c, 0x0046_0000, 0).unwrap();
         assert_eq!(regs.csts & NVME_CSTS_RDY, NVME_CSTS_RDY);
         assert!(!c.enable_started.get());
     }
@@ -1213,7 +1214,7 @@ mod tests {
     fn enable_controller_re_enables_when_rdy_set_but_en_clear() {
         let mut c = ScriptedController::new(NVME_CSTS_RDY, 0);
         assert_eq!(c.cc.get() & NVME_CC_EN, 0);
-        let regs = enable_controller(&mut c, 0x0044_0000, 0).unwrap();
+        let regs = enable_controller(&mut c, 0x0046_0000, 0).unwrap();
         assert_ne!(c.cc.get() & NVME_CC_EN, 0);
         assert!(c.enable_started.get());
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
@@ -1233,22 +1234,36 @@ mod tests {
         );
         let mut c = ScriptedController::new(0, 0);
         assert_eq!(
-            enable_controller(&mut c, 0x0046_0000, 4),
+            enable_controller(&mut c, 0x0044_0000, 4),
             Err(NvmeError::QueueNotConfigured)
         );
         let mut c = ScriptedController::new(0, 0);
         assert_eq!(
-            enable_controller(&mut c, 0x0044_0000 & !NVME_CC_IOCQES_MASK, 4),
+            enable_controller(&mut c, 0x0046_0000 & !NVME_CC_IOCQES_MASK, 4),
+            Err(NvmeError::QueueNotConfigured)
+        );
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(
+            enable_controller(&mut c, 0x0046_0000 & !NVME_CC_IOSQES_MASK, 4),
             Err(NvmeError::QueueNotConfigured)
         );
     }
 
     #[test]
+    fn enable_controller_accepts_spec_queue_entry_sizes() {
+        let mut c = ScriptedController::new(0, 1);
+        let regs = enable_controller(&mut c, NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4, 8).unwrap();
+        assert_eq!(NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4, 0x0046_0000);
+        assert_ne!(c.cc.get() & NVME_CC_EN, 0);
+        assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
+    }
+
+    #[test]
     fn enable_controller_does_not_rewrite_cc_while_en_is_set() {
         let mut c = ScriptedController::new(0, 1);
-        c.cc.set(0x0044_0000 | NVME_CC_EN);
+        c.cc.set(0x0046_0000 | NVME_CC_EN);
         c.enable_started.set(true);
-        let regs = enable_controller(&mut c, 0x0044_0000, 16).unwrap();
+        let regs = enable_controller(&mut c, 0x0046_0000, 16).unwrap();
         assert_eq!(c.cc_writes.get(), 0);
         assert_ne!(regs.csts & NVME_CSTS_RDY, 0);
     }
@@ -1257,7 +1272,7 @@ mod tests {
     fn enable_controller_fails_closed_on_timeout() {
         let mut c = ScriptedController::new(0, u32::MAX);
         assert_eq!(
-            enable_controller(&mut c, 0x0044_0000, 4),
+            enable_controller(&mut c, 0x0046_0000, 4),
             Err(NvmeError::EnableTimeout)
         );
     }
@@ -1266,13 +1281,13 @@ mod tests {
     fn enable_controller_fails_closed_on_fatal_status() {
         let mut c = ScriptedController::new(NVME_CSTS_CFS, 0);
         assert_eq!(
-            enable_controller(&mut c, 0x0044_0000, 4),
+            enable_controller(&mut c, 0x0046_0000, 4),
             Err(NvmeError::ControllerFatal)
         );
         let mut c = ScriptedController::new(0, u32::MAX);
         c.fatal_after = Some(2);
         assert_eq!(
-            enable_controller(&mut c, 0x0044_0000, 100),
+            enable_controller(&mut c, 0x0046_0000, 100),
             Err(NvmeError::ControllerFatal)
         );
     }
@@ -1282,7 +1297,7 @@ mod tests {
         let mut c = ScriptedController::new(0, 0);
         c.write_cc_ok = false;
         assert_eq!(
-            enable_controller(&mut c, 0x0044_0000, 4),
+            enable_controller(&mut c, 0x0046_0000, 4),
             Err(NvmeError::UnwritableRegisters)
         );
     }

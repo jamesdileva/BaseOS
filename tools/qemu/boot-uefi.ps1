@@ -443,7 +443,7 @@ if ($serialText -and $serialText.Contains($marker)) {
   # pair, and `(\s|$)` terminates the line, so ok=0 / wrong field /
   # newline-split pairs all fail. Real ECAM mapping + admin-queue identify
   # arrive in slice 2; this line proves the discovery path, not device I/O.
-  $nvmePat = "NVME ok=1 bdf=24[ \t]vs=0x10300[ \t]cc=0x440000[ \t]csts=0x1[ \t]vid=0x1b36[ \t]ssvid=0x1b36[ \t]mqes=1023[ \t]mdts=5[ \t]sn=BASEOFAKE12345678901[ \t]mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ(\s|$)"
+  $nvmePat = "NVME ok=1 bdf=24[ \t]vs=0x10300[ \t]cc=0x460000[ \t]csts=0x1[ \t]vid=0x1b36[ \t]ssvid=0x1b36[ \t]mqes=1023[ \t]mdts=5[ \t]sn=BASEOFAKE12345678901[ \t]mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ(\s|$)"
   $syscallSendPat = "SYSCALL ok=1 n=3[ \t]ret=5(\s|$)"
   $syscallRecvPat = "SYSCALL ok=1 n=4[ \t]ret=5(\s|$)"
   # S09 slice2l (REVIEW #648 risk 1 load-bearing gate gap: TR liveness was
