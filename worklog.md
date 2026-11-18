@@ -8087,3 +8087,46 @@ Format per entry (per `implementation-guide.md` §31):
   baseos-kernel --all-targets -- -D warnings clean; no guest path touched.
 - **Final:** AQA and sq_bytes/cq_bytes cannot disagree for any accepted
   depth. Slice 2b live half unchanged and still owed.
+
+## S13 - NVMe (slice 2c: admin queue program + doorbell + phase completion, host-only)
+
+- **Decision:** Add the submission/consumption plumbing of slice 2b to
+  `kernel::nvme`, host-tested with a write-capturing shim.
+  `program_admin_queues` writes `AQA` then `ASQ` then `ACQ` (low/high dwords)
+  only while `CC.EN=0`, refuses an enabled controller, and requires non-zero
+  4 KiB-aligned controller-visible base addresses. `ring_admin_sq` validates
+  the tail against the queue depth and places a seq-cst compiler fence before
+  the SQ0 tail doorbell store. `cq0_head_doorbell` derives `CQ0HDBL` from
+  `CAP.DSTRD`. `AdminCompletionQueue` parses a 16-byte CQE (CID, phase, raw
+  status), starts expecting phase **1**, and flips phase on head wrap.
+- **Why:** REVIEW #1071 named the live-half traps: doorbell phase must start at
+  1 (starting at 0 hangs exactly like `EnableTimeout`), queue bases must be
+  physical/identity-mapped frames (not stack/heap virtual addresses), and the
+  SQE store must be visible before the doorbell. These are cheap to pin on the
+  host and expensive to debug on QEMU/HW, so they are fixed before guest wiring.
+- **Alternatives:** hand-roll CQE parsing in the guest (rejected: untestable
+  offsets); let the guest pass arbitrary virtual bases (rejected: the type
+  cannot tell phys from virt, but alignment/zero rejection stops the obvious
+  stack/heap cases and the doc states the identity-map contract); use a fixed
+  `0x1004` CQ head doorbell (rejected: wrong when `CAP.DSTRD != 0`).
+- **Failure model:** enabled controller -> `ControllerEnabled` (no writes);
+  zero/misaligned queue base -> `BadQueueAddress` (no writes); failed AQA/ASQ/
+  ACQ write -> `UnwritableRegisters`; tail outside `0..depth` -> `BadDoorbell`;
+  short CQE -> `CompletionMalformed`; a CQE from the previous pass ->
+  `Ok(None)` (not a completion, caller keeps polling). No partial acceptance.
+- **Expected:** nvme subset 42 -> 53 (11 new tests); full kernel lib
+  391 passed / 0 failed / 1 ignored; gates unchanged 205/205 (guest path
+  untouched); fmt + host/UEFI clippy clean.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel --lib nvme` =
+  53 passed / 0 failed; `cargo test -p baseos-kernel --lib` = 391 passed /
+  0 failed / 1 ignored; `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` = `GATE TEST PASS (205/205)`. No QEMU run:
+  guest files unchanged.
+- **Final:** admin queue registers, doorbell ordering, and phase-1 completion
+  consumption are host-proven and fail-closed. Slice 2b still owes the live
+  half: real MCFG/RSDP provenance in `BootInfo`, mapping the ECAM window,
+  write-through `MmioWrite`, FrameAllocator-backed identity-mapped ASQ/ACQ/PRP
+  frames, real Identify execution + completion poll, and removal of the fake
+  guest shim. No real-device measurement yet.

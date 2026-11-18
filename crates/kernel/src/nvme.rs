@@ -137,6 +137,32 @@ pub const NVME_AQA_ACQS_SHIFT: u32 = 16;
 /// `AQA` size field width (12 bits).
 pub const NVME_AQA_SIZE_MASK: u32 = 0xFFF;
 
+/// NVMe controller register: `AQA` (admin queue attributes).
+pub const NVME_REG_AQA: u32 = 0x24;
+/// NVMe controller register: `ASQ` (admin submission-queue base, 64-bit).
+pub const NVME_REG_ASQ: u32 = 0x28;
+/// NVMe controller register: `ACQ` (admin completion-queue base, 64-bit).
+pub const NVME_REG_ACQ: u32 = 0x30;
+/// First doorbell in the BAR0 doorbell region: admin SQ0 tail.
+pub const NVME_SQ0_TAIL_DOORBELL: u32 = 0x1000;
+/// `CAP.DSTRD` shift: the doorbell stride is `4 << DSTRD` bytes.
+pub const NVME_CAP_DSTRD_SHIFT: u32 = 32;
+/// `CAP.DSTRD` mask.
+pub const NVME_CAP_DSTRD_MASK: u64 = 0xF << NVME_CAP_DSTRD_SHIFT;
+/// Queue base addresses the controller DMAs to must be 4 KiB aligned.
+pub const NVME_QUEUE_ALIGN: u64 = 0x1000;
+
+/// CQE dword 3: command identifier (bytes 12..14).
+pub const NVME_CQE_CID_OFFSET: usize = 12;
+/// CQE dword 3: status word (bytes 14..16).
+pub const NVME_CQE_STATUS_OFFSET: usize = 14;
+/// CQE status word: phase tag (bit 0).
+pub const NVME_CQE_PHASE_BIT: u16 = 1 << 0;
+/// CQE status word: the status field starts at bit 1.
+pub const NVME_CQE_STATUS_SHIFT: u16 = 1;
+/// CQE status word: 15-bit status field mask after the shift.
+pub const NVME_CQE_STATUS_MASK: u16 = 0x7FFF;
+
 /// Admin command opcode: Identify.
 pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
 /// Identify CNS value: Identify Controller (the admin identify this slice runs).
@@ -474,6 +500,14 @@ pub enum NvmeError {
     QueueNotConfigured,
     /// A requested admin queue depth is zero or exceeds `CAP.MQES + 1`.
     BadQueueDepth,
+    /// The admin queue registers were touched while `CC.EN=1` (forbidden).
+    ControllerEnabled,
+    /// A queue base address is zero or not 4 KiB aligned.
+    BadQueueAddress,
+    /// A doorbell tail index is outside `0..depth`.
+    BadDoorbell,
+    /// A completion queue entry was shorter than [`NVME_CQE_LEN`].
+    CompletionMalformed,
     /// `CSTS.RDY` never asserted within the caller-supplied poll bound.
     EnableTimeout,
 }
@@ -762,6 +796,187 @@ fn wait_ready<M: Mmio>(mmio: &M, max_polls: u32) -> Result<NvmeRegisters, NvmeEr
         }
         polls = polls.saturating_add(1);
         core::hint::spin_loop();
+    }
+}
+
+/// Offset of the admin completion-queue head doorbell (`CQ0HDBL`).
+///
+/// The doorbell region strides by `4 << CAP.DSTRD`: the admin submission-queue
+/// tail is first, and the admin completion-queue head is one stride later.
+#[must_use]
+pub fn cq0_head_doorbell(cap: u64) -> u32 {
+    let stride = 4u32 << ((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT);
+    NVME_SQ0_TAIL_DOORBELL + stride
+}
+
+/// Program the admin queue registers (`AQA`, `ASQ`, `ACQ`) while `CC.EN=0`.
+///
+/// `asq_phys`/`acq_phys` are the controller-visible physical (identity-mapped)
+/// base addresses of the queue allocations: both must be non-zero and 4 KiB
+/// aligned, because the controller DMA engine never sees a virtual or stack
+/// address (REVIEW #1071). Writes go out in spec order (`AQA`, then `ASQ`, then
+/// `ACQ`); a controller that is already enabled is refused rather than having
+/// its queue registers silently ignored.
+pub fn program_admin_queues<M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    geometry: &AdminQueueGeometry,
+    asq_phys: u64,
+    acq_phys: u64,
+) -> Result<(), NvmeError> {
+    if asq_phys == 0
+        || acq_phys == 0
+        || asq_phys & (NVME_QUEUE_ALIGN - 1) != 0
+        || acq_phys & (NVME_QUEUE_ALIGN - 1) != 0
+    {
+        return Err(NvmeError::BadQueueAddress);
+    }
+    let cc = mmio
+        .read_u32(NVME_REG_CC)
+        .ok_or(NvmeError::UnreadableRegisters)?;
+    if cc & NVME_CC_EN != 0 {
+        return Err(NvmeError::ControllerEnabled);
+    }
+    if !mmio.write_u32(NVME_REG_AQA, geometry.aqa) {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    if !mmio.write_u32(NVME_REG_ASQ, asq_phys as u32)
+        || !mmio.write_u32(NVME_REG_ASQ + 4, (asq_phys >> 32) as u32)
+        || !mmio.write_u32(NVME_REG_ACQ, acq_phys as u32)
+        || !mmio.write_u32(NVME_REG_ACQ + 4, (acq_phys >> 32) as u32)
+    {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    Ok(())
+}
+
+/// Ring the admin submission-queue tail doorbell with `tail`.
+///
+/// Refuses a `tail` outside `0..depth`. A seq-cst compiler fence precedes the
+/// doorbell store so the caller's SQE bytes cannot be reordered after the
+/// notification (REVIEW #1071); the caller still owns the volatile SQE write.
+pub fn ring_admin_sq<W: MmioWrite>(mmio: &mut W, tail: u16, depth: u16) -> Result<(), NvmeError> {
+    if depth == 0 || tail >= depth {
+        return Err(NvmeError::BadDoorbell);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    if !mmio.write_u32(NVME_SQ0_TAIL_DOORBELL, u32::from(tail)) {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    Ok(())
+}
+
+/// Raw 16-bit status word from a 16-byte completion queue entry.
+#[must_use]
+pub fn cqe_status_word(cqe: &[u8]) -> Option<u16> {
+    if cqe.len() < NVME_CQE_LEN {
+        return None;
+    }
+    Some(u16::from_le_bytes([
+        cqe[NVME_CQE_STATUS_OFFSET],
+        cqe[NVME_CQE_STATUS_OFFSET + 1],
+    ]))
+}
+
+/// Phase tag carried by a completion queue entry.
+#[must_use]
+pub fn cqe_phase(cqe: &[u8]) -> Option<bool> {
+    Some(cqe_status_word(cqe)? & NVME_CQE_PHASE_BIT != 0)
+}
+
+/// Command identifier carried by a completion queue entry.
+#[must_use]
+pub fn cqe_command_id(cqe: &[u8]) -> Option<u16> {
+    if cqe.len() < NVME_CQE_LEN {
+        return None;
+    }
+    Some(u16::from_le_bytes([
+        cqe[NVME_CQE_CID_OFFSET],
+        cqe[NVME_CQE_CID_OFFSET + 1],
+    ]))
+}
+
+/// One parsed admin completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminCompletion {
+    /// Command identifier the submission carried.
+    pub command_id: u16,
+    /// Phase tag the controller set.
+    pub phase: bool,
+    /// Raw 16-bit status word (phase tag in bit 0, status field above it).
+    pub status: u16,
+}
+
+impl AdminCompletion {
+    /// Status field with the phase bit removed (`0` means success).
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        (self.status >> NVME_CQE_STATUS_SHIFT) & NVME_CQE_STATUS_MASK
+    }
+
+    /// Whether the controller reported success (status field zero).
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        self.status_code() == 0
+    }
+}
+
+/// Phase-tracking admin completion-queue consumer.
+///
+/// The first pass expects phase `1`; [`Self::take`] flips the phase every time
+/// the head wraps, so an entry left over from the previous pass is never
+/// accepted as a fresh completion (REVIEW #1071 risk 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminCompletionQueue {
+    head: u16,
+    depth: u16,
+    phase: bool,
+}
+
+impl AdminCompletionQueue {
+    /// New consumer for a `depth`-entry completion queue (phase starts at `1`).
+    pub fn new(depth: u16) -> Result<Self, NvmeError> {
+        if depth == 0 {
+            return Err(NvmeError::BadQueueDepth);
+        }
+        Ok(Self {
+            head: 0,
+            depth,
+            phase: true,
+        })
+    }
+
+    /// Next entry index the consumer will read.
+    #[must_use]
+    pub const fn head(&self) -> u16 {
+        self.head
+    }
+
+    /// Current expected phase tag (`true` on the first pass).
+    #[must_use]
+    pub const fn phase(&self) -> bool {
+        self.phase
+    }
+
+    /// Parse the CQE at the head if it belongs to the current pass.
+    ///
+    /// `Ok(None)` means the entry still carries the previous phase (not yet
+    /// produced); a short buffer is [`NvmeError::CompletionMalformed`].
+    pub fn take(&mut self, cqe: &[u8]) -> Result<Option<AdminCompletion>, NvmeError> {
+        let phase = cqe_phase(cqe).ok_or(NvmeError::CompletionMalformed)?;
+        if phase != self.phase {
+            return Ok(None);
+        }
+        let command_id = cqe_command_id(cqe).ok_or(NvmeError::CompletionMalformed)?;
+        let status = cqe_status_word(cqe).ok_or(NvmeError::CompletionMalformed)?;
+        self.head = (self.head + 1) % self.depth;
+        if self.head == 0 {
+            self.phase = !self.phase;
+        }
+        Ok(Some(AdminCompletion {
+            command_id,
+            phase,
+            status,
+        }))
     }
 }
 
@@ -1504,5 +1719,201 @@ mod tests {
             .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 24..=31 | 40))
             .count();
         assert_eq!(reserved, 0);
+    }
+
+    struct QueueController {
+        cc: u32,
+        aqa_ok: bool,
+        writes: std::vec::Vec<(u32, u32)>,
+    }
+
+    impl QueueController {
+        fn new(cc: u32) -> Self {
+            Self {
+                cc,
+                aqa_ok: true,
+                writes: std::vec::Vec::new(),
+            }
+        }
+    }
+
+    impl Mmio for QueueController {
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            match offset {
+                NVME_REG_CC => Some(self.cc),
+                NVME_REG_CSTS => Some(0),
+                _ => None,
+            }
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            match offset {
+                NVME_REG_CAP => Some(0x03FF),
+                _ => None,
+            }
+        }
+    }
+
+    impl MmioWrite for QueueController {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if offset == NVME_REG_AQA && !self.aqa_ok {
+                return false;
+            }
+            self.writes.push((offset, value));
+            true
+        }
+    }
+
+    fn cqe(cid: u16, status_field: u16, phase: bool) -> [u8; NVME_CQE_LEN] {
+        let mut entry = [0u8; NVME_CQE_LEN];
+        entry[NVME_CQE_CID_OFFSET..NVME_CQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+        let phase_bit = if phase { NVME_CQE_PHASE_BIT } else { 0 };
+        let status = (status_field << NVME_CQE_STATUS_SHIFT) | phase_bit;
+        entry[NVME_CQE_STATUS_OFFSET..NVME_CQE_STATUS_OFFSET + 2]
+            .copy_from_slice(&status.to_le_bytes());
+        entry
+    }
+
+    #[test]
+    fn completion_queue_starts_at_phase_one() {
+        let cq = AdminCompletionQueue::new(4).unwrap();
+        assert!(cq.phase());
+        assert_eq!(cq.head(), 0);
+    }
+
+    #[test]
+    fn completion_queue_rejects_previous_phase_entry() {
+        let mut cq = AdminCompletionQueue::new(4).unwrap();
+        assert_eq!(cq.take(&cqe(7, 0, false)).unwrap(), None);
+        let done = cq.take(&cqe(7, 0, true)).unwrap().unwrap();
+        assert_eq!(done.command_id, 7);
+        assert!(done.succeeded());
+        assert!(done.phase);
+        assert_eq!(cq.head(), 1);
+    }
+
+    #[test]
+    fn completion_queue_flips_phase_when_head_wraps() {
+        let mut cq = AdminCompletionQueue::new(2).unwrap();
+        assert!(cq.take(&cqe(1, 0, true)).unwrap().is_some());
+        assert!(cq.take(&cqe(2, 0, true)).unwrap().is_some());
+        assert_eq!(cq.head(), 0);
+        assert!(!cq.phase());
+        assert_eq!(cq.take(&cqe(3, 0, true)).unwrap(), None);
+        assert_eq!(cq.take(&cqe(3, 0, false)).unwrap().unwrap().command_id, 3);
+    }
+
+    #[test]
+    fn completion_queue_rejects_zero_depth_and_short_entry() {
+        assert_eq!(AdminCompletionQueue::new(0), Err(NvmeError::BadQueueDepth));
+        let mut cq = AdminCompletionQueue::new(4).unwrap();
+        assert_eq!(
+            cq.take(&[0u8; NVME_CQE_LEN - 1]),
+            Err(NvmeError::CompletionMalformed)
+        );
+    }
+
+    #[test]
+    fn completion_status_code_ignores_phase_bit() {
+        let ok = AdminCompletionQueue::new(4)
+            .unwrap()
+            .take(&cqe(1, 0, true))
+            .unwrap()
+            .unwrap();
+        assert!(ok.succeeded());
+        assert_eq!(ok.status_code(), 0);
+        let bad = AdminCompletionQueue::new(4)
+            .unwrap()
+            .take(&cqe(1, 0x123, true))
+            .unwrap()
+            .unwrap();
+        assert!(!bad.succeeded());
+        assert_eq!(bad.status_code(), 0x123);
+    }
+
+    #[test]
+    fn program_admin_queues_writes_registers_in_spec_order() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut c = QueueController::new(cc);
+        program_admin_queues(
+            &mut c,
+            &geometry,
+            0x0000_0001_2345_6000,
+            0x0000_0002_3456_7000,
+        )
+        .unwrap();
+        assert_eq!(
+            c.writes,
+            std::vec![
+                (NVME_REG_AQA, 0x000F_000F),
+                (NVME_REG_ASQ, 0x2345_6000),
+                (NVME_REG_ASQ + 4, 0x0000_0001),
+                (NVME_REG_ACQ, 0x3456_7000),
+                (NVME_REG_ACQ + 4, 0x0000_0002),
+            ]
+        );
+    }
+
+    #[test]
+    fn program_admin_queues_refuses_enabled_controller_without_writing() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut c = QueueController::new(cc | NVME_CC_EN);
+        assert_eq!(
+            program_admin_queues(&mut c, &geometry, 0x1000, 0x2000),
+            Err(NvmeError::ControllerEnabled)
+        );
+        assert!(c.writes.is_empty());
+    }
+
+    #[test]
+    fn program_admin_queues_requires_page_aligned_nonzero_bases() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut c = QueueController::new(cc);
+        assert_eq!(
+            program_admin_queues(&mut c, &geometry, 0, 0x2000),
+            Err(NvmeError::BadQueueAddress)
+        );
+        assert_eq!(
+            program_admin_queues(&mut c, &geometry, 0x1000, 0x2001),
+            Err(NvmeError::BadQueueAddress)
+        );
+        assert!(c.writes.is_empty());
+    }
+
+    #[test]
+    fn program_admin_queues_fails_closed_when_aqa_unwritable() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut c = QueueController::new(cc);
+        c.aqa_ok = false;
+        assert_eq!(
+            program_admin_queues(&mut c, &geometry, 0x1000, 0x2000),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        assert!(c.writes.is_empty());
+    }
+
+    #[test]
+    fn ring_admin_sq_writes_tail_and_rejects_out_of_range() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let mut c = QueueController::new(cc);
+        ring_admin_sq(&mut c, 3, 16).unwrap();
+        assert_eq!(c.writes, std::vec![(NVME_SQ0_TAIL_DOORBELL, 3)]);
+        let mut c = QueueController::new(cc);
+        assert_eq!(ring_admin_sq(&mut c, 16, 16), Err(NvmeError::BadDoorbell));
+        assert_eq!(ring_admin_sq(&mut c, 0, 0), Err(NvmeError::BadDoorbell));
+        assert!(c.writes.is_empty());
+    }
+
+    #[test]
+    fn completion_head_doorbell_respects_cap_dstrd() {
+        assert_eq!(cq0_head_doorbell(0), 0x1004);
+        assert_eq!(
+            cq0_head_doorbell(2u64 << NVME_CAP_DSTRD_SHIFT),
+            NVME_SQ0_TAIL_DOORBELL + (4 << 2)
+        );
     }
 }
