@@ -8318,3 +8318,33 @@ Format per entry (per `implementation-guide.md` §31):
   `discover`. #76 live half still owed: caller-abort pin (F3), zeroing the real
   `FrameAllocator` frames before program (pre-fill test through the call site),
   live ECAM/BootInfo wiring, doorbell/CQ poll, real Identify, QEMU.
+
+## S13 gate provenance: pin src=fixture on the NVME line (REVIEW #1090) (2026-11-17)
+
+- **Decision:** carry provenance in the emitted discovery line. Add
+  `NvmeSource { Fixture, Hardware }` and make `write_nvme_line(result, source,
+  emit)` emit `NVME ok=1 src=fixture ...` (or `src=hw`). The boot call site
+  passes `NvmeSource::Fixture`; `boot-uefi.ps1` now hard-requires
+  `src=fixture` and the gate-test rejects `src=hw` and a missing `src`.
+- **Why:** REVIEW #1090: `NVME ok=1 ... mn=BASEO-NVME-FAKE...` came from the
+  fake `RegisterShim` + compiled fixture, so a green QEMU gate could not be
+  distinguished from the real #76 path (real ECAM + enable + admin Identify).
+  The provenance token makes `ok=1` unambiguous: it flips to `src=hw` only when
+  slice 2 wires real hardware, and the gate fails closed until that pin is
+  intentionally bumped.
+- **Alternatives:** keep the shim and rely on the `BASEOFAKE` serial (rejected:
+  cosmetic, a future fixture could reuse it); a separate `NVME-SRC` line
+  (rejected: extra parser surface for a single token).
+- **Failure model:** unchanged; `ok=0` still emits the bare stable line.
+- **Tests added:** `write_nvme_line_pins_provenance_token` (fixture vs hw
+  tokens); gate cases `NV-good`/`NV-srchw`/`NV-srcmissing` plus every existing
+  negative re-pinned with `src=fixture`.
+- **Expected:** nvme 70 + 1 = 71; full kernel 408 + 1 = 409 / 0 failed / 1
+  ignored; fmt + clippy clean; gate-test 207/207.
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel nvme` = 71
+  passed / 0 failed; full `cargo test -p baseos-kernel` = 409 passed / 0 failed
+  / 1 ignored; `cargo fmt --all -- --check` exit 0; `cargo clippy
+  -p baseos-kernel --all-targets -- -D warnings` clean;
+  `test-boot-uefi-gates.ps1` = GATE TEST PASS (207/207).
+- **Final:** `NVME ok=1` now names its source. #76 stays active until the line
+  says `src=hw` with real FrameAllocator-backed admin frames and a real Identify.

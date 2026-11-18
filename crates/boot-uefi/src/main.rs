@@ -60,8 +60,8 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, RegisterShim, PCI_BAR0_OFFSET,
-    PCI_CLASS_OFFSET,
+    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, NvmeSource, RegisterShim,
+    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET,
 };
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
@@ -5309,11 +5309,14 @@ fn probe_block_device<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(
 
 /// S13 slice1 (board #75): run the host-first NVMe discovery path against the
 /// guest-visible fake ECAM/register/identify shims, then emit
-/// `NVME ok=<0|1> ...` (`ok=0` on any fail-closed discovery error).
+/// `NVME ok=<0|1> src=fixture ...` (`ok=0` on any fail-closed discovery
+/// error). The `src=fixture` provenance is deliberate: slice 2 (board #76)
+/// must flip it to `src=hw` only when the real ECAM/enable/Identify path is
+/// wired, so a green gate can never be mistaken for shipped hardware support.
 #[cfg(not(test))]
 fn probe_nvme_discovery<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
     let result = discover(&NVME_ECAM, &NVME_REGS, &NVME_IDENTIFY);
-    write_nvme_line(result, emit)
+    write_nvme_line(result, NvmeSource::Fixture, emit)
 }
 
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,

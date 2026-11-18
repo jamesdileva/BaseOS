@@ -1248,21 +1248,44 @@ fn ascii_field(field: &[u8]) -> bool {
     field[..end].iter().all(|&b| (0x20..=0x7E).contains(&b))
 }
 
-/// Emit `NVME ok=<0|1> ...` for a discovery attempt (S13 slice1 guest proof).
+/// Provenance of a discovery result, pinned into the emitted line so a green
+/// `NVME ok=1` can never be misread as "real hardware shipped" (board #76).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NvmeSource {
+    /// Compiled fixture ECAM/register/Identify shims (S13 slice1 host proof).
+    Fixture,
+    /// Real PCIe ECAM window + controller enable + admin Identify (S13 slice2).
+    Hardware,
+}
+
+impl NvmeSource {
+    const fn token(self) -> &'static str {
+        match self {
+            NvmeSource::Fixture => "fixture",
+            NvmeSource::Hardware => "hw",
+        }
+    }
+}
+
+/// Emit `NVME ok=<0|1> ...` for a discovery attempt (S13 guest proof).
 ///
-/// On success the line carries every parsed field so a gate can pin them:
-/// `NVME ok=1 bdf=<raw> vs=0x<..> cc=0x<..> csts=0x<..> vid=0x<..>
-/// ssvid=0x<..> mqes=<n> mdts=<n> sn=<ascii> mn=<ascii>`. On any fail-closed
-/// error it emits `NVME ok=0` (the specific error is available to the caller,
-/// not printed, so the line stays a stable gate shape).
+/// On success the line carries its provenance (`src=fixture` vs `src=hw`) plus
+/// every parsed field so a gate can pin them: `NVME ok=1 src=<..> bdf=<raw>
+/// vs=0x<..> cc=0x<..> csts=0x<..> vid=0x<..> ssvid=0x<..> mqes=<n> mdts=<n>
+/// sn=<ascii> mn=<ascii>`. On any fail-closed error it emits `NVME ok=0` (the
+/// specific error is available to the caller, not printed, so the line stays a
+/// stable gate shape).
 pub fn write_nvme_line<E>(
     result: Result<NvmeDiscovery, NvmeError>,
+    source: NvmeSource,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     let Ok(discovery) = result else {
         return write_str(emit, "NVME ok=0\n");
     };
-    write_str(emit, "NVME ok=1 bdf=")?;
+    write_str(emit, "NVME ok=1 src=")?;
+    write_str(emit, source.token())?;
+    write_str(emit, " bdf=")?;
     write_u64_dec(emit, u64::from(discovery.function.bdf.raw()))?;
     write_str(emit, " vs=")?;
     write_u64_hex(emit, u64::from(discovery.registers.version))?;
@@ -1498,9 +1521,12 @@ mod tests {
         );
     }
 
-    fn collect(result: Result<NvmeDiscovery, NvmeError>) -> std::string::String {
+    fn collect(
+        source: NvmeSource,
+        result: Result<NvmeDiscovery, NvmeError>,
+    ) -> std::string::String {
         let mut out = std::vec::Vec::new();
-        write_nvme_line::<core::convert::Infallible>(result, &mut |b| {
+        write_nvme_line::<core::convert::Infallible>(result, source, &mut |b| {
             out.push(b);
             Ok(())
         })
@@ -1513,17 +1539,31 @@ mod tests {
         let id = good_identify();
         let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
         assert_eq!(
-            collect(Ok(found)),
-            "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 \
+            collect(NvmeSource::Fixture, Ok(found)),
+            "NVME ok=1 src=fixture bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 \
              ssvid=0x1b36 mqes=1023 mdts=5 \
              sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ\n"
         );
     }
 
     #[test]
+    fn write_nvme_line_pins_provenance_token() {
+        let id = good_identify();
+        let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
+        assert!(collect(NvmeSource::Fixture, Ok(found)).contains(" src=fixture "));
+        assert!(collect(NvmeSource::Hardware, Ok(found)).contains(" src=hw "));
+    }
+
+    #[test]
     fn write_nvme_line_fails_closed_on_error() {
-        assert_eq!(collect(Err(NvmeError::NoController)), "NVME ok=0\n");
-        assert_eq!(collect(Err(NvmeError::BadBar)), "NVME ok=0\n");
+        assert_eq!(
+            collect(NvmeSource::Fixture, Err(NvmeError::NoController)),
+            "NVME ok=0\n"
+        );
+        assert_eq!(
+            collect(NvmeSource::Hardware, Err(NvmeError::BadBar)),
+            "NVME ok=0\n"
+        );
     }
 
     fn mcfg_table(base: u64, bus_start: u8, bus_end: u8) -> std::vec::Vec<u8> {
