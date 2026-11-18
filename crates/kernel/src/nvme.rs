@@ -2241,6 +2241,48 @@ mod tests {
     }
 
     #[test]
+    fn bring_up_admin_fails_closed_on_mid_queue_register_refusal() {
+        let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();
+
+        // ASQ high half refuses after AQA + ASQ low landed: ACQ is never
+        // attempted, so a partial ASQ program cannot leave a half-set pointer
+        // that a later enable would latch.
+        let mut c = LiveOrderController::refusing(NVME_REG_ASQ + 4);
+        assert_eq!(
+            bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        assert_eq!(
+            c.writes,
+            std::vec![
+                (NVME_REG_CC, cc_template),
+                (NVME_REG_AQA, 0x000F_000F),
+                (NVME_REG_ASQ, 0x1000),
+            ]
+        );
+        assert_eq!(c.cc & NVME_CC_EN, 0);
+
+        // ACQ low refuses after both ASQ halves landed: ACQ high is never
+        // attempted.
+        let mut c = LiveOrderController::refusing(NVME_REG_ACQ);
+        assert_eq!(
+            bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        assert_eq!(
+            c.writes,
+            std::vec![
+                (NVME_REG_CC, cc_template),
+                (NVME_REG_AQA, 0x000F_000F),
+                (NVME_REG_ASQ, 0x1000),
+                (NVME_REG_ASQ + 4, 0),
+            ]
+        );
+        assert_eq!(c.cc & NVME_CC_EN, 0);
+    }
+
+    #[test]
     fn bring_up_admin_from_disabled_controller_skips_leading_cc_write() {
         let cc_template = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
         let geometry = AdminQueueGeometry::new(16, cc_template, 0x03FF).unwrap();

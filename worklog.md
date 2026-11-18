@@ -8241,3 +8241,31 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** both fail-closed branches of `bring_up_admin` are pinned. #76
   live half next: the live caller must treat any `bring_up_admin` error as
   fatal (REVIEW #1081 F3) and state that at the call site.
+
+## S13 slice2c follow-up: pin the ASQ/ACQ refusal arm (REVIEW #1083 LOW) (2026-11-17)
+
+- **Decision:** Add `bring_up_admin_fails_closed_on_mid_queue_register_refusal`
+  using the existing `LiveOrderController.refuse` hook. It pins the second
+  `program_admin_queues` failure arm that the AQA-only tests never reached:
+  `ASQ+4` refuses after `AQA` + `ASQ` low landed (writes exactly
+  `[(CC, cc_template), (AQA, 0x000F_000F), (ASQ, 0x1000)]`, no ACQ write,
+  `CC.EN` clear) and `ACQ` low refuses after both ASQ halves landed (writes
+  exactly `[(CC, cc_template), (AQA, ...), (ASQ, ...), (ASQ+4, 0)]`, no ACQ-high
+  write, `CC.EN` clear). Fail-closed means the partial register writes end in
+  `Err(UnwritableRegisters)` with `CC.EN=0`, so a later enable never latches a
+  half-set queue pointer.
+- **Why:** REVIEW #1083 LOW: the worklog "queue programming fails closed" claim
+  was only proven for the AQA branch; the ASQ/ACQ partial-write short-circuit
+  had no test, so the failure model was one-of-three truthful.
+- **Alternatives:** add a second bespoke mock (rejected: the `refuse` hook
+  already models an unwritable register); assert only the error (rejected: no
+  proof that ACQ was skipped).
+- **Failure model:** unchanged; tests only, no production code touched.
+- **Expected:** nvme subset 63 + 1 = 64; full kernel lib 401 + 1 = 402 passed /
+  0 failed / 1 ignored; fmt + clippy clean. Gates not re-run (kernel-only).
+- **Measured (2026-11-17, Win11):** `cargo test -p baseos-kernel nvme` = 64
+  passed / 0 failed; full `cargo test -p baseos-kernel` = 402 passed / 0 failed
+  / 1 ignored; `cargo fmt --all -- --check` exit 0; `cargo clippy --all-targets
+  -p baseos-kernel -- -D warnings` clean.
+- **Final:** all three queue registers' fail-closed arms are pinned. #76 live
+  half next.
