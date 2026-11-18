@@ -648,9 +648,13 @@ pub struct AdminQueueGeometry {
 impl AdminQueueGeometry {
     /// Derive the geometry from a prepared `CC` and a 1-based `depth`.
     ///
-    /// `cap_mqes` is `CAP.MQES` (zero-based), so the maximum depth is
-    /// `cap_mqes + 1`. Both queue entry sizes must be the standard encodings
-    /// ([`NVME_CC_IOSQES_6`]/[`NVME_CC_IOCQES_4`]); anything else is
+    /// `cap_mqes` is `CAP.MQES` (zero-based), so the controller's maximum depth
+    /// is `cap_mqes + 1`. The depth is further capped at
+    /// [`NVME_AQA_SIZE_MASK`]`+ 1` (4096), the largest value `AQA.ASQS`/`ACQS`
+    /// can encode, so the programmed queue size and the allocated `sq_bytes`/
+    /// `cq_bytes` can never disagree (a large `CAP.MQES` must not silently
+    /// truncate a deeper request). Both queue entry sizes must be the standard
+    /// encodings ([`NVME_CC_IOSQES_6`]/[`NVME_CC_IOCQES_4`]); anything else is
     /// [`NvmeError::QueueNotConfigured`], never a silently different stride.
     pub fn new(depth: u16, cc: u32, cap_mqes: u16) -> Result<Self, NvmeError> {
         if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_6
@@ -658,12 +662,15 @@ impl AdminQueueGeometry {
         {
             return Err(NvmeError::QueueNotConfigured);
         }
-        if depth == 0 || depth > cap_mqes.saturating_add(1) {
+        if depth == 0
+            || depth > cap_mqes.saturating_add(1)
+            || u32::from(depth) > NVME_AQA_SIZE_MASK + 1
+        {
             return Err(NvmeError::BadQueueDepth);
         }
         let sq_entry_len = 1usize << ((cc & NVME_CC_IOSQES_MASK) >> NVME_CC_IOSQES_SHIFT);
         let cq_entry_len = 1usize << ((cc & NVME_CC_IOCQES_MASK) >> NVME_CC_IOCQES_SHIFT);
-        let zero_based = u32::from(depth - 1) & NVME_AQA_SIZE_MASK;
+        let zero_based = u32::from(depth - 1);
         Ok(Self {
             depth,
             sq_entry_len,
@@ -1460,6 +1467,19 @@ mod tests {
             Err(NvmeError::BadQueueDepth)
         );
         assert!(AdminQueueGeometry::new(3, cc, 2).is_ok());
+    }
+
+    #[test]
+    fn admin_queue_geometry_rejects_depth_beyond_aqa_encoding() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        assert_eq!(
+            AdminQueueGeometry::new(4097, cc, 0xFFFF),
+            Err(NvmeError::BadQueueDepth)
+        );
+        let max = AdminQueueGeometry::new(4096, cc, 0xFFFF).expect("4096 fits AQA");
+        assert_eq!(max.aqa, 0x0FFF_0FFF);
+        assert_eq!(max.sq_bytes, 4096 * 64);
+        assert_eq!(max.cq_bytes, 4096 * 16);
     }
 
     #[test]

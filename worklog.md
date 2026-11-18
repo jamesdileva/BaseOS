@@ -8067,3 +8067,23 @@ Format per entry (per `implementation-guide.md` §31):
   `BootInfo`, mapping the ECAM window, write-through `MmioWrite`,
   AQA/ASQ/ACQ programming while `CC.EN=0`, doorbell + completion polling, real
   Identify execution, and removal of the fake guest shim.
+## S13 slice2b review fix (REVIEW #1069): AQA depth cap (2026-11-17)
+
+- **Decision:** reject AdminQueueGeometry::new depths above
+  NVME_AQA_SIZE_MASK + 1 (4096) with BadQueueDepth, and drop the
+  & NVME_AQA_SIZE_MASK truncation so a large CAP.MQES can never yield an
+  qa that disagrees with sq_bytes/cq_bytes.
+- **Why:** AQA.ASQS/ACQS are 12-bit fields; with CAP.MQES up to 0xFFFF a
+  depth like 4097 passed the range guard but encoded qa = 0 (controller sees
+  depth 1) — the silent allocation-vs-programmed-size mismatch the geometry
+  struct exists to prevent.
+- **Alternatives:** keep the mask and document the truncation (rejected: still
+  silently mismatched); clamp the depth to 4096 (rejected: silently changes the
+  caller's allocation).
+- **Expected:** one new fail-closed test at 4097 plus a 4096 boundary pin; nvme
+  subset 42 passed, fmt/clippy clean, no guest serial change so gates 205/205.
+- **Measured (2026-11-17, Win11):** cargo test -p baseos-kernel --lib nvme =
+  42 passed / 0 failed; cargo fmt --all -- --check clean; cargo clippy -p
+  baseos-kernel --all-targets -- -D warnings clean; no guest path touched.
+- **Final:** AQA and sq_bytes/cq_bytes cannot disagree for any accepted
+  depth. Slice 2b live half unchanged and still owed.
