@@ -8514,3 +8514,33 @@ Format per entry (per `implementation-guide.md` §31):
   `src=hw` provider (MmioWindowReader over mapped ECAM) is still owed, and its
   positive gate lock must bind `src=hw` to hw-observed identity.
 
+
+## S13 seal the discovery token emitter (REVIEW #1103 F1) (2026-11-18)
+
+- **Decision:** make `NvmeDiscovery::source` crate-private (`pub(crate)`) and
+  expose `pub const fn source(&self) -> NvmeSource` instead of the public
+  field. `boot-uefi` never read the field, so the only public access is now
+  the read-only accessor.
+- **Why:** the provider seal stopped a host backend from *declaring* hardware,
+  but the emitter was still externally writable: an external crate could take
+  a fixture result from `discover`, set `source = Hardware`, and hand it to
+  `write_nvme_line` to print `NVME ok=1 src=hw` with no hardware provider.
+  That is the same "host cannot claim hw" property one layer up.
+- **Alternatives:** leave the field and rely on review (rejected: the unsafe
+  surface is invisible at the call site); add a private witness type (rejected:
+  the privacy fence is smaller and gives the same compile-time guarantee).
+- **Failure model:** compile-time only. External assignment to `.source`
+  fails with E0616 ("field is private"); in-crate tests that intentionally
+  relabel a fixture still compile because they are inside the crate.
+- **Tests added:** `compile_fail` doctest on `NvmeDiscovery` locks external
+  field writes; verified it fails for the right reason (E0616 private field)
+  by temporarily removing the fence. Existing reads use the new accessor.
+- **Expected:** nvme 74/74, full kernel 412/0/1 + 2 doc-tests; fmt + clippy
+  clean; gate-test 207/207 (no gate shape change).
+- **Measured (2026-11-18, Win11):** nvme 74/74; `cargo test -p baseos-kernel`
+  = 412 passed / 0 failed / 1 ignored plus 2 doc-tests passed; `cargo fmt
+  --all -- --check` exit 0; `cargo clippy -p baseos-kernel --all-targets --
+  -D warnings` clean; `test-boot-uefi-gates.ps1` = GATE TEST PASS (207/207).
+  No QEMU run (host-only visibility change).
+- **Final:** #1103 F1 closed. #76 stays active: the real `src=hw` provider
+  (MmioWindowReader over mapped ECAM) is still owed.

@@ -713,16 +713,40 @@ impl IdentifyController {
 }
 
 /// Successful discovery: the function, its registers, and its identity.
+///
+/// # Provenance
+///
+/// [`source`](NvmeDiscovery::source) is readable but not externally writable:
+/// the field stays crate-private and callers use the accessor. Otherwise an
+/// external crate could take a fixture result and relabel it `src=hw` before
+/// handing it to [`write_nvme_line`], defeating the provider seal one layer up
+/// (REVIEW #1103 F1). This fence does not compile from outside the crate:
+///
+/// ```compile_fail
+/// use baseos_kernel::nvme::{NvmeDiscovery, NvmeSource};
+///
+/// fn relabel(found: &mut NvmeDiscovery) {
+///     found.source = NvmeSource::Hardware;
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeDiscovery {
     /// Provenance derived from the providers that produced this result.
-    pub source: NvmeSource,
+    pub(crate) source: NvmeSource,
     /// Located PCI function.
     pub function: NvmeFunction,
     /// Registers read from BAR0.
     pub registers: NvmeRegisters,
     /// Parsed Identify Controller fixed fields.
     pub identify: IdentifyController,
+}
+
+impl NvmeDiscovery {
+    /// Provenance derived from the providers that produced this result.
+    #[must_use]
+    pub const fn source(&self) -> NvmeSource {
+        self.source
+    }
 }
 
 /// Find the first function advertising the NVMe class code.
@@ -1612,7 +1636,7 @@ mod tests {
     fn discover_binds_source_from_providers() {
         let id = good_identify();
         let found = discover(&good_ecam(), &good_regs(), &id).unwrap();
-        assert_eq!(found.source, NvmeSource::Fixture);
+        assert_eq!(found.source(), NvmeSource::Fixture);
     }
 
     #[test]
@@ -1653,7 +1677,7 @@ mod tests {
         );
         let id = good_identify();
         assert_eq!(
-            discover(&reader, &good_regs(), &id).unwrap().source,
+            discover(&reader, &good_regs(), &id).unwrap().source(),
             NvmeSource::Fixture
         );
     }
