@@ -364,6 +364,57 @@ pub trait PhysWrite: provider_sealed::Sealed {
     fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool;
 }
 
+/// Identity-mapped physical read/write backend for post-`ExitBootServices`
+/// kernel code.
+///
+/// This is the only production backend that vouches for
+/// [`NvmeSource::Hardware`]: it dereferences the physical address directly, so
+/// it is valid only while that address is mapped in the active address space
+/// (the kernel's identity map). Discovery never uses it raw: the ECAM/BAR0
+/// windows are wrapped in [`EcamWindowReader`]/[`MmioWindowReader`], which add
+/// the bounds and alignment checks this backend cannot perform.
+///
+/// Misaligned dword accesses are refused (`None`/`false`) instead of being
+/// split or rounded, so a bad register offset fails closed. Address `0` is not
+/// special-cased: it is a real physical address and the window adapters reject
+/// it as a window base on their own.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdentityPhys;
+
+impl provider_sealed::Sealed for IdentityPhys {}
+
+impl PhysRead for IdentityPhys {
+    const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+    fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+        if addr & 3 != 0 {
+            return None;
+        }
+        let ptr = addr as *const u32;
+        // SAFETY: the caller guarantees `addr` is mapped in the active address
+        // space (identity-mapped kernel access). The alignment check above
+        // rejects an unaligned dword, and the read is volatile so the compiler
+        // cannot elide or reorder an MMIO register access.
+        Some(unsafe { core::ptr::read_volatile(ptr) })
+    }
+}
+
+impl PhysWrite for IdentityPhys {
+    const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+    fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool {
+        if addr & 3 != 0 {
+            return false;
+        }
+        let ptr = addr as *mut u32;
+        // SAFETY: the caller guarantees `addr` is mapped and writable in the
+        // active address space. The alignment check above rejects an unaligned
+        // dword, and the write is volatile so an MMIO doorbell is not elided.
+        unsafe { core::ptr::write_volatile(ptr, value) };
+        true
+    }
+}
+
 /// [`Ecam`] adapter over a validated [`EcamWindow`] and a [`PhysRead`] backend.
 ///
 /// Provenance is inherited from the backend ([`Ecam::SOURCE`] = `P::SOURCE`):
@@ -3234,5 +3285,54 @@ mod tests {
             ControllerCapabilities::from_cap(2u64 << NVME_CAP_DSTRD_SHIFT).admin_cq_head_doorbell(),
             NVME_SQ0_TAIL_DOORBELL + (4 << 2)
         );
+    }
+
+    /// Dword-aligned scratch "physical memory" for the identity backend tests.
+    #[repr(align(16))]
+    struct Scratch([u32; 8]);
+
+    #[test]
+    fn identity_phys_is_the_hardware_backend() {
+        assert_eq!(<IdentityPhys as PhysRead>::SOURCE, NvmeSource::Hardware);
+        assert_eq!(<IdentityPhys as PhysWrite>::SOURCE, NvmeSource::Hardware);
+    }
+
+    #[test]
+    fn identity_phys_round_trips_dwords() {
+        let mut scratch = Scratch([0; 8]);
+        let addr = scratch.0.as_mut_ptr() as u64;
+        let mut phys = IdentityPhys;
+        assert!(phys.write_u32_phys(addr + 4, 0xDEAD_BEEF));
+        assert_eq!(phys.read_u32_phys(addr + 4), Some(0xDEAD_BEEF));
+        assert_eq!(phys.read_u32_phys(addr), Some(0));
+    }
+
+    #[test]
+    fn identity_phys_refuses_misaligned_dwords() {
+        let mut scratch = Scratch([0; 8]);
+        let addr = scratch.0.as_mut_ptr() as u64;
+        let mut phys = IdentityPhys;
+        assert_eq!(phys.read_u32_phys(addr + 1), None);
+        assert_eq!(phys.read_u32_phys(addr + 2), None);
+        assert!(!phys.write_u32_phys(addr + 3, 1));
+        assert!(scratch.0.iter().all(|&w| w == 0), "refusal must not write");
+    }
+
+    #[test]
+    fn identity_phys_window_inherits_hardware_source() {
+        let mut scratch = Scratch([0; 8]);
+        scratch.0[0] = 0x0000_03FF;
+        scratch.0[1] = 0x0001_0300;
+        let base = scratch.0.as_mut_ptr() as u64;
+        let mut window = MmioWindowReader::new(base, 32, IdentityPhys).unwrap();
+        assert_eq!(
+            <MmioWindowReader<IdentityPhys> as Mmio>::SOURCE,
+            NvmeSource::Hardware
+        );
+        assert_eq!(window.read_u64(0), Some(0x0001_0300_0000_03FF));
+        assert!(window.write_u32(8, 0x0046_0000));
+        assert_eq!(window.read_u32(8), Some(0x0046_0000));
+        assert!(!window.write_u32(32, 1), "out-of-window write must fail");
+        assert_eq!(window.read_u32(36), None);
     }
 }
