@@ -35,9 +35,14 @@
 //!   (or an overflow) returns `None` (absent), matching the discovery
 //!   contract. Its [`Ecam::SOURCE`] is `P::SOURCE`, so the backend (not the
 //!   adapter) owns the hardware/fixture claim. The provenance-bearing reader
-//!   traits ([`Ecam`], [`Mmio`], [`PhysRead`]) are sealed, so a backend
-//!   compiled outside this crate cannot declare [`NvmeSource::Hardware`]
-//!   (REVIEW #1098 F2).
+//!   traits ([`Ecam`], [`Mmio`], [`PhysRead`], [`PhysWrite`]) are sealed, so a
+//!   backend compiled outside this crate cannot declare
+//!   [`NvmeSource::Hardware`] (REVIEW #1098 F2).
+//! - [`MmioWindowReader`] is the same adapter for the BAR0 register window,
+//!   adding [`MmioWrite`] over a [`PhysWrite`] backend. Live bring-up reads
+//!   and writes the controller registers through one bounded window rather
+//!   than raw pointer access, so an unmapped/out-of-window register fails
+//!   closed instead of scribbling on unrelated physical memory.
 //! - [`enable_controller`] writes the caller-supplied `CC` value (which must
 //!   already carry the admin queue entry sizes) with `CC.EN`, waits for
 //!   `CSTS.RDY` with a bounded poll count, and fails closed on a fatal status,
@@ -344,6 +349,21 @@ pub trait PhysRead: provider_sealed::Sealed {
     fn read_u32_phys(&self, addr: u64) -> Option<u32>;
 }
 
+/// Physical dword writer backing a real MMIO window.
+///
+/// `false` means the address is unmapped/unwritable and the caller MUST fail
+/// closed. Sealed like [`PhysRead`]: only this crate can provide a backend, so
+/// an external writer cannot self-declare [`NvmeSource::Hardware`].
+#[allow(private_bounds)]
+pub trait PhysWrite: provider_sealed::Sealed {
+    /// Provenance this backend vouches for. [`MmioWindowReader`] derives its
+    /// [`Mmio::SOURCE`] from this.
+    const SOURCE: NvmeSource;
+
+    /// Write `value` to the dword at physical address `addr`.
+    fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool;
+}
+
 /// [`Ecam`] adapter over a validated [`EcamWindow`] and a [`PhysRead`] backend.
 ///
 /// Provenance is inherited from the backend ([`Ecam::SOURCE`] = `P::SOURCE`):
@@ -394,6 +414,95 @@ impl<P: PhysRead> Ecam for EcamWindowReader<P> {
             return None;
         }
         self.phys.read_u32_phys(addr)
+    }
+}
+
+/// [`Mmio`] + [`MmioWrite`] adapter over a validated BAR0 window.
+///
+/// `base`/`len` are the controller's register window (BAR0 and its decoded
+/// size). Every access is bounds-checked against `[base, base + len)` and must
+/// be dword aligned, so a register offset that falls outside the mapped window
+/// returns `None`/`false` instead of touching unrelated physical memory.
+///
+/// Provenance is inherited from the backend ([`Mmio::SOURCE`] = `P::SOURCE`):
+/// the window only proves address translation, so it must not upgrade a
+/// fixture-backed access to a hardware claim.
+#[derive(Debug, Clone, Copy)]
+pub struct MmioWindowReader<P: PhysRead + PhysWrite> {
+    base: u64,
+    len: u64,
+    phys: P,
+}
+
+impl<P: PhysRead + PhysWrite> MmioWindowReader<P> {
+    /// Pair a non-empty window with a physical read/write backend.
+    ///
+    /// Rejects a zero base, a zero length, and a base/length pair whose end
+    /// overflows `u64`; the caller gets an error (`None`) instead of a window
+    /// whose bounds check can wrap.
+    #[must_use]
+    pub fn new(base: u64, len: u64, phys: P) -> Option<Self> {
+        if base == 0 || len == 0 || base.checked_add(len).is_none() {
+            return None;
+        }
+        Some(Self { base, len, phys })
+    }
+
+    /// Window base physical address.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Window length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the window covers no bytes (always false for a constructed one).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn addr(&self, offset: u32, width: u64) -> Option<u64> {
+        if offset & 3 != 0 {
+            return None;
+        }
+        let end = u64::from(offset).checked_add(width)?;
+        if end > self.len {
+            return None;
+        }
+        self.base.checked_add(u64::from(offset))
+    }
+}
+
+impl<P: PhysRead + PhysWrite> provider_sealed::Sealed for MmioWindowReader<P> {}
+
+impl<P: PhysRead + PhysWrite> Mmio for MmioWindowReader<P> {
+    const SOURCE: NvmeSource = <P as PhysRead>::SOURCE;
+
+    fn read_u32(&self, offset: u32) -> Option<u32> {
+        let addr = self.addr(offset, 4)?;
+        self.phys.read_u32_phys(addr)
+    }
+
+    fn read_u64(&self, offset: u32) -> Option<u64> {
+        let lo_addr = self.addr(offset, 8)?;
+        let hi_addr = lo_addr.checked_add(4)?;
+        let lo = u64::from(self.phys.read_u32_phys(lo_addr)?);
+        let hi = u64::from(self.phys.read_u32_phys(hi_addr)?);
+        Some((hi << 32) | lo)
+    }
+}
+
+impl<P: PhysRead + PhysWrite> MmioWrite for MmioWindowReader<P> {
+    fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+        let Some(addr) = self.addr(offset, 4) else {
+            return false;
+        };
+        self.phys.write_u32_phys(addr, value)
     }
 }
 
@@ -1921,6 +2030,57 @@ mod tests {
         }
     }
 
+    struct FlatMem {
+        base: u64,
+        words: std::vec::Vec<u32>,
+    }
+
+    impl provider_sealed::Sealed for FlatMem {}
+    impl PhysRead for FlatMem {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
+        fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+            let rel = addr.checked_sub(self.base)?;
+            let idx = usize::try_from(rel / 4).ok()?;
+            self.words.get(idx).copied()
+        }
+    }
+    impl PhysWrite for FlatMem {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
+        fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool {
+            let Some(rel) = addr.checked_sub(self.base) else {
+                return false;
+            };
+            let Ok(idx) = usize::try_from(rel / 4) else {
+                return false;
+            };
+            let Some(slot) = self.words.get_mut(idx) else {
+                return false;
+            };
+            *slot = value;
+            true
+        }
+    }
+
+    struct HardwareMem(FlatMem);
+
+    impl provider_sealed::Sealed for HardwareMem {}
+    impl PhysRead for HardwareMem {
+        const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+        fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+            self.0.read_u32_phys(addr)
+        }
+    }
+    impl PhysWrite for HardwareMem {
+        const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+        fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool {
+            self.0.write_u32_phys(addr, value)
+        }
+    }
+
     #[test]
     fn ecam_window_reader_maps_bus_relative_addresses() {
         let base = 0xE000_0000u64;
@@ -1954,6 +2114,81 @@ mod tests {
     fn ecam_window_rejects_zero_base_and_inverted_range() {
         assert!(EcamWindow::new(0, 0, 0).is_none());
         assert!(EcamWindow::new(0xE000_0000, 4, 3).is_none());
+    }
+
+    fn good_mmio_mem() -> MmioWindowReader<FlatMem> {
+        let base = 0xB000_0000u64;
+        let mut words = std::vec![0u32; 0x2000 / 4];
+        words[NVME_REG_CAP as usize / 4] = 0x03FF;
+        words[NVME_REG_CAP as usize / 4 + 1] = 0;
+        words[NVME_REG_VS as usize / 4] = 0x0001_0300;
+        words[NVME_REG_CC as usize / 4] = 0x0046_0000;
+        words[NVME_REG_CSTS as usize / 4] = NVME_CSTS_RDY;
+        MmioWindowReader::new(base, 0x2000, FlatMem { base, words }).unwrap()
+    }
+
+    #[test]
+    fn mmio_window_reader_maps_register_reads_and_writes() {
+        let mut reader = good_mmio_mem();
+        assert_eq!(reader.read_u64(NVME_REG_CAP), Some(0x03FF));
+        assert_eq!(reader.read_u32(NVME_REG_VS), Some(0x0001_0300));
+        assert_eq!(reader.read_u32(NVME_REG_CSTS), Some(NVME_CSTS_RDY));
+        assert!(reader.write_u32(NVME_REG_CC, NVME_CC_EN));
+        assert_eq!(reader.read_u32(NVME_REG_CC), Some(NVME_CC_EN));
+        assert!(reader.write_u32(NVME_REG_AQA, 0x00FF_00FF));
+        assert_eq!(reader.read_u32(NVME_REG_AQA), Some(0x00FF_00FF));
+    }
+
+    #[test]
+    fn mmio_window_reader_fails_closed_outside_window_or_misaligned() {
+        let mut reader = good_mmio_mem();
+        let past_end = 0x2000;
+        assert_eq!(reader.read_u32(past_end), None);
+        assert_eq!(reader.read_u32(0x1FFC), Some(0));
+        assert_eq!(reader.read_u64(0x1FFC), None);
+        assert_eq!(reader.read_u32(2), None);
+        assert!(!reader.write_u32(past_end, 1));
+        assert!(!reader.write_u32(2, 1));
+        assert_eq!(reader.read_u32(past_end), None);
+    }
+
+    #[test]
+    fn mmio_window_reader_rejects_bad_windows() {
+        let mem = || FlatMem {
+            base: 0x1000,
+            words: std::vec![0u32; 1],
+        };
+        assert!(MmioWindowReader::new(0, 0x1000, mem()).is_none());
+        assert!(MmioWindowReader::new(0x1000, 0, mem()).is_none());
+        assert!(MmioWindowReader::new(u64::MAX - 3, 8, mem()).is_none());
+        let reader = MmioWindowReader::new(0x1000, 8, mem()).unwrap();
+        assert_eq!(reader.base(), 0x1000);
+        assert_eq!(reader.len(), 8);
+        assert!(!reader.is_empty());
+    }
+
+    #[test]
+    fn mmio_window_reader_source_follows_phys_backend() {
+        assert_eq!(
+            <MmioWindowReader<FlatMem> as Mmio>::SOURCE,
+            NvmeSource::Fixture
+        );
+        assert_eq!(
+            <MmioWindowReader<HardwareMem> as Mmio>::SOURCE,
+            NvmeSource::Hardware
+        );
+        let base = 0xB000_0000u64;
+        let mut words = std::vec![0u32; 0x2000 / 4];
+        words[NVME_REG_CAP as usize / 4] = 0x03FF;
+        let mem = FlatMem {
+            base,
+            words: words.clone(),
+        };
+        let fixture = MmioWindowReader::new(base, 0x2000, mem).unwrap();
+        let hardware =
+            MmioWindowReader::new(base, 0x2000, HardwareMem(FlatMem { base, words })).unwrap();
+        assert_eq!(read_controller_cap(&fixture).unwrap().mqes, 0x03FF);
+        assert_eq!(read_controller_cap(&hardware).unwrap().mqes, 0x03FF);
     }
 
     struct ScriptedController {
