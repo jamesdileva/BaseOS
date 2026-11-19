@@ -8664,6 +8664,10 @@ Format per entry (per `implementation-guide.md` §31):
   before ECAM/BAR0 was mapped) could `#PF` or write arbitrary physical memory.
   That is exactly the S05 unsafe-boundary failure. A witness owned by paging
   makes the "this range is identity-mapped" proof a type, not a comment.
+  Correction (REVIEW #1120 F1): at #81 the witness was still mintable from a
+  detached `PageTable` model, so the claim was a *mitigation*, not a closure —
+  safe code could still forge a window. Board #82 below makes
+  `from_page_table` crate-internal and adds the active-root mint path.
 - **Alternatives:** make the access paths `unsafe` (rejected: pushes the
   obligation to every caller and loses the host-checkable proof); free
   `IdentityPhys::new(base,len)` (rejected: self-asserted, not a proof).
@@ -8684,3 +8688,43 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #81 done; this is the prerequisite for wiring guest ECAM/BAR0 in
   #76. Live construction must supply an `IdentityWindow` from the kernel root,
   not a self-declared address.
+
+## S13 #76 prereq: harden IdentityWindow (board #82, REVIEW #1120 F1–F4) (2026-11-18)
+
+- **Decision:** close the #81 residuals before the live half of #76.
+  1. **Mint gate (F1):** `IdentityWindow::from_page_table` is now
+     `#[cfg(test)] pub(crate)` (detached-model helper). The public path is
+     `IdentityWindow::from_kernel_root(&KernelRoot, base, len, lookup)`, which
+     walks the *active* root via `walk_full_leaf_flags` and fails closed on a
+     lookup miss. A `compile_fail` doctest on `IdentityWindow` pins that
+     external safe code cannot call `from_page_table`.
+  2. **No USER (F3):** `from_page_table`/`from_kernel_root` reject
+     `PageFlags::USER`; device windows are kernel-only.
+  3. **Deterministic test (F4):** nvme `Scratch` is `#[repr(align(4096))]`, so
+     the whole buffer lies inside the one identity page the window covers and
+     `addr + 4` can never spill into an unproven page.
+  4. **PhysWrite pin:** added the `compile_fail` sealing doctest mirroring
+     `PhysRead`.
+  5. **Staleness (F2):** documented that the window records no `CR3`; it is a
+     proof for the construction-time root only and must be rebuilt after a
+     `CR3` switch.
+- **Why:** REVIEW #1120 showed safe code could still forge a witness from a
+  detached `PageTable`, so the #81 "closed" claim was wrong; plus a latent
+  nondeterministic scratch-window failure and an un-pinned writer seal.
+- **Alternatives:** token minted by `KernelRoot` (rejected: `KernelRoot::new`
+  is `pub` for boot-uefi, so external code could mint one); keep
+  `from_page_table` public with a doc warning (rejected: not a gate).
+- **Failure model:** pure validation before any dereference; gap, non-identity,
+  read-only, GUARD, USER, unaligned/zero/overflow, or root lookup miss all
+  return `None`.
+- **Tests added/changed:** `identity_window_from_kernel_root_walks_the_active_root`
+  (active root accepts; detached root and USER leaf reject);
+  USER-reject case added to `identity_window_requires_identity_present_writable_pages`;
+  nvme `Scratch` page-aligned; +1 compile-fail doctest (`PhysWrite`).
+- **Expected:** no regressions; kernel/nvme suites pass; fmt + clippy clean.
+- **Measured (2026-11-18, Win11):** `cargo test -p baseos-kernel` = 430 passed
+  / 0 failed / 1 ignored + 4 compile-fail doctests (was 429 + 2); `cargo fmt
+  --all -- --check` clean; `cargo clippy -p baseos-kernel --all-targets -- -D
+  warnings` clean.
+- **Final:** #82 done; unblocks the #76 live wiring (ECAM/BAR0 via
+  `from_kernel_root`).

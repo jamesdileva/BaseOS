@@ -355,7 +355,21 @@ pub trait PhysRead: provider_sealed::Sealed {
 ///
 /// `false` means the address is unmapped/unwritable and the caller MUST fail
 /// closed. Sealed like [`PhysRead`]: only this crate can provide a backend, so
-/// an external writer cannot self-declare [`NvmeSource::Hardware`].
+/// an external writer cannot self-declare [`NvmeSource::Hardware`]. The
+/// `compile_fail` doctest below mirrors [`PhysRead`] and locks that:
+///
+/// ```compile_fail
+/// struct HostPhys;
+///
+/// impl baseos_kernel::nvme::PhysWrite for HostPhys {
+///     const SOURCE: baseos_kernel::nvme::NvmeSource =
+///         baseos_kernel::nvme::NvmeSource::Hardware;
+///
+///     fn write_u32_phys(&mut self, _addr: u64, _value: u32) -> bool {
+///         false
+///     }
+/// }
+/// ```
 #[allow(private_bounds)]
 pub trait PhysWrite: provider_sealed::Sealed {
     /// Provenance this backend vouches for. [`MmioWindowReader`] derives its
@@ -373,8 +387,13 @@ pub trait PhysWrite: provider_sealed::Sealed {
 /// [`NvmeSource::Hardware`], but it cannot be created from nothing: it holds a
 /// [`IdentityWindow`] — a paging-owned proof that the range it may touch is
 /// actually identity-mapped and writable. Every access is bounds-checked
-/// against that window **before** the raw dereference, so safe code can no
-/// longer fault or write arbitrary physical memory (REVIEW #1116 F1).
+/// against that window **before** the raw dereference. The witness is only
+/// mintable through paging's active-root walk
+/// ([`IdentityWindow::from_kernel_root`]); a detached
+/// [`crate::page_table::PageTable`] model cannot forge one from outside paging
+/// (REVIEW #1116 F1, REVIEW #1120 F1).
+/// The window records no `CR3`, so it is a proof only for the root it was
+/// built from — rebuild it after any address-space switch.
 ///
 /// Discovery never uses the backend raw: the ECAM/BAR0 windows are wrapped in
 /// [`EcamWindowReader`]/[`MmioWindowReader`], which add the per-register
@@ -3313,8 +3332,12 @@ mod tests {
         );
     }
 
-    /// Dword-aligned scratch "physical memory" for the identity backend tests.
-    #[repr(align(16))]
+    /// Page-aligned scratch "physical memory" for the identity backend tests.
+    ///
+    /// Page alignment guarantees the whole buffer sits inside the single
+    /// identity page the window covers, so `addr + 4` can never spill into an
+    /// adjacent (unproven) page (REVIEW #1120 F4).
+    #[repr(align(4096))]
     struct Scratch([u32; 8]);
 
     /// Identity page table for the page holding `addr` (test-only model).

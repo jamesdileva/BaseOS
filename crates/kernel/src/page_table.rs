@@ -330,16 +330,37 @@ impl Default for PageTable {
     }
 }
 
-/// Proof that a physical range is identity-mapped and writable in the active
-/// address space, derived by walking a [`PageTable`].
+/// Proof that a physical range is identity-mapped and writable in the kernel
+/// address space named at construction time.
 ///
-/// Paging owns construction: [`IdentityWindow::from_page_table`] validates
-/// every 4 KiB page in `[base, base + len)` as `virt == phys` with
-/// `PRESENT | WRITABLE` and not `GUARD`. A consumer such as
-/// [`crate::nvme::IdentityPhys`] cannot fabricate one, so a safe physical
-/// dereference is bounded to a range the kernel actually mapped (REVIEW #1116
-/// F1). Accessors re-check bounds, so an address outside the proven window is
-/// refused even though the backend dereferences raw physical addresses.
+/// Paging owns construction. The public mint path is
+/// [`IdentityWindow::from_kernel_root`], which walks the **active kernel
+/// root** through a table lookup. It validates every 4 KiB page in
+/// `[base, base + len)` as `virt == phys` with `PRESENT | WRITABLE`, without
+/// `GUARD`, and without `USER` (device windows are kernel-only). A consumer
+/// such as [`crate::nvme::IdentityPhys`] cannot fabricate one, so a safe
+/// physical dereference is bounded to a range the kernel actually mapped
+/// (REVIEW #1116 F1). Accessors re-check bounds, so an address outside the
+/// proven window is refused even though the backend dereferences raw physical
+/// addresses.
+///
+/// The detached [`PageTable`] model helper is crate-internal, so external safe
+/// code cannot forge a witness from a table it built itself (REVIEW #1120 F1):
+///
+/// ```compile_fail
+/// use baseos_kernel::page_table::{IdentityWindow, PageFlags, PageTable};
+///
+/// let mut pt = PageTable::new();
+/// pt.map(0, 0, PageFlags::PRESENT.union(PageFlags::WRITABLE))
+///     .unwrap();
+/// let _ = IdentityWindow::from_page_table(&pt, 0, 4096);
+/// ```
+///
+/// # Staleness (REVIEW #1120 F2)
+///
+/// The window records no `CR3`: it proves a property of `root.root()` *at
+/// construction time only*. A window held across a `CR3` switch is no longer a
+/// proof about the new address space; rebuild it from the new root before use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityWindow {
     base: u64,
@@ -347,25 +368,60 @@ pub struct IdentityWindow {
 }
 
 impl IdentityWindow {
-    /// Build the witness for `[base, base + len)` from `pt`.
+    /// Build the witness for `[base, base + len)` by walking the active kernel
+    /// root through `lookup`.
     ///
-    /// Returns `None` unless `base` and `len` are 4 KiB aligned, `len` is
-    /// non-zero, `base + len` does not overflow, and every page in the range
-    /// maps to itself with `PRESENT | WRITABLE` and without `GUARD`. Any gap or
-    /// non-identity page fails the whole window closed.
+    /// This is the public mint path. `lookup(phys_base)` resolves a physical
+    /// table frame to its `[u64; 512]` contents (guest: `phys_to_table_ptr`;
+    /// tests: backing arrays) and is anchored at [`KernelRoot::root`], not at a
+    /// caller-supplied table model. Returns `None` unless `base` and `len` are
+    /// 4 KiB aligned, `len` is non-zero, `base + len` does not overflow, and
+    /// every page translates to itself with `PRESENT | WRITABLE`, without
+    /// `GUARD`, and without `USER`. Any gap, non-identity page, or lookup miss
+    /// fails the whole window closed.
     #[must_use]
-    pub fn from_page_table(pt: &PageTable, base: u64, len: u64) -> Option<Self> {
+    pub fn from_kernel_root<'a, F>(
+        root: &KernelRoot,
+        base: u64,
+        len: u64,
+        lookup: F,
+    ) -> Option<Self>
+    where
+        F: Fn(u64) -> Option<&'a [u64; 512]>,
+    {
+        Self::validate_range(base, len, |virt| {
+            walk_full_leaf_flags(root.root(), virt, &lookup).ok()
+        })
+    }
+
+    /// Crate-internal model helper: build the witness from a detached
+    /// [`PageTable`] (tests only). Production code must use
+    /// [`IdentityWindow::from_kernel_root`] so the proof is tied to the active
+    /// root rather than a model any caller can construct (REVIEW #1120 F1).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_page_table(pt: &PageTable, base: u64, len: u64) -> Option<Self> {
+        Self::validate_range(base, len, |virt| pt.translate(virt))
+    }
+
+    /// Shared range validation: every page must be identity, present,
+    /// writable, kernel-only, and non-guard.
+    fn validate_range<G>(base: u64, len: u64, translate: G) -> Option<Self>
+    where
+        G: Fn(u64) -> Option<(u64, PageFlags)>,
+    {
         if len == 0 || base & PAGE_OFFSET_MASK != 0 || len & PAGE_OFFSET_MASK != 0 {
             return None;
         }
         let end = base.checked_add(len)?;
         let mut virt = base;
         while virt < end {
-            let (phys, flags) = pt.translate(virt)?;
+            let (phys, flags) = translate(virt)?;
             if phys != virt
                 || !flags.contains(PageFlags::PRESENT)
                 || !flags.contains(PageFlags::WRITABLE)
                 || flags.contains(PageFlags::GUARD)
+                || flags.contains(PageFlags::USER)
             {
                 return None;
             }
@@ -1809,6 +1865,20 @@ mod tests {
             IdentityWindow::from_page_table(&ro, 0x8000, PAGE_SIZE),
             None
         );
+        // USER fails closed: device windows are kernel-only (REVIEW #1120 F3).
+        let mut user = PageTable::new();
+        user.map(
+            0x8000,
+            0x8000,
+            PageFlags::PRESENT
+                .union(PageFlags::WRITABLE)
+                .union(PageFlags::USER),
+        )
+        .unwrap();
+        assert_eq!(
+            IdentityWindow::from_page_table(&user, 0x8000, PAGE_SIZE),
+            None
+        );
         // A gap in the requested range fails the whole window closed.
         assert_eq!(
             IdentityWindow::from_page_table(&pt, 0x8000, PAGE_SIZE * 2),
@@ -1822,6 +1892,63 @@ mod tests {
         assert_eq!(IdentityWindow::from_page_table(&pt, 0x8000, 0), None);
         assert_eq!(
             IdentityWindow::from_page_table(&pt, u64::MAX - PAGE_OFFSET_MASK, PAGE_SIZE),
+            None
+        );
+    }
+
+    #[test]
+    fn identity_window_from_kernel_root_walks_the_active_root() {
+        // Identity 4 KiB mapping at 0x5000 -> 0x5000 reachable from CR3=0x1000.
+        let (pml4_base, pdpt_base, pd_base, pt_base, virt) =
+            (0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
+        let mut pml4 = [0u64; 512];
+        let mut pdpt = [0u64; 512];
+        let mut pd = [0u64; 512];
+        let mut pt = [0u64; 512];
+        pml4[page_table_index(virt, 3).unwrap() as usize] =
+            encode_table_entry(pdpt_base, K_RW).unwrap();
+        pdpt[page_table_index(virt, 2).unwrap() as usize] =
+            encode_table_entry(pd_base, K_RW).unwrap();
+        pd[page_table_index(virt, 1).unwrap() as usize] =
+            encode_table_entry(pt_base, K_RW).unwrap();
+        pt[page_table_index(virt, 0).unwrap() as usize] = encode_table_entry(virt, K_RW).unwrap();
+        let lookup = |base: u64| -> Option<&[u64; 512]> {
+            match base {
+                0x1000 => Some(&pml4),
+                0x2000 => Some(&pdpt),
+                0x3000 => Some(&pd),
+                0x4000 => Some(&pt),
+                _ => None,
+            }
+        };
+        let root = KernelRoot::new(pml4_base);
+        let w = IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup).unwrap();
+        assert_eq!(w.base(), virt);
+        assert_eq!(w.size_bytes(), PAGE_SIZE);
+        assert!(w.contains_dword(virt));
+
+        // A different root base cannot resolve the chain: fail closed.
+        let detached = KernelRoot::new(0x7000);
+        assert_eq!(
+            IdentityWindow::from_kernel_root(&detached, virt, PAGE_SIZE, lookup),
+            None
+        );
+
+        // USER at the leaf fails closed even though it is identity+RW.
+        let mut user_pt = pt;
+        user_pt[page_table_index(virt, 0).unwrap() as usize] =
+            encode_table_entry(virt, K_RW.union(PageFlags::USER)).unwrap();
+        let lookup_user = |base: u64| -> Option<&[u64; 512]> {
+            match base {
+                0x1000 => Some(&pml4),
+                0x2000 => Some(&pdpt),
+                0x3000 => Some(&pd),
+                0x4000 => Some(&user_pt),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup_user),
             None
         );
     }
