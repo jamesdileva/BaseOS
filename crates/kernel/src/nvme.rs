@@ -838,8 +838,14 @@ pub struct AdminQueueGeometry {
     /// Completion-queue entry stride in bytes (`1 << IOCQES`).
     pub cq_entry_len: usize,
     /// Bytes to allocate for the admin submission queue.
+    ///
+    /// Not necessarily a multiple of [`NVME_QUEUE_ALIGN`]; use
+    /// [`AdminQueueGeometry::sq_pages`] when allocating whole frames.
     pub sq_bytes: usize,
     /// Bytes to allocate for the admin completion queue.
+    ///
+    /// Not necessarily a multiple of [`NVME_QUEUE_ALIGN`]; use
+    /// [`AdminQueueGeometry::cq_pages`] when allocating whole frames.
     pub cq_bytes: usize,
     /// `AQA` value (both queue sizes, zero-based) to program while `CC.EN=0`.
     pub aqa: u32,
@@ -887,6 +893,32 @@ impl AdminQueueGeometry {
             aqa: (zero_based << NVME_AQA_ASQS_SHIFT) | (zero_based << NVME_AQA_ACQS_SHIFT),
             cc: cc & !NVME_CC_EN,
         })
+    }
+
+    /// Whole controller pages needed for the admin submission queue.
+    ///
+    /// `sq_bytes` is `depth * sq_entry_len`, which is *not* a page multiple for
+    /// most depths (e.g. depth 1023 -> 65_472 bytes). [`crate::frame_alloc`]'s
+    /// `alloc` takes pages, so a caller that divides `sq_bytes` by the page
+    /// size truncates and maps a frame shorter than `sq_bytes`, which
+    /// [`zero_admin_queue_frames`] then rejects at the worst moment. This is
+    /// the ceiling: `sq_pages() * NVME_QUEUE_ALIGN >= sq_bytes`, and the
+    /// allocator's page-aligned base is therefore [`NVME_QUEUE_ALIGN`]-aligned
+    /// as the controller requires.
+    #[must_use]
+    pub fn sq_pages(&self) -> u64 {
+        let page = NVME_QUEUE_ALIGN as usize;
+        self.sq_bytes.div_ceil(page) as u64
+    }
+
+    /// Whole controller pages needed for the admin completion queue.
+    ///
+    /// Ceiling of `cq_bytes` over [`NVME_QUEUE_ALIGN`]; see
+    /// [`AdminQueueGeometry::sq_pages`] for why truncation is wrong.
+    #[must_use]
+    pub fn cq_pages(&self) -> u64 {
+        let page = NVME_QUEUE_ALIGN as usize;
+        self.cq_bytes.div_ceil(page) as u64
     }
 }
 
@@ -2169,6 +2201,38 @@ mod tests {
         assert_eq!(g.cq_bytes, 16 * 16);
         assert_eq!(g.sq_bytes, usize::from(g.depth) * NVME_SQE_LEN);
         assert_eq!(g.cq_bytes, usize::from(g.depth) * NVME_CQE_LEN);
+    }
+
+    #[test]
+    fn admin_queue_geometry_ceil_pages_always_cover_bytes_and_stay_aligned() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let page = NVME_QUEUE_ALIGN as usize;
+        // Depth 1023 is the review's truncation trap: 65_472 Sq bytes is
+        // 15.98 pages, so `sq_bytes / 4096` (15) would map a short frame.
+        for depth in [1u16, 3, 16, 255, 256, 1000, 1023, 4096] {
+            let g = AdminQueueGeometry::new(depth, cc, 0xFFFF).unwrap();
+            for (bytes, pages) in [(g.sq_bytes, g.sq_pages()), (g.cq_bytes, g.cq_pages())] {
+                let covered = pages as usize * page;
+                assert!(pages >= 1, "depth {depth}: zero pages");
+                assert!(
+                    covered >= bytes,
+                    "depth {depth}: {pages} pages = {covered} B < {bytes} B"
+                );
+                assert!(
+                    covered - bytes < page,
+                    "depth {depth}: {pages} pages overshoot ceil by >= one page"
+                );
+                assert_eq!(covered % page, 0, "depth {depth}: base not page-aligned");
+            }
+        }
+        let trap = AdminQueueGeometry::new(1023, cc, 0xFFFF).unwrap();
+        assert_eq!(trap.sq_bytes, 65_472);
+        assert_eq!(trap.sq_pages(), 16);
+        assert_eq!(trap.cq_bytes, 16_368);
+        assert_eq!(trap.cq_pages(), 4);
+        let max = AdminQueueGeometry::new(4096, cc, 0xFFFF).unwrap();
+        assert_eq!(max.sq_pages(), 64);
+        assert_eq!(max.cq_pages(), 16);
     }
 
     #[test]

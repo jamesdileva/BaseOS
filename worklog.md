@@ -8544,3 +8544,36 @@ Format per entry (per `implementation-guide.md` §31):
   No QEMU run (host-only visibility change).
 - **Final:** #1103 F1 closed. #76 stays active: the real `src=hw` provider
   (MmioWindowReader over mapped ECAM) is still owed.
+
+
+## S13 admin queue page rounding (#79, mail #1107) (2026-11-18)
+
+- **Decision:** add `AdminQueueGeometry::sq_pages()` / `cq_pages()` (ceiling
+  over `NVME_QUEUE_ALIGN`, 4 KiB) returning the page count `FrameAllocator::alloc`
+  takes. `sq_bytes`/`cq_bytes` stay as the exact byte requirement and are
+  documented as not necessarily page-multiple.
+- **Why:** `sq_bytes = depth * 64` is not a page multiple for most depths
+  (depth 1023 -> 65_472 B = 15.98 pages). A live caller doing
+  `aq.alloc(sq_bytes / 4096)` would map 15 pages (61_440 B) and
+  `zero_admin_queue_frames` would then fail `QueueFrameTooSmall` after the
+  controller setup began; rounding up removes the trap before QEMU hw bring-up.
+- **Alternatives:** make `sq_bytes`/`cq_bytes` themselves page-rounded
+  (rejected: they are also the exact zero/ownership requirement and the
+  geometry byte values are pinned by existing tests); pick only page-multiple
+  depths (rejected: pushes the constraint onto every caller and still needs a
+  None fallback for 64-page allocs).
+- **Failure model:** ceil is pure and total for every valid geometry; no new
+  runtime error. Allocation `None` (e.g. depth 4096 -> 64 contiguous pages)
+  is still the caller's fail-closed branch, unchanged.
+- **Tests added:** `admin_queue_geometry_ceil_pages_always_cover_bytes_and_stay_aligned`
+  pins, across depths {1,3,16,255,256,1000,1023,4096}, that
+  `pages * 4096 >= bytes`, the overshoot is `< 4096`, and the covered size
+  (hence a page-aligned base) is 4 KiB-aligned; also pins the 1023 trap
+  (Sq 16 / Cq 4) and max depth (Sq 64 / Cq 16).
+- **Expected:** nvme 75/75, fmt + clippy clean; no gate shape change.
+- **Measured (2026-11-18, Win11):** nvme 75/75; `cargo fmt --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. No
+  full-suite/gate/QEMU run (host-only geometry helper, no boot-path change).
+- **Final:** #79 helper landed; #76 live wiring must call `sq_pages()`/
+  `cq_pages()` and handle `alloc(...) == None` with an evidence-backed fallback
+  depth.
