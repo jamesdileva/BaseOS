@@ -501,7 +501,6 @@ $cases = @(
   @("NV-good", $nv, "NVME ok=1 src=fixture bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $true, "ok=1 src=fixture full discovery line passes"),
   @("NV-ok0", $nv, "NVME ok=0`n", $false, "ok=0 fails fail-closed"),
   @("NV-srchw", $nv, "NVME ok=1 src=hw bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "src=hw fails until #76 real path is wired"),
-  @("NV-hwfixture", $nv, "NVME ok=1 src=hw bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "src=hw paired with fixture identity fails (token/data cannot diverge)"),
   @("NV-srcmissing", $nv, "NVME ok=1 bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "missing src provenance fails"),
   @("NV-bdf23", $nv, "NVME ok=1 src=fixture bdf=23 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong bdf fails"),
   @("NV-vs", $nv, "NVME ok=1 src=fixture bdf=24 vs=0x10301 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "wrong version fails"),

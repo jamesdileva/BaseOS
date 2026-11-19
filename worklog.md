@@ -8455,3 +8455,25 @@ Format per entry (per `implementation-guide.md` §31):
   unchanged and owed. The planned `MmioWindowReader` rename has no target
   yet (no production `PhysRead` backend exists) and is deferred to the live
   wiring slice, where that backend is introduced.
+
+## S13 gate: drop duplicate NV-hwfixture case (REVIEW #1098 F1) (2026-11-18)
+
+- **Decision:** remove the `NV-hwfixture` gate case. It was byte-identical to
+  the pre-existing `NV-srchw` case (same `src=hw` + BASEOFAKE line, same
+  expected fail), so it added zero coverage. The `nvmePat` pattern lock from
+  #78 stays: `src=fixture` bound to fixture identity and `src=hw` absent.
+- **Why:** REVIEW #1098 F1 counted it as HIGH: a duplicate inflates the suite
+  count (208) while proving nothing, so deleting it should move the gate back
+  to 207 with no loss of protection — `NV-srchw` already exercises the
+  `src=hw` + fixture-identity `MixedSource`/token-divergence refusal.
+- **Alternatives:** keep it and accept the inflated count (rejected: fake
+  coverage); reshape it into a distinct case now (deferred: #76 will add the
+  real `src=hw` positive and its own negative once a QEMU hw line exists).
+- **Failure model:** unchanged; the pattern lock still exits 1 on a
+  token-only `src=fixture` -> `src=hw` flip.
+- **Tests:** removed `NV-hwfixture`; `NV-srchw` retains the negative.
+- **Expected:** gate-test 207/207, exit 0.
+- **Measured (2026-11-18, Win11):** `test-boot-uefi-gates.ps1` = GATE TEST
+  PASS (207/207). No kernel change; nvme stays 74/74.
+- **Final:** no duplicate gate rows; #76 live half still owed (F2 PhysRead
+  provenance seal is next).
