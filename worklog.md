@@ -8360,7 +8360,7 @@ Format per entry (per `implementation-guide.md` §31):
   `Hardware`.
 - **Why:** REVIEW #1092 residual: a free `NvmeSource` argument was decoupled
   from the data, so a future dev could feed the fake ECAM/register/identify
-  shims, pass `Hardware`, and just bump the gate pin � reproducing the exact
+  shims, pass `Hardware`, and just bump the gate pin � reproducing the exact
   "green gate proves nothing" failure #76 is about. Binding the token to the
   provider type means an accidental flip is now a change to a shim's
   `SOURCE` (reviewable), not a one-word call-site edit. Mixing a real ECAM
@@ -8419,3 +8419,39 @@ Format per entry (per `implementation-guide.md` §31):
   restored the file.
 - **Final:** the `src=` token can no longer be flipped cosmetically; #76 must
   pair a real hw identity with the hw token. #76 live half unchanged and owed.
+
+## S13 PhysRead-owned provenance (REVIEW #1094 residual 1) (2026-11-18)
+
+- **Decision:** move the hardware/fixture claim one level down into
+  `PhysRead::SOURCE`; `EcamWindowReader::SOURCE` is now `P::SOURCE` instead of
+  a hardcoded `Hardware`. The host test backend `FlatPhys` declares `Fixture`;
+  a test-only `HardwarePhys` wrapper declares `Hardware` so the
+  mixed-source negative still has a runner.
+- **Why:** the adapter hardcoded `Hardware`, so any `PhysRead` over a host
+  buffer (the test `FlatPhys`, future fixture flat maps) inherited a hardware
+  label it never earned. Binding the token to the backend makes the claim
+  travel with the actual byte source; the window adapter cannot upgrade it.
+  This is the same rule as #1092, applied to the remaining provider layer.
+- **Alternatives:** keep adapter `SOURCE` and forbid fixture backends by
+  convention (rejected: that is the forgeable-by-construction hole the review
+  named); make `EcamWindowReader` private to the live path (rejected: host
+  tests need it and privacy does not prove provenance).
+- **Failure model:** no runtime path change. A fixture-backed window now
+  reports `Fixture`, so pairing it with a `Hardware` register source fails
+  closed with `NvmeError::MixedSource` before any device access.
+- **Tests added:** `ecam_window_reader_source_follows_phys_backend` (both
+  `SOURCE` consts plus an end-to-end `discover` through a fixture-backed
+  `EcamWindowReader` producing `src=fixture`). `discover_fails_closed_when_
+  providers_disagree` now runs on `HardwarePhys`.
+- **Expected:** nvme 73+1=74; full kernel 411+1=412 passed / 0 failed / 1
+  ignored; fmt + clippy clean; gate-test 208/208.
+- **Measured (2026-11-18, Win11):** nvme 74/74; full `cargo test -p
+  baseos-kernel` = 412 passed / 0 failed / 1 ignored; `cargo fmt --all --
+  --check` exit 0; `cargo clippy -p baseos-kernel --all-targets -- -D
+  warnings` clean; `test-boot-uefi-gates.ps1` = GATE TEST PASS (208/208). No
+  QEMU run (host API + test-only backend change; boot path still
+  `src=fixture`).
+- **Final:** the ECAM adapter no longer owns provenance; #76 live half
+  unchanged and owed. The planned `MmioWindowReader` rename has no target
+  yet (no production `PhysRead` backend exists) and is deferred to the live
+  wiring slice, where that backend is introduced.

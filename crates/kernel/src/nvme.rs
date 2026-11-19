@@ -33,7 +33,8 @@
 //! - [`EcamWindowReader`] turns a validated [`EcamWindow`] plus a
 //!   [`PhysRead`] backend into an [`Ecam`]; any address outside the window
 //!   (or an overflow) returns `None` (absent), matching the discovery
-//!   contract.
+//!   contract. Its [`Ecam::SOURCE`] is `P::SOURCE`, so the backend (not the
+//!   adapter) owns the hardware/fixture claim.
 //! - [`enable_controller`] writes the caller-supplied `CC` value (which must
 //!   already carry the admin queue entry sizes) with `CC.EN`, waits for
 //!   `CSTS.RDY` with a bounded poll count, and fails closed on a fatal status,
@@ -289,11 +290,20 @@ impl EcamWindow {
 /// `None` means the address is unmapped/unreadable; discovery treats that as
 /// an absent function rather than inventing a value.
 pub trait PhysRead {
+    /// Provenance this backend vouches for. [`EcamWindowReader`] derives its
+    /// [`Ecam::SOURCE`] from this, so a fixture-backed window (host buffer)
+    /// cannot be labelled hardware by the adapter alone (REVIEW #1094).
+    const SOURCE: NvmeSource;
+
     /// Read the dword at physical address `addr` (must be 4-byte aligned).
     fn read_u32_phys(&self, addr: u64) -> Option<u32>;
 }
 
 /// [`Ecam`] adapter over a validated [`EcamWindow`] and a [`PhysRead`] backend.
+///
+/// Provenance is inherited from the backend ([`Ecam::SOURCE`] = `P::SOURCE`):
+/// the window only proves address translation, so it must not upgrade a
+/// fixture-backed read to a hardware claim.
 #[derive(Debug, Clone, Copy)]
 pub struct EcamWindowReader<P: PhysRead> {
     window: EcamWindow,
@@ -315,7 +325,7 @@ impl<P: PhysRead> EcamWindowReader<P> {
 }
 
 impl<P: PhysRead> Ecam for EcamWindowReader<P> {
-    const SOURCE: NvmeSource = NvmeSource::Hardware;
+    const SOURCE: NvmeSource = P::SOURCE;
 
     fn read_u32(&self, bdf: Bdf, offset: u16) -> Option<u32> {
         if bdf.bus < self.window.bus_start
@@ -1559,15 +1569,41 @@ mod tests {
         let base = 0xE000_0000u64;
         let hw_ecam = EcamWindowReader::new(
             EcamWindow::new(base, 0, 0xFF).unwrap(),
-            FlatPhys {
+            HardwarePhys(FlatPhys {
                 base,
                 words: std::vec![0u32; 8],
-            },
+            }),
         );
         let id = good_identify();
         assert_eq!(
             discover(&hw_ecam, &good_regs(), &id),
             Err(NvmeError::MixedSource)
+        );
+    }
+
+    #[test]
+    fn ecam_window_reader_source_follows_phys_backend() {
+        assert_eq!(
+            <EcamWindowReader<FlatPhys> as Ecam>::SOURCE,
+            NvmeSource::Fixture
+        );
+        assert_eq!(
+            <EcamWindowReader<HardwarePhys> as Ecam>::SOURCE,
+            NvmeSource::Hardware
+        );
+
+        let base = 0xE000_0000u64;
+        let dev_offset = (u64::from(TEST_BDF.device) << 15) as usize / 4;
+        let mut words = std::vec![0u32; dev_offset + 8];
+        words[dev_offset..dev_offset + 8].copy_from_slice(good_ecam().config());
+        let reader = EcamWindowReader::new(
+            EcamWindow::new(base, 0, 0xFF).unwrap(),
+            FlatPhys { base, words },
+        );
+        let id = good_identify();
+        assert_eq!(
+            discover(&reader, &good_regs(), &id).unwrap().source,
+            NvmeSource::Fixture
         );
     }
 
@@ -1701,10 +1737,24 @@ mod tests {
     }
 
     impl PhysRead for FlatPhys {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
         fn read_u32_phys(&self, addr: u64) -> Option<u32> {
             let rel = addr.checked_sub(self.base)?;
             let idx = usize::try_from(rel / 4).ok()?;
             self.words.get(idx).copied()
+        }
+    }
+
+    /// Fixture bytes that vouch for hardware provenance, used only to prove a
+    /// window adapter cannot invent a token mismatched to its registers.
+    struct HardwarePhys(FlatPhys);
+
+    impl PhysRead for HardwarePhys {
+        const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+        fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+            self.0.read_u32_phys(addr)
         }
     }
 
