@@ -8577,3 +8577,36 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #79 helper landed; #76 live wiring must call `sq_pages()`/
   `cq_pages()` and handle `alloc(...) == None` with an evidence-backed fallback
   depth.
+
+## S13 fail closed on CAP.MPSMIN != 0 (#80, mail #1110) (2026-11-18)
+
+- **Decision:** decode `CAP.MPSMIN` (bits 19:16) into
+  `ControllerCapabilities::mpsmin` from the existing single `CAP` read and
+  return the new typed error `NvmeError::UnsupportedPageSize` from
+  `read_controller_cap` when `MPSMIN != 0`. `discover` therefore fails closed
+  (it calls `read_controller_cap`) before returning any queue geometry.
+- **Why:** the driver hardcodes `NVME_QUEUE_ALIGN = 0x1000`, `CC.MPS = 0`, and
+  `sq_pages()`/`cq_pages()` ceil over 4 KiB. NVMe requires `CC.MPS >= CAP.MPSMIN`
+  and MPS-aligned admin queues, so any controller with `MPSMIN > 0` (8 KiB+
+  pages) would get wrong page counts/alignment and never assert `CSTS.RDY`.
+  QEMU reports `MPSMIN = 0`, so the live `src=hw` proof would not catch this.
+- **Alternatives:** (b) carry `mpsmin` through and compute page =
+  `1 << (12 + mpsmin)` plus program `CC.MPS` (rejected for now: larger change to
+  every geometry call site with no testable hardware here; can be revisited if
+  MPSMIN>0 support is ever required). Rejecting in `ControllerCapabilities::from_cap`
+  (rejected: it is an infallible `const fn`; the single-read helper already
+  returns `Result`, so the check belongs there and keeps the decode total).
+- **Failure model:** `from_cap` stays total; `read_controller_cap` reads `CAP`
+  exactly once, then rejects `MPSMIN != 0`. `discover` propagates the error and
+  never touches queue registers/geometry. Single-CAP-read contract preserved.
+- **Tests added:** `read_controller_cap_decodes_mpsmin` (MPSMIN bit16 -> 1, 0 ->
+  0); `read_controller_cap_rejects_nonzero_mpsmin` (typed error + CAP read
+  once); `discover_fails_closed_on_nonzero_mpsmin` (full discover path returns
+  `UnsupportedPageSize`, CAP read once).
+- **Expected:** nvme 78/78, fmt + clippy clean; no gate shape change.
+- **Measured (2026-11-18, Win11):** nvme 78/78; `cargo test -p baseos-kernel`
+  = 416 passed / 0 failed / 1 ignored plus 2 doc-tests; `cargo fmt --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean.
+- **Final:** #80 closed. #76 live wiring can now enable without encoding a
+  hidden 4 KiB-only assumption; it must call `read_controller_cap` (not a raw
+  `CAP` read) so the MPSMIN gate stays in force.

@@ -164,6 +164,10 @@ pub const NVME_SQ0_TAIL_DOORBELL: u32 = 0x1000;
 pub const NVME_CAP_DSTRD_SHIFT: u32 = 32;
 /// `CAP.DSTRD` mask.
 pub const NVME_CAP_DSTRD_MASK: u64 = 0xF << NVME_CAP_DSTRD_SHIFT;
+/// `CAP.MPSMIN` shift: the minimum host memory page is `4 KiB << MPSMIN`.
+pub const NVME_CAP_MPSMIN_SHIFT: u32 = 16;
+/// `CAP.MPSMIN` mask.
+pub const NVME_CAP_MPSMIN_MASK: u64 = 0xF << NVME_CAP_MPSMIN_SHIFT;
 /// Queue base addresses the controller DMAs to must be 4 KiB aligned.
 pub const NVME_QUEUE_ALIGN: u64 = 0x1000;
 
@@ -590,6 +594,10 @@ pub enum NvmeError {
     ControllerEnabled,
     /// A queue base address is zero or not 4 KiB aligned.
     BadQueueAddress,
+    /// `CAP.MPSMIN != 0`: the controller requires a minimum host page larger
+    /// than the 4 KiB page this driver assumes for queue allocation and
+    /// alignment. Fails closed instead of programming a 4 KiB-only geometry.
+    UnsupportedPageSize,
     /// An ASQ/ACQ backing frame is shorter than the programmed geometry.
     QueueFrameTooSmall,
     /// A doorbell tail index is outside `0..depth`.
@@ -630,19 +638,22 @@ pub struct NvmeRegisters {
     pub csts: u32,
 }
 
-/// The two `CAP` fields admin bring-up needs, decoded from a single read.
+/// The `CAP` fields admin bring-up needs, decoded from a single read.
 ///
-/// `CAP.MQES` (queue depth) and `CAP.DSTRD` (doorbell stride) must come from the
-/// same `CAP` value: reading `CAP` twice lets a live controller that changes
-/// between reads produce a depth and a stride that disagree. [`read_controller_cap`]
-/// performs exactly one `CAP` read and returns this, so a caller cannot create
-/// that divergence (REVIEW #1086).
+/// `CAP.MQES` (queue depth), `CAP.DSTRD` (doorbell stride), and `CAP.MPSMIN`
+/// (minimum host page size) must come from the same `CAP` value: reading `CAP`
+/// twice lets a live controller that changes between reads produce geometry
+/// that disagrees. [`read_controller_cap`] performs exactly one `CAP` read and
+/// returns this, so a caller cannot create that divergence (REVIEW #1086).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControllerCapabilities {
     /// Max queue entries supported, zero-based (`CAP.MQES`).
     pub mqes: u16,
     /// Doorbell stride in bytes (`4 << CAP.DSTRD`).
     pub doorbell_stride: u32,
+    /// Minimum host page size exponent (`CAP.MPSMIN`): the minimum page the
+    /// controller supports is `4 KiB << mpsmin`. This driver only supports `0`.
+    pub mpsmin: u8,
 }
 
 impl ControllerCapabilities {
@@ -652,6 +663,7 @@ impl ControllerCapabilities {
         Self {
             mqes: (cap & NVME_CAP_MQES_MASK) as u16,
             doorbell_stride: 4u32 << ((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT),
+            mpsmin: ((cap & NVME_CAP_MPSMIN_MASK) >> NVME_CAP_MPSMIN_SHIFT) as u8,
         }
     }
 
@@ -674,11 +686,22 @@ impl ControllerCapabilities {
 /// `MQES` and the doorbell stride so the caller never issues a second `CAP`
 /// read that could observe a different value and diverge (REVIEW #1086). A
 /// missing `CAP` is [`NvmeError::UnreadableRegisters`].
+///
+/// Fails closed with [`NvmeError::UnsupportedPageSize`] when `CAP.MPSMIN != 0`:
+/// this driver's [`NVME_QUEUE_ALIGN`], [`AdminQueueGeometry::sq_pages`] and
+/// [`AdminQueueGeometry::cq_pages`] all assume 4 KiB host pages, which is only
+/// valid when `MPSMIN == 0`. Rejecting here (rather than carrying `mpsmin` into
+/// live bring-up) keeps a 4 KiB-only assumption from silently enabling a
+/// controller that would never reach `CSTS.RDY`.
 pub fn read_controller_cap<M: Mmio>(mmio: &M) -> Result<ControllerCapabilities, NvmeError> {
     let cap = mmio
         .read_u64(NVME_REG_CAP)
         .ok_or(NvmeError::UnreadableRegisters)?;
-    Ok(ControllerCapabilities::from_cap(cap))
+    let caps = ControllerCapabilities::from_cap(cap);
+    if caps.mpsmin != 0 {
+        return Err(NvmeError::UnsupportedPageSize);
+    }
+    Ok(caps)
 }
 
 /// Identify Controller fixed fields used by discovery.
@@ -2807,6 +2830,45 @@ mod tests {
         assert_eq!(
             read_controller_cap(&NoCap),
             Err(NvmeError::UnreadableRegisters)
+        );
+    }
+
+    #[test]
+    fn read_controller_cap_decodes_mpsmin() {
+        let cap = 0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT);
+        assert_eq!(ControllerCapabilities::from_cap(cap).mpsmin, 1);
+        assert_eq!(
+            ControllerCapabilities::from_cap(0x03FF).mpsmin,
+            0,
+            "MPSMIN=0 is the only supported minimum page size"
+        );
+    }
+
+    #[test]
+    fn read_controller_cap_rejects_nonzero_mpsmin() {
+        // MPSMIN=1 means the controller's minimum host page is 8 KiB, so the
+        // driver's 4 KiB queue alignment/paging would be wrong. Fail closed.
+        let mmio = CapCounter::new(0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT));
+        assert_eq!(
+            read_controller_cap(&mmio),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert_eq!(mmio.reads.get(), 1, "CAP must be read exactly once");
+    }
+
+    #[test]
+    fn discover_fails_closed_on_nonzero_mpsmin() {
+        // The single-CAP decode/discover path must reject MPSMIN>0 rather than
+        // return geometry built on a 4 KiB-only assumption.
+        let mmio = CountingController::new(0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT));
+        assert_eq!(
+            discover(&good_ecam(), &mmio, &good_identify()),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert_eq!(
+            mmio.reads.get(),
+            1,
+            "discover must read CAP exactly once before failing"
         );
     }
 
