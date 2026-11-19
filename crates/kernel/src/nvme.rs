@@ -34,7 +34,10 @@
 //!   [`PhysRead`] backend into an [`Ecam`]; any address outside the window
 //!   (or an overflow) returns `None` (absent), matching the discovery
 //!   contract. Its [`Ecam::SOURCE`] is `P::SOURCE`, so the backend (not the
-//!   adapter) owns the hardware/fixture claim.
+//!   adapter) owns the hardware/fixture claim. The provenance-bearing reader
+//!   traits ([`Ecam`], [`Mmio`], [`PhysRead`]) are sealed, so a backend
+//!   compiled outside this crate cannot declare [`NvmeSource::Hardware`]
+//!   (REVIEW #1098 F2).
 //! - [`enable_controller`] writes the caller-supplied `CC` value (which must
 //!   already carry the admin queue entry sizes) with `CC.EN`, waits for
 //!   `CSTS.RDY` with a bounded poll count, and fails closed on a fatal status,
@@ -285,11 +288,44 @@ impl EcamWindow {
     }
 }
 
+/// Seal for the provenance-bearing reader traits ([`Ecam`], [`Mmio`],
+/// [`PhysRead`]).
+///
+/// The module is private, so a crate outside `baseos-kernel` cannot name or
+/// implement [`Sealed`]. That is what makes [`NvmeSource::Hardware`]
+/// unreachable from a host-side backend: only readers compiled into this
+/// crate can carry the hardware token, so a fixture buffer can never declare
+/// itself hardware (REVIEW #1098 F2).
+mod provider_sealed {
+    /// Implemented by this crate's own reader types.
+    pub trait Sealed {}
+}
+
 /// Physical dword reader backing a real ECAM window.
 ///
 /// `None` means the address is unmapped/unreadable; discovery treats that as
 /// an absent function rather than inventing a value.
-pub trait PhysRead {
+///
+/// # Sealing
+///
+/// The trait is sealed: only this crate can provide a backend, so an external
+/// implementation cannot claim [`NvmeSource::Hardware`]. The `compile_fail`
+/// doctest below locks that:
+///
+/// ```compile_fail
+/// struct HostPhys;
+///
+/// impl baseos_kernel::nvme::PhysRead for HostPhys {
+///     const SOURCE: baseos_kernel::nvme::NvmeSource =
+///         baseos_kernel::nvme::NvmeSource::Hardware;
+///
+///     fn read_u32_phys(&self, _addr: u64) -> Option<u32> {
+///         None
+///     }
+/// }
+/// ```
+#[allow(private_bounds)]
+pub trait PhysRead: provider_sealed::Sealed {
     /// Provenance this backend vouches for. [`EcamWindowReader`] derives its
     /// [`Ecam::SOURCE`] from this, so a fixture-backed window (host buffer)
     /// cannot be labelled hardware by the adapter alone (REVIEW #1094).
@@ -323,6 +359,8 @@ impl<P: PhysRead> EcamWindowReader<P> {
         self.window
     }
 }
+
+impl<P: PhysRead> provider_sealed::Sealed for EcamWindowReader<P> {}
 
 impl<P: PhysRead> Ecam for EcamWindowReader<P> {
     const SOURCE: NvmeSource = P::SOURCE;
@@ -396,7 +434,11 @@ pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
 /// `ecam_base + (bdf << 12) + offset`; host tests and the guest proof use a
 /// small fake. Returning `None` means the address is outside the shim, which
 /// discovery treats as absent rather than guessing.
-pub trait Ecam {
+///
+/// Sealed like [`PhysRead`]: an external reader cannot self-declare
+/// [`NvmeSource::Hardware`].
+#[allow(private_bounds)]
+pub trait Ecam: provider_sealed::Sealed {
     /// Provenance this reader vouches for. [`discover`] derives the emitted
     /// `src=` token from this, so provenance travels with the data instead of
     /// being a free argument at the call site (REVIEW #1092).
@@ -409,7 +451,11 @@ pub trait Ecam {
 /// Read access to one NVMe controller register window (BAR0).
 ///
 /// Same contract as [`Ecam`]: `None` means the offset is absent/unreadable.
-pub trait Mmio {
+///
+/// Sealed like [`PhysRead`]: an external reader cannot self-declare
+/// [`NvmeSource::Hardware`].
+#[allow(private_bounds)]
+pub trait Mmio: provider_sealed::Sealed {
     /// Provenance this reader vouches for. Must match [`Ecam::SOURCE`] or
     /// [`discover`] fails closed with [`NvmeError::MixedSource`].
     const SOURCE: NvmeSource;
@@ -455,6 +501,8 @@ impl<const N: usize> ConfigShim<N> {
     }
 }
 
+impl<const N: usize> provider_sealed::Sealed for ConfigShim<N> {}
+
 impl<const N: usize> Ecam for ConfigShim<N> {
     const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -491,6 +539,8 @@ impl RegisterShim {
         }
     }
 }
+
+impl provider_sealed::Sealed for RegisterShim {}
 
 impl Mmio for RegisterShim {
     const SOURCE: NvmeSource = NvmeSource::Fixture;
@@ -1486,6 +1536,7 @@ mod tests {
     #[test]
     fn read_registers_fails_closed_on_missing_status() {
         struct Bare;
+        impl provider_sealed::Sealed for Bare {}
         impl Mmio for Bare {
             const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -1736,6 +1787,7 @@ mod tests {
         words: std::vec::Vec<u32>,
     }
 
+    impl provider_sealed::Sealed for FlatPhys {}
     impl PhysRead for FlatPhys {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -1750,6 +1802,7 @@ mod tests {
     /// window adapter cannot invent a token mismatched to its registers.
     struct HardwarePhys(FlatPhys);
 
+    impl provider_sealed::Sealed for HardwarePhys {}
     impl PhysRead for HardwarePhys {
         const SOURCE: NvmeSource = NvmeSource::Hardware;
 
@@ -1861,6 +1914,7 @@ mod tests {
         }
     }
 
+    impl provider_sealed::Sealed for ScriptedController {}
     impl Mmio for ScriptedController {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -2190,6 +2244,7 @@ mod tests {
         }
     }
 
+    impl provider_sealed::Sealed for QueueController {}
     impl Mmio for QueueController {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -2381,6 +2436,7 @@ mod tests {
         }
     }
 
+    impl provider_sealed::Sealed for LiveOrderController {}
     impl Mmio for LiveOrderController {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -2561,6 +2617,7 @@ mod tests {
         }
     }
 
+    impl provider_sealed::Sealed for CapCounter {}
     impl Mmio for CapCounter {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -2595,6 +2652,7 @@ mod tests {
         }
     }
 
+    impl provider_sealed::Sealed for CountingController {}
     impl Mmio for CountingController {
         const SOURCE: NvmeSource = NvmeSource::Fixture;
 
@@ -2647,6 +2705,7 @@ mod tests {
     #[test]
     fn read_controller_cap_fails_closed_when_cap_unreadable() {
         struct NoCap;
+        impl provider_sealed::Sealed for NoCap {}
         impl Mmio for NoCap {
             const SOURCE: NvmeSource = NvmeSource::Fixture;
 

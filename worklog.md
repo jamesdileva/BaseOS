@@ -8477,3 +8477,40 @@ Format per entry (per `implementation-guide.md` §31):
   PASS (207/207). No kernel change; nvme stays 74/74.
 - **Final:** no duplicate gate rows; #76 live half still owed (F2 PhysRead
   provenance seal is next).
+
+## S13 seal provider provenance (REVIEW #1098 F2) (2026-11-18)
+
+- **Decision:** seal the three provenance-bearing reader traits (`Ecam`,
+  `Mmio`, `PhysRead`) behind a private `provider_sealed::Sealed` supertrait.
+  Only readers compiled into `baseos-kernel` can implement them, so an
+  external/host backend cannot declare `NvmeSource::Hardware`. The only
+  hardware-labelled `PhysRead` remains the in-crate backend slot that slice 2
+  will wire to mapped ECAM; the fixture shims and host test backends stay
+  `Fixture`.
+- **Why:** #1094 moved `SOURCE` down to `PhysRead`, but any impl (including a
+  host buffer) could still write `Hardware`. Sealing removes that free claim:
+  the `src=hw` token can only come from a reader this crate owns. Sealing
+  `Ecam`/`Mmio` too closes the same hole one layer up (an external fake ECAM
+  could otherwise self-declare hw and bypass `PhysRead` entirely).
+- **Alternatives:** seal only `PhysRead` (rejected: leaves the `Ecam`/`Mmio`
+  self-declare path open); runtime provenance token/witness (rejected: bigger
+  surface, no extra guarantee over type sealing here).
+- **Failure model:** compile-time only. External `impl PhysRead` fails with
+  E0277 ("sealed trait"); no runtime path changed, no device access added.
+- **Tests added:** `compile_fail` doctest on `PhysRead` locks that a host impl
+  cannot set `SOURCE = Hardware`; verified the probe also fails for the right
+  reason (private `Sealed` bound) with a temporary external integration test.
+  Existing `ecam_window_reader_source_follows_phys_backend` and
+  `discover_fails_closed_when_providers_disagree` keep the both-token
+  behaviour pinned in-crate.
+- **Expected:** nvme 74/74, full kernel 412/0/1, +1 doc-test; fmt + clippy
+  clean; gate-test 207/207 (no gate shape change).
+- **Measured (2026-11-18, Win11):** nvme 74/74; `cargo test -p baseos-kernel`
+  = 412 passed / 0 failed / 1 ignored plus 1 doc-test passed; `cargo fmt
+  --all -- --check` exit 0; `cargo clippy -p baseos-kernel --all-targets --
+  -D warnings` clean; `test-boot-uefi-gates.ps1` = GATE TEST PASS (207/207).
+  No QEMU run (host-only trait sealing; boot path still `src=fixture`).
+- **Final:** #1098 F2 closed on the host side. #76 stays active: the real
+  `src=hw` provider (MmioWindowReader over mapped ECAM) is still owed, and its
+  positive gate lock must bind `src=hw` to hw-observed identity.
+
