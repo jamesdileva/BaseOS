@@ -8648,3 +8648,39 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** F1/F2 from REVIEW #1112 addressed; #76 live wiring now has both
   halves of the 4 KiB page invariant enforced (`CAP.MPSMIN` on read,
   `CC.MPS` on configure/enable).
+
+## S13 IdentityPhys identity-window witness (#81, REVIEW #1116 F1) (2026-11-18)
+
+- **Decision:** `IdentityPhys` is no longer a unit struct with `Default`. It
+  now holds a paging-owned [`IdentityWindow`] and can only be built with
+  `IdentityPhys::new(window)`. `IdentityWindow::from_page_table` walks every
+  4 KiB page of `[base, base+len)` and accepts only `virt == phys` with
+  `PRESENT | WRITABLE` and without `GUARD`; unaligned/zero/overflow ranges and
+  any gap fail the whole window closed. Both `read_u32_phys` and
+  `write_u32_phys` bounds-check the dword against the window before the
+  volatile dereference.
+- **Why:** REVIEW #1116 F1. The old backend had a safe API over a caller-u64
+  that dereferenced raw physical memory, so any safe code (or a bogus BAR0 read
+  before ECAM/BAR0 was mapped) could `#PF` or write arbitrary physical memory.
+  That is exactly the S05 unsafe-boundary failure. A witness owned by paging
+  makes the "this range is identity-mapped" proof a type, not a comment.
+- **Alternatives:** make the access paths `unsafe` (rejected: pushes the
+  obligation to every caller and loses the host-checkable proof); free
+  `IdentityPhys::new(base,len)` (rejected: self-asserted, not a proof).
+- **Failure model:** pure bounds checks before any dereference; an address
+  outside the proven window returns `None`/`false`. Misaligned dwords still
+  refused. No `Default`, so there is no unbounded instance.
+- **Tests added:** `page_table::identity_window_requires_identity_present_writable_pages`
+  (identity/RW accept; non-identity, read-only, gap, unaligned, zero, overflow
+  reject; dword spill/below/next-page bounds); nvme
+  `identity_phys_refuses_unmapped_addresses` (high unmapped addr + adjacent
+  page refused without deref), `identity_phys_window_requires_writable_identity_pages`,
+  and the round-trip/misaligned/window tests now build a real identity window.
+- **Expected:** nvme 90/90, kernel lib 429/429, fmt + clippy clean.
+- **Measured (2026-11-18, Win11):** nvme 90/90; `cargo test -p baseos-kernel`
+  = 429 passed / 0 failed / 1 ignored + 2 compile-fail doctests; `cargo fmt
+  --all -- --check` clean; `cargo clippy -p baseos-kernel --all-targets -- -D
+  warnings` clean.
+- **Final:** #81 done; this is the prerequisite for wiring guest ECAM/BAR0 in
+  #76. Live construction must supply an `IdentityWindow` from the kernel root,
+  not a self-declared address.

@@ -330,6 +330,72 @@ impl Default for PageTable {
     }
 }
 
+/// Proof that a physical range is identity-mapped and writable in the active
+/// address space, derived by walking a [`PageTable`].
+///
+/// Paging owns construction: [`IdentityWindow::from_page_table`] validates
+/// every 4 KiB page in `[base, base + len)` as `virt == phys` with
+/// `PRESENT | WRITABLE` and not `GUARD`. A consumer such as
+/// [`crate::nvme::IdentityPhys`] cannot fabricate one, so a safe physical
+/// dereference is bounded to a range the kernel actually mapped (REVIEW #1116
+/// F1). Accessors re-check bounds, so an address outside the proven window is
+/// refused even though the backend dereferences raw physical addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityWindow {
+    base: u64,
+    size: u64,
+}
+
+impl IdentityWindow {
+    /// Build the witness for `[base, base + len)` from `pt`.
+    ///
+    /// Returns `None` unless `base` and `len` are 4 KiB aligned, `len` is
+    /// non-zero, `base + len` does not overflow, and every page in the range
+    /// maps to itself with `PRESENT | WRITABLE` and without `GUARD`. Any gap or
+    /// non-identity page fails the whole window closed.
+    #[must_use]
+    pub fn from_page_table(pt: &PageTable, base: u64, len: u64) -> Option<Self> {
+        if len == 0 || base & PAGE_OFFSET_MASK != 0 || len & PAGE_OFFSET_MASK != 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut virt = base;
+        while virt < end {
+            let (phys, flags) = pt.translate(virt)?;
+            if phys != virt
+                || !flags.contains(PageFlags::PRESENT)
+                || !flags.contains(PageFlags::WRITABLE)
+                || flags.contains(PageFlags::GUARD)
+            {
+                return None;
+            }
+            virt += PAGE_SIZE;
+        }
+        Some(Self { base, size: len })
+    }
+
+    /// Window base (4 KiB aligned).
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Window size in bytes (a non-zero multiple of 4 KiB).
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size
+    }
+
+    /// True when the 4-byte dword at `addr` lies entirely inside the window.
+    ///
+    /// Pure bounds arithmetic: no dereference, so this cannot fault.
+    #[must_use]
+    pub const fn contains_dword(&self, addr: u64) -> bool {
+        // `size >= 4096` by construction, so `size - 4` cannot underflow.
+        addr.wrapping_sub(self.base) <= self.size - 4
+    }
+}
+
 /// Physical-address field of a 4 KiB PTE / `CR3`: bits 12..=51.
 pub const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Page-size bit in a paging-structure entry (bit 7): when set at PDPT
@@ -1713,6 +1779,50 @@ mod tests {
         assert_eq!(
             pt.check(0x1000, AccessKind::Read, false),
             Err(Fault::NotPresent)
+        );
+    }
+
+    #[test]
+    fn identity_window_requires_identity_present_writable_pages() {
+        let mut pt = PageTable::new();
+        pt.map(0x8000, 0x8000, K_RW).unwrap();
+        let w = IdentityWindow::from_page_table(&pt, 0x8000, PAGE_SIZE).unwrap();
+        assert_eq!(w.base(), 0x8000);
+        assert_eq!(w.size_bytes(), PAGE_SIZE);
+        assert!(w.contains_dword(0x8000));
+        assert!(w.contains_dword(0x8FFC));
+        assert!(!w.contains_dword(0x8FFE), "dword spills past window end");
+        assert!(!w.contains_dword(0x9000), "next page is outside the window");
+        assert!(!w.contains_dword(0x7FFC), "below window must not wrap in");
+
+        // Non-identity (virt != phys) fails closed.
+        let mut aliased = PageTable::new();
+        aliased.map(0x8000, 0x9000, K_RW).unwrap();
+        assert_eq!(
+            IdentityWindow::from_page_table(&aliased, 0x8000, PAGE_SIZE),
+            None
+        );
+        // Read-only fails closed: the backend writes controller registers.
+        let mut ro = PageTable::new();
+        ro.map(0x8000, 0x8000, PageFlags::PRESENT).unwrap();
+        assert_eq!(
+            IdentityWindow::from_page_table(&ro, 0x8000, PAGE_SIZE),
+            None
+        );
+        // A gap in the requested range fails the whole window closed.
+        assert_eq!(
+            IdentityWindow::from_page_table(&pt, 0x8000, PAGE_SIZE * 2),
+            None
+        );
+        // Unaligned base/len, zero length, and overflow all fail closed.
+        assert_eq!(
+            IdentityWindow::from_page_table(&pt, 0x8001, PAGE_SIZE),
+            None
+        );
+        assert_eq!(IdentityWindow::from_page_table(&pt, 0x8000, 0), None);
+        assert_eq!(
+            IdentityWindow::from_page_table(&pt, u64::MAX - PAGE_OFFSET_MASK, PAGE_SIZE),
+            None
         );
     }
 

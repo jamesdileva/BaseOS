@@ -64,6 +64,8 @@
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
+use crate::page_table::IdentityWindow;
+
 /// PCI base class for mass-storage controllers.
 pub const PCI_CLASS_MASS_STORAGE: u32 = 0x01;
 /// PCI sub-class for NVM controllers.
@@ -368,18 +370,40 @@ pub trait PhysWrite: provider_sealed::Sealed {
 /// kernel code.
 ///
 /// This is the only production backend that vouches for
-/// [`NvmeSource::Hardware`]: it dereferences the physical address directly, so
-/// it is valid only while that address is mapped in the active address space
-/// (the kernel's identity map). Discovery never uses it raw: the ECAM/BAR0
-/// windows are wrapped in [`EcamWindowReader`]/[`MmioWindowReader`], which add
-/// the bounds and alignment checks this backend cannot perform.
+/// [`NvmeSource::Hardware`], but it cannot be created from nothing: it holds a
+/// [`IdentityWindow`] — a paging-owned proof that the range it may touch is
+/// actually identity-mapped and writable. Every access is bounds-checked
+/// against that window **before** the raw dereference, so safe code can no
+/// longer fault or write arbitrary physical memory (REVIEW #1116 F1).
 ///
-/// Misaligned dword accesses are refused (`None`/`false`) instead of being
-/// split or rounded, so a bad register offset fails closed. Address `0` is not
-/// special-cased: it is a real physical address and the window adapters reject
-/// it as a window base on their own.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IdentityPhys;
+/// Discovery never uses the backend raw: the ECAM/BAR0 windows are wrapped in
+/// [`EcamWindowReader`]/[`MmioWindowReader`], which add the per-register
+/// bounds and alignment checks. Misaligned dword accesses are refused
+/// (`None`/`false`) instead of being split or rounded, so a bad register
+/// offset fails closed. Address `0` is not special-cased: it is a real
+/// physical address and the window adapters reject it as a window base on
+/// their own.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityPhys {
+    window: IdentityWindow,
+}
+
+impl IdentityPhys {
+    /// Wrap a paging-proven identity window.
+    ///
+    /// The witness is the only constructor gate: without an [`IdentityWindow`]
+    /// there is no safe way to name an address this backend may dereference.
+    #[must_use]
+    pub const fn new(window: IdentityWindow) -> Self {
+        Self { window }
+    }
+
+    /// The proven window this backend may touch.
+    #[must_use]
+    pub const fn window(&self) -> IdentityWindow {
+        self.window
+    }
+}
 
 impl provider_sealed::Sealed for IdentityPhys {}
 
@@ -387,14 +411,14 @@ impl PhysRead for IdentityPhys {
     const SOURCE: NvmeSource = NvmeSource::Hardware;
 
     fn read_u32_phys(&self, addr: u64) -> Option<u32> {
-        if addr & 3 != 0 {
+        if addr & 3 != 0 || !self.window.contains_dword(addr) {
             return None;
         }
         let ptr = addr as *const u32;
-        // SAFETY: the caller guarantees `addr` is mapped in the active address
-        // space (identity-mapped kernel access). The alignment check above
-        // rejects an unaligned dword, and the read is volatile so the compiler
-        // cannot elide or reorder an MMIO register access.
+        // SAFETY: `addr` is dword-aligned and inside the `IdentityWindow`,
+        // which paging only hands out after proving every page in the range is
+        // identity-mapped, present, and writable. The read is volatile so the
+        // compiler cannot elide or reorder an MMIO register access.
         Some(unsafe { core::ptr::read_volatile(ptr) })
     }
 }
@@ -403,13 +427,14 @@ impl PhysWrite for IdentityPhys {
     const SOURCE: NvmeSource = NvmeSource::Hardware;
 
     fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool {
-        if addr & 3 != 0 {
+        if addr & 3 != 0 || !self.window.contains_dword(addr) {
             return false;
         }
         let ptr = addr as *mut u32;
-        // SAFETY: the caller guarantees `addr` is mapped and writable in the
-        // active address space. The alignment check above rejects an unaligned
-        // dword, and the write is volatile so an MMIO doorbell is not elided.
+        // SAFETY: `addr` is dword-aligned and inside the `IdentityWindow`,
+        // which paging only hands out after proving every page in the range is
+        // identity-mapped, present, and writable. The write is volatile so an
+        // MMIO doorbell is not elided.
         unsafe { core::ptr::write_volatile(ptr, value) };
         true
     }
@@ -1694,6 +1719,7 @@ pub const fn identify_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_table::PageTable;
 
     const TEST_BDF: Bdf = Bdf::new(0, 3, 0);
     const TEST_SN: &[u8; 20] = b"BASEOFAKE12345678901";
@@ -3291,6 +3317,24 @@ mod tests {
     #[repr(align(16))]
     struct Scratch([u32; 8]);
 
+    /// Identity page table for the page holding `addr` (test-only model).
+    fn identity_page_table(addr: u64) -> PageTable {
+        use crate::page_table::PageFlags;
+        let base = addr & !crate::page_table::PAGE_OFFSET_MASK;
+        let mut pt = PageTable::new();
+        pt.map(base, base, PageFlags::PRESENT.union(PageFlags::WRITABLE))
+            .unwrap();
+        pt
+    }
+
+    /// Paging-proven window covering the page that holds `addr`.
+    fn window_for(addr: u64) -> IdentityWindow {
+        let pt = identity_page_table(addr);
+        let base = addr & !crate::page_table::PAGE_OFFSET_MASK;
+        IdentityWindow::from_page_table(&pt, base, crate::page_table::PAGE_SIZE)
+            .expect("scratch page is identity-mapped RW")
+    }
+
     #[test]
     fn identity_phys_is_the_hardware_backend() {
         assert_eq!(<IdentityPhys as PhysRead>::SOURCE, NvmeSource::Hardware);
@@ -3301,7 +3345,7 @@ mod tests {
     fn identity_phys_round_trips_dwords() {
         let mut scratch = Scratch([0; 8]);
         let addr = scratch.0.as_mut_ptr() as u64;
-        let mut phys = IdentityPhys;
+        let mut phys = IdentityPhys::new(window_for(addr));
         assert!(phys.write_u32_phys(addr + 4, 0xDEAD_BEEF));
         assert_eq!(phys.read_u32_phys(addr + 4), Some(0xDEAD_BEEF));
         assert_eq!(phys.read_u32_phys(addr), Some(0));
@@ -3311,11 +3355,58 @@ mod tests {
     fn identity_phys_refuses_misaligned_dwords() {
         let mut scratch = Scratch([0; 8]);
         let addr = scratch.0.as_mut_ptr() as u64;
-        let mut phys = IdentityPhys;
+        let mut phys = IdentityPhys::new(window_for(addr));
         assert_eq!(phys.read_u32_phys(addr + 1), None);
         assert_eq!(phys.read_u32_phys(addr + 2), None);
         assert!(!phys.write_u32_phys(addr + 3, 1));
         assert!(scratch.0.iter().all(|&w| w == 0), "refusal must not write");
+    }
+
+    /// REVIEW #1116 F1: an address the kernel has not identity-mapped cannot be
+    /// read or written through the safe backend. A high, certainly-unmapped
+    /// address must return `None`/`false` without ever being dereferenced.
+    #[test]
+    fn identity_phys_refuses_unmapped_addresses() {
+        let mut scratch = Scratch([0; 8]);
+        let addr = scratch.0.as_mut_ptr() as u64;
+        let mut phys = IdentityPhys::new(window_for(addr));
+        let unmapped = 0x0000_7FFF_FFFF_F000;
+        assert_eq!(
+            phys.window().base(),
+            addr & !crate::page_table::PAGE_OFFSET_MASK
+        );
+        assert_eq!(phys.read_u32_phys(unmapped), None);
+        assert!(!phys.write_u32_phys(unmapped, 0xDEAD_BEEF));
+        // An immediately adjacent page is outside the proven window even if it
+        // happens to be mapped: the witness bounds the backend, not the walk.
+        let adjacent = phys.window().base() + crate::page_table::PAGE_SIZE;
+        assert_eq!(phys.read_u32_phys(adjacent), None);
+        assert!(!phys.write_u32_phys(adjacent, 1));
+    }
+
+    /// A window built from a non-identity or read-only page is refused, so the
+    /// backend can never be handed a range it is not allowed to touch.
+    #[test]
+    fn identity_phys_window_requires_writable_identity_pages() {
+        use crate::page_table::PageFlags;
+        let mut ro = PageTable::new();
+        ro.map(0x8000, 0x8000, PageFlags::PRESENT).unwrap();
+        assert_eq!(
+            IdentityWindow::from_page_table(&ro, 0x8000, crate::page_table::PAGE_SIZE),
+            None
+        );
+        let mut aliased = PageTable::new();
+        aliased
+            .map(
+                0x8000,
+                0x9000,
+                PageFlags::PRESENT.union(PageFlags::WRITABLE),
+            )
+            .unwrap();
+        assert_eq!(
+            IdentityWindow::from_page_table(&aliased, 0x8000, crate::page_table::PAGE_SIZE),
+            None
+        );
     }
 
     #[test]
@@ -3324,7 +3415,8 @@ mod tests {
         scratch.0[0] = 0x0000_03FF;
         scratch.0[1] = 0x0001_0300;
         let base = scratch.0.as_mut_ptr() as u64;
-        let mut window = MmioWindowReader::new(base, 32, IdentityPhys).unwrap();
+        let mut window =
+            MmioWindowReader::new(base, 32, IdentityPhys::new(window_for(base))).unwrap();
         assert_eq!(
             <MmioWindowReader<IdentityPhys> as Mmio>::SOURCE,
             NvmeSource::Hardware
