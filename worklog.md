@@ -8610,3 +8610,41 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #80 closed. #76 live wiring can now enable without encoding a
   hidden 4 KiB-only assumption; it must call `read_controller_cap` (not a raw
   `CAP` read) so the MPSMIN gate stays in force.
+
+## S13 fail closed on CC.MPS != 0 (#76 prereq, mail #1112 F1/F2) (2026-11-18)
+
+- **Decision:** reject a prepared `CC` whose `MPS` field (bits 10:7) is nonzero
+  before the controller is enabled, in both `AdminQueueGeometry::new` and
+  `enable_controller`, with the existing typed error
+  `NvmeError::UnsupportedPageSize`. Add `NVME_CC_MPS_SHIFT/MASK` and document
+  the error as covering both the `CAP.MPSMIN != 0` and `CC.MPS != 0` cases.
+- **Why:** `CAP.MPSMIN` only bounds the controller's *minimum* page; the
+  host-chosen page size is `CC.MPS`. Every caller today passes `0x460000`
+  (MPS=0), but nothing pinned that. A future caller passing e.g. `0x460200`
+  (8 KiB pages) is spec-legal with `MPSMIN=0` yet makes the controller DMA
+  against 4 KiB-allocated `sq_pages`/`cq_pages` frames. The #80 gate alone
+  protected only half the invariant.
+- **Alternatives:** only check in `enable_controller` (rejected: geometry could
+  still hand out page counts for a geometry that can never be enabled); only
+  check in `AdminQueueGeometry::new` (rejected: `enable_controller` is public
+  and takes a raw `CC`); add a new error variant (rejected: both conditions
+  mean the same thing for this driver - the 4 KiB host-page contract).
+- **Failure model:** pure check before any MMIO write; rejected `CC` never
+  reaches `CC.EN` (test pins `cc_writes == 0`). Precedence: wrong
+  `IOSQES`/`IOCQES` still reports `QueueNotConfigured` first.
+- **Tests added:** `enable_controller_fails_closed_on_nonzero_cc_mps` (MPS=1
+  and full mask, pins mask == 0x780, no `CC` write) and
+  `admin_queue_geometry_rejects_nonzero_cc_mps` (MPS=1/full mask rejected,
+  MPS=0 still accepted).
+- **Also fixed (F2):** `NvmeRegisters` and `read_controller_cap` docs now name
+  all three fields (queue depth, doorbell stride, MPSMIN) instead of the stale
+  "both queue-depth and doorbell-stride".
+- **Expected:** nvme 80/80, kernel lib 418/418, fmt + clippy clean; no gate
+  shape change.
+- **Measured (2026-11-18, Win11):** nvme 80/80; `cargo test -p baseos-kernel
+  --lib` = 418 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check`
+  exit 0; `cargo clippy -p baseos-kernel --lib --all-features -- -D warnings`
+  clean.
+- **Final:** F1/F2 from REVIEW #1112 addressed; #76 live wiring now has both
+  halves of the 4 KiB page invariant enforced (`CAP.MPSMIN` on read,
+  `CC.MPS` on configure/enable).

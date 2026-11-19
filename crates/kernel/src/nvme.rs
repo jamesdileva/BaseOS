@@ -125,6 +125,11 @@ pub const NVME_CC_IOCQES_MASK: u32 = 0xF << NVME_CC_IOCQES_SHIFT;
 pub const NVME_CC_IOSQES_6: u32 = 6 << NVME_CC_IOSQES_SHIFT;
 /// Required `CC.IOCQES`: log2 of the 16-byte completion-queue entry size.
 pub const NVME_CC_IOCQES_4: u32 = 4 << NVME_CC_IOCQES_SHIFT;
+/// CC bits 10:7: host memory page size exponent (`MPS`): the host page is
+/// `4 KiB << MPS`.
+pub const NVME_CC_MPS_SHIFT: u32 = 7;
+/// Mask for [`NVME_CC_MPS_SHIFT`].
+pub const NVME_CC_MPS_MASK: u32 = 0xF << NVME_CC_MPS_SHIFT;
 /// CSTS bit 0: controller ready.
 pub const NVME_CSTS_RDY: u32 = 1 << 0;
 /// CSTS bit 1: controller fatal status.
@@ -594,9 +599,12 @@ pub enum NvmeError {
     ControllerEnabled,
     /// A queue base address is zero or not 4 KiB aligned.
     BadQueueAddress,
-    /// `CAP.MPSMIN != 0`: the controller requires a minimum host page larger
-    /// than the 4 KiB page this driver assumes for queue allocation and
-    /// alignment. Fails closed instead of programming a 4 KiB-only geometry.
+    /// The driver's 4 KiB host-page assumption is violated: either
+    /// `CAP.MPSMIN != 0` (the controller requires a larger minimum page) or a
+    /// prepared `CC.MPS != 0` (the caller selected larger host pages).
+    /// [`NVME_QUEUE_ALIGN`] and the queue page counts all assume 4 KiB pages,
+    /// so both fail closed instead of programming a geometry the allocated
+    /// frames cannot back.
     UnsupportedPageSize,
     /// An ASQ/ACQ backing frame is shorter than the programmed geometry.
     QueueFrameTooSmall,
@@ -624,10 +632,10 @@ pub struct NvmeFunction {
 /// Controller status/version registers read during discovery.
 ///
 /// Deliberately carries **no `CAP`**: `CAP` is read only by
-/// [`read_controller_cap`], which returns both queue-depth and doorbell-stride
-/// fields from that one read. Keeping `CAP` out of this type means a caller
-/// cannot read it a second time here and diverge from the geometry fields
-/// (REVIEW #1088).
+/// [`read_controller_cap`], which returns the queue-depth, doorbell-stride and
+/// minimum-page-size fields from that one read. Keeping `CAP` out of this type
+/// means a caller cannot read it a second time here and diverge from the
+/// geometry fields (REVIEW #1088).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeRegisters {
     /// VS: NVM Express version.
@@ -682,8 +690,8 @@ impl ControllerCapabilities {
 
 /// Read `CAP` exactly once and decode the admin bring-up fields.
 ///
-/// This is the single-read helper live bring-up must use: it returns both
-/// `MQES` and the doorbell stride so the caller never issues a second `CAP`
+/// This is the single-read helper live bring-up must use: it returns `MQES`,
+/// the doorbell stride and `MPSMIN` so the caller never issues a second `CAP`
 /// read that could observe a different value and diverge (REVIEW #1086). A
 /// missing `CAP` is [`NvmeError::UnreadableRegisters`].
 ///
@@ -846,6 +854,22 @@ pub fn read_registers<M: Mmio>(mmio: &M) -> Result<NvmeRegisters, NvmeError> {
     })
 }
 
+/// Reject a prepared `CC` that selects host pages larger than 4 KiB.
+///
+/// `CAP.MPSMIN` only constrains the controller's *minimum* host page; the page
+/// size the host actually uses is `CC.MPS`. This driver allocates admin queue
+/// frames and aligns their bases for 4 KiB pages ([`NVME_QUEUE_ALIGN`]), so a
+/// nonzero `CC.MPS` (8 KiB or larger pages) is spec-legal yet would have the
+/// controller DMA across pages the frames do not cover. Fail closed with
+/// [`NvmeError::UnsupportedPageSize`] rather than enable such a configuration
+/// (REVIEW #1112 F1).
+fn check_host_page_size(cc: u32) -> Result<(), NvmeError> {
+    if cc & NVME_CC_MPS_MASK != 0 {
+        return Err(NvmeError::UnsupportedPageSize);
+    }
+    Ok(())
+}
+
 /// Validated admin queue geometry for one controller configuration.
 ///
 /// The entry strides are taken from `CC.IOSQES`/`CC.IOCQES` (not assumed), so
@@ -892,12 +916,16 @@ impl AdminQueueGeometry {
     /// truncate a deeper request). Both queue entry sizes must be the standard
     /// encodings ([`NVME_CC_IOSQES_6`]/[`NVME_CC_IOCQES_4`]); anything else is
     /// [`NvmeError::QueueNotConfigured`], never a silently different stride.
+    /// `CC.MPS` must be zero (4 KiB host pages): a nonzero value is
+    /// [`NvmeError::UnsupportedPageSize`] because the allocation is 4 KiB-only
+    /// (REVIEW #1112 F1).
     pub fn new(depth: u16, cc: u32, cap_mqes: u16) -> Result<Self, NvmeError> {
         if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_6
             || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
         {
             return Err(NvmeError::QueueNotConfigured);
         }
+        check_host_page_size(cc)?;
         if depth == 0
             || depth > cap_mqes.saturating_add(1)
             || u32::from(depth) > NVME_AQA_SIZE_MASK + 1
@@ -970,7 +998,9 @@ pub fn identify_controller_sqe(cid: u16, prp1: u64) -> [u8; NVME_SQE_LEN] {
 /// be enabled with an unconfigured or spec-invalid queue. The admin queue
 /// registers (`AQA`/`ASQ`/`ACQ`) must be programmed before this call because
 /// they are writable only while `CC.EN` is clear; enabling is the last step of
-/// bring-up.
+/// bring-up. `CC.MPS` must be zero (4 KiB host pages): a nonzero value is
+/// [`NvmeError::UnsupportedPageSize`], because the queue frames are allocated
+/// and aligned for 4 KiB pages (REVIEW #1112 F1).
 ///
 /// Ordering (REVIEW #1073 F2): the `CC` store is followed by a seq-cst compiler
 /// fence before the first `CSTS` poll, so the compiler cannot hoist the poll
@@ -999,6 +1029,7 @@ pub fn enable_controller<M: Mmio + MmioWrite>(
     {
         return Err(NvmeError::QueueNotConfigured);
     }
+    check_host_page_size(cc)?;
     let before = read_registers(mmio)?;
     if before.csts & NVME_CSTS_CFS != 0 {
         return Err(NvmeError::ControllerFatal);
@@ -2089,6 +2120,26 @@ mod tests {
     }
 
     #[test]
+    fn enable_controller_fails_closed_on_nonzero_cc_mps() {
+        // CC.MPS=1 selects 8 KiB host pages (bits 10:7): spec-legal when
+        // CAP.MPSMIN=0, but the admin queue frames are 4 KiB-only
+        // (REVIEW #1112 F1).
+        assert_eq!(NVME_CC_MPS_MASK, 0x780);
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(
+            enable_controller(&mut c, 0x0046_0000 | (1 << NVME_CC_MPS_SHIFT), 4),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert_eq!(c.cc_writes.get(), 0);
+        let mut c = ScriptedController::new(0, 0);
+        assert_eq!(
+            enable_controller(&mut c, 0x0046_0000 | NVME_CC_MPS_MASK, 4),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert_eq!(c.cc_writes.get(), 0);
+    }
+
+    #[test]
     fn enable_controller_accepts_spec_queue_entry_sizes() {
         let mut c = ScriptedController::new(0, 1);
         let regs = enable_controller(&mut c, NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4, 8).unwrap();
@@ -2286,6 +2337,20 @@ mod tests {
             AdminQueueGeometry::new(16, NVME_CC_IOSQES_6, 0x03FF),
             Err(NvmeError::QueueNotConfigured)
         );
+    }
+
+    #[test]
+    fn admin_queue_geometry_rejects_nonzero_cc_mps() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        assert_eq!(
+            AdminQueueGeometry::new(16, cc | (1 << NVME_CC_MPS_SHIFT), 0x03FF),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert_eq!(
+            AdminQueueGeometry::new(16, cc | NVME_CC_MPS_MASK, 0x03FF),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+        assert!(AdminQueueGeometry::new(16, cc, 0x03FF).is_ok());
     }
 
     #[test]
