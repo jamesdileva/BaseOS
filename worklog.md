@@ -8853,3 +8853,37 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** adapter landed; #76 stays active until the live RSDP(UEFI config
   table) -> find_mcfg -> ECAM -> BAR0 -> enable -> real Identify chain runs in
   QEMU and fails loud.
+
+## S13 #76 live half step (a): RSDP from UEFI config table into BootInfo (2026-11-20)
+
+- **Decision:** add `rsdp_phys` to `BootInfo` (bump `BOOTINFO_VERSION` 1->2,
+  exact-size guard 3128->3136) and fill it in the guest from the UEFI
+  configuration table: `rsdp_from_config_tables` prefers the ACPI 2.0 GUID
+  (`8868e871-...`) and falls back to ACPI 1.0 (`eb9d2d30-...`), then the guest
+  checks `"RSD PTR "` and the revision byte at that pointer before storing.
+  Emits `RSDP ok=<0|1> phys=<0x...> rev=<n>` pre-EBS.
+- **Why:** REVIEW #1132 / IDEA #1134 showed `find_mcfg` and
+  `byte_phys_reader` had zero production callers; the cheapest disconfirming
+  step is proving the firmware RSDP pointer actually reaches the kernel. If it
+  never arrives, ECAM/Identify plumbing is pointless.
+- **Alternatives:** store the RSDP bytes instead of the address (rejected:
+  ~36 bytes + kernel would still need the XSDT physical reads); defer until
+  ECAM wiring (rejected: hides a broken handoff behind downstream work).
+- **Failure model:** missing/signature-mismatched/zero config-table entry or
+  an RSDP whose signature does not match prints `RSDP ok=0` with whatever
+  pointer was selected; the e2e gate hard-requires `RSDP ok=1 phys=0x<nonzero>
+  rev=<dec>`, so a missing handoff fails loudly. Config-table scan is bounded
+  (`MAX_CONFIG_TABLES = 1024`) and `rsdp_from_config_tables` fails closed if an
+  entry would run past the supplied buffer.
+- **Tests added (2 host):** ACPI 2.0 preference / ACPI 1.0 fallback / zero
+  pointer skip / OOB count fail-closed / zero-count; `set_rsdp` rejects zero
+  and `rsdp_phys_opt` round-trips. Plus a QEMU e2e gate pin.
+- **Expected:** boot-info + kernel suites green, guest clippy clean, QEMU
+  boot prints a real RSDP phys and passes the new gate.
+- **Measured (2026-11-20, Win11):** `cargo test --workspace` = 23 boot-info +
+  74 boot-uefi + 446 kernel / 0 failed (1 ignored) + doctests; host and
+  `x86_64-unknown-uefi` clippy `-D warnings` clean; QEMU/OVMF e2e PASS with
+  `RSDP ok=1 phys=0xf77e014 rev=2`.
+- **Final:** RSDP handoff proven end-to-end. Remaining #76 live chain is now
+  (b) live `find_mcfg` over the dword backend, (c) ECAM + BAR0 + controller
+  enable, (d) real admin Identify + `src=hw` gate flip; tracked as split tasks.

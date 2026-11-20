@@ -17,7 +17,63 @@ use core::fmt;
 /// Magic identifying a valid BootInfo (BOOTINFO ASCII, big-endian read).
 pub const BOOTINFO_MAGIC: u64 = 0x424F_4F54_494E_464F;
 /// Current handoff version; bump on any layout change.
-pub const BOOTINFO_VERSION: u16 = 1;
+pub const BOOTINFO_VERSION: u16 = 2;
+/// `EFI_CONFIGURATION_TABLE` entry size: 16-byte GUID + 8-byte pointer.
+pub const CONFIG_TABLE_ENTRY_SIZE: usize = 24;
+/// ACPI 2.0 (RSDP revision >= 2) configuration-table GUID bytes.
+///
+/// `8868e871-e4f1-11d3-bc22-0080c73c8881` in `EFI_GUID` mixed-endian layout.
+pub const ACPI_20_TABLE_GUID: [u8; 16] = [
+    0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81,
+];
+/// ACPI 1.0 configuration-table GUID bytes.
+///
+/// `eb9d2d30-2d88-11d3-9a16-0090273fc14d` in `EFI_GUID` mixed-endian layout.
+pub const ACPI_10_TABLE_GUID: [u8; 16] = [
+    0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D,
+];
+
+/// Select the ACPI RSDP pointer from a raw `EFI_CONFIGURATION_TABLE` array.
+///
+/// `raw` must hold `entry_count` consecutive 24-byte entries (GUID + pointer).
+/// Prefers the ACPI 2.0 GUID (RSDP rev >= 2 with an XSDT) and falls back to
+/// the ACPI 1.0 GUID. Returns `None` when neither GUID is present, when the
+/// matching pointer is zero, or when an entry would run past `raw` (fail
+/// closed instead of reading out of bounds).
+///
+/// `no_std`-clean byte loads so the UEFI guest calls this directly on the
+/// firmware table array and the layout stays host-unit-testable.
+pub fn rsdp_from_config_tables(raw: &[u8], entry_count: usize) -> Option<u64> {
+    let mut acpi10 = None;
+    for i in 0..entry_count {
+        let off = i.checked_mul(CONFIG_TABLE_ENTRY_SIZE)?;
+        let end = off.checked_add(CONFIG_TABLE_ENTRY_SIZE)?;
+        if end > raw.len() {
+            return None;
+        }
+        let guid = &raw[off..off + 16];
+        let ptr = u64::from_le_bytes([
+            raw[off + 16],
+            raw[off + 17],
+            raw[off + 18],
+            raw[off + 19],
+            raw[off + 20],
+            raw[off + 21],
+            raw[off + 22],
+            raw[off + 23],
+        ]);
+        if ptr == 0 {
+            continue;
+        }
+        if guid == ACPI_20_TABLE_GUID {
+            return Some(ptr);
+        }
+        if guid == ACPI_10_TABLE_GUID && acpi10.is_none() {
+            acpi10 = Some(ptr);
+        }
+    }
+    acpi10
+}
 /// Inline capacity: no allocator in early boot, so regions live in the struct.
 pub const MAX_MEM_REGIONS: usize = 128;
 /// Page size all page_count fields are measured in.
@@ -93,6 +149,15 @@ pub struct BootInfo {
     pub has_framebuffer: u32,
     /// Framebuffer description (meaningful only when has_framebuffer is non-zero).
     pub framebuffer: Framebuffer,
+    /// Physical address of the ACPI RSDP (0 = absent/unknown).
+    ///
+    /// Selected by the loader from the UEFI configuration table (ACPI 2.0
+    /// GUID preferred, ACPI 1.0 fallback) via
+    /// [`rsdp_from_config_tables`]. The firmware pointer is stored verbatim:
+    /// pre-`ExitBootServices` OVMF identity-maps its tables, so the pointer
+    /// value is the physical address. The kernel still validates the RSDP
+    /// signature/checksum before trusting it.
+    pub rsdp_phys: u64,
 }
 
 impl MemoryKind {
@@ -169,6 +234,7 @@ impl BootInfo {
             regions: [MemoryRegion::new(0, 0, MemoryKind::Reserved); MAX_MEM_REGIONS],
             has_framebuffer: 0,
             framebuffer: Framebuffer::empty(),
+            rsdp_phys: 0,
         }
     }
 
@@ -370,6 +436,28 @@ impl BootInfo {
         }
         Some(fb)
     }
+
+    /// Store the ACPI RSDP physical address; `0` is rejected (no mutation).
+    ///
+    /// The loader calls this only after the configuration-table selector
+    /// returned a non-zero pointer; a zero address is "absent", never a
+    /// valid table.
+    pub fn set_rsdp(&mut self, phys: u64) -> bool {
+        if phys == 0 {
+            return false;
+        }
+        self.rsdp_phys = phys;
+        true
+    }
+
+    /// RSDP physical address, or `None` when absent (`0`).
+    pub fn rsdp_phys_opt(&self) -> Option<u64> {
+        if self.rsdp_phys == 0 {
+            None
+        } else {
+            Some(self.rsdp_phys)
+        }
+    }
 }
 
 // Compile-time guards (review #23): BootInfo is Clone-only by perf-first
@@ -379,11 +467,11 @@ trait _BootInfoMustNotBeCopy {}
 impl _BootInfoMustNotBeCopy for BootInfo {}
 impl<T: Copy> _BootInfoMustNotBeCopy for T {}
 
-// Exact layout guard: 16 header + 128*24 regions + 4 flag + 32 fb = 3124
-// payload, padded to 8-byte alignment = 3128. Tightens the old `> 2048`
-// check so accidental field growth/shrinkage fails fast (bump the literal +
+// Exact layout guard: 16 header + 128*24 regions + 4 flag + 32 fb + 8 rsdp =
+// 3136 payload (8-byte aligned). Tightens the old `> 2048` check so
+// accidental field growth/shrinkage fails fast (bump the literal +
 // BOOTINFO_VERSION on intentional change).
-const _: () = assert!(core::mem::size_of::<BootInfo>() == 3128);
+const _: () = assert!(core::mem::size_of::<BootInfo>() == 3136);
 
 impl Default for BootInfo {
     fn default() -> Self {
@@ -652,9 +740,9 @@ mod tests {
     fn handoff_passes_by_reference_and_clones() {
         // BootInfo is Clone-only (no Copy): ~3 KB must not move by value.
         // Regression guards (review #21 residual c, tightened review #23):
-        // exact size_of == 3128 plus a compile-time E0119 conflict guard at
+        // exact size_of == 3136 plus a compile-time E0119 conflict guard at
         // module scope (re-adding `Copy` fails the build, verified).
-        assert_eq!(core::mem::size_of::<BootInfo>(), 3128);
+        assert_eq!(core::mem::size_of::<BootInfo>(), 3136);
         fn accepts_ref(info: &BootInfo) -> bool {
             info.is_valid()
         }
@@ -993,5 +1081,47 @@ mod tests {
             pushed < total,
             "truncation must be detectable: {pushed}/{total}"
         );
+    }
+
+    fn config_entry(guid: [u8; 16], ptr: u64) -> Vec<u8> {
+        let mut e = Vec::with_capacity(CONFIG_TABLE_ENTRY_SIZE);
+        e.extend_from_slice(&guid);
+        e.extend_from_slice(&ptr.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn rsdp_selector_prefers_acpi20_and_falls_back_to_acpi10() {
+        // ACPI 1.0 present alone -> selected.
+        let raw = config_entry(ACPI_10_TABLE_GUID, 0x7F00_0000);
+        assert_eq!(rsdp_from_config_tables(&raw, 1), Some(0x7F00_0000));
+        // ACPI 2.0 later in the array wins over an earlier ACPI 1.0 entry.
+        let mut raw = config_entry(ACPI_10_TABLE_GUID, 0x7F00_0000);
+        raw.extend(config_entry([0xAA; 16], 0x1234));
+        raw.extend(config_entry(ACPI_20_TABLE_GUID, 0x7F00_1000));
+        assert_eq!(rsdp_from_config_tables(&raw, 3), Some(0x7F00_1000));
+        // No ACPI entry -> None.
+        let raw = config_entry([0xBB; 16], 0x4000);
+        assert_eq!(rsdp_from_config_tables(&raw, 1), None);
+        // Zero pointer is skipped, not returned.
+        let raw = config_entry(ACPI_20_TABLE_GUID, 0);
+        assert_eq!(rsdp_from_config_tables(&raw, 1), None);
+        // Entry count past the buffer fails closed instead of reading OOB
+        // (first entry does not match, so the scan reaches the missing one).
+        let raw = config_entry([0xCC; 16], 0x4000);
+        assert_eq!(rsdp_from_config_tables(&raw, 2), None);
+        // Zero entries never scan.
+        assert_eq!(rsdp_from_config_tables(&raw, 0), None);
+    }
+
+    #[test]
+    fn set_rsdp_rejects_zero_and_reports_opt() {
+        let mut info = BootInfo::new();
+        assert_eq!(info.rsdp_phys_opt(), None);
+        assert!(!info.set_rsdp(0));
+        assert_eq!(info.rsdp_phys, 0);
+        assert!(info.set_rsdp(0x7F00_0000));
+        assert_eq!(info.rsdp_phys_opt(), Some(0x7F00_0000));
+        assert!(info.is_valid());
     }
 }

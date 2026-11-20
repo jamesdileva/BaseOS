@@ -34,7 +34,10 @@
 // summary in the QEMU serial capture).
 #![allow(unsafe_code)]
 
-use baseos_boot_info::{write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo};
+use baseos_boot_info::{
+    rsdp_from_config_tables, write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo,
+    CONFIG_TABLE_ENTRY_SIZE,
+};
 #[cfg(not(test))]
 use baseos_kernel::block::{
     run_block_proof, write_block_lat_line, write_block_line, write_block_thru_line, RamDisk,
@@ -100,6 +103,16 @@ use core::{arch::asm, convert::Infallible};
 /// (header 24 + vendor 8 + revision 4 + pad 4 + six handles/pointers 48 +
 /// `RuntimeServices` 8 = 96).
 const SYSTEM_TABLE_BOOT_SERVICES_OFF: usize = 96;
+/// Byte offset of `NumberOfTableEntries` in `EFI_SYSTEM_TABLE` (after the
+/// `BootServices` pointer at +96, 8 bytes = 104).
+const SYSTEM_TABLE_NUM_TABLES_OFF: usize = 104;
+/// Byte offset of the `ConfigurationTable` array pointer in
+/// `EFI_SYSTEM_TABLE` (after `NumberOfTableEntries` = 112).
+const SYSTEM_TABLE_CONFIG_TABLE_OFF: usize = 112;
+/// Upper bound on configuration-table entries we will scan. The firmware
+/// table is small (a handful of entries); the cap keeps a corrupt count from
+/// turning into a huge `from_raw_parts` slice pre-EBS.
+const MAX_CONFIG_TABLES: usize = 1024;
 /// Expected `EFI_TABLE_HEADER.Signature` for the system table (`"IBI SYST"`
 /// little-endian: 0x5453595320494249). Checked before any offset deref so a
 /// stale/non-UEFI pointer fails closed instead of mis-parsing (review #29
@@ -589,6 +602,67 @@ fn write_ebs_line(ok: bool, status: usize) {
     let _ = write_u64_dec(&mut emit, u64::from(ok));
     let _ = write_str(&mut emit, " status=");
     let _ = write_u64_hex(&mut emit, status as u64);
+    let _ = write_str(&mut emit, "\n");
+}
+
+/// Read the ACPI RSDP physical address from the UEFI configuration table.
+///
+/// Returns `(ok, phys, revision)`: `ok` is true only when the system-table
+/// signature is valid, an ACPI 2.0/1.0 configuration-table entry is present,
+/// the RSDP signature `"RSD PTR "` matches at that pointer, and the address
+/// was stored into `info`. `phys` is the selected pointer (even when a later
+/// signature check fails) and `revision` is the RSDP revision byte, so a
+/// failed witness still prints a diagnosable line instead of a bare `ok=0`.
+///
+/// Pre-`ExitBootServices` OVMF identity-maps its tables, so the firmware
+/// pointer value is the physical address the kernel later consumes.
+///
+/// # Safety
+/// `system_table` must point to a live `EFI_SYSTEM_TABLE`; the firmware
+/// config-table pointers are trusted (read-only, firmware-owned) memory.
+unsafe fn fill_rsdp(system_table: *const u8, info: &mut BootInfo) -> (bool, u64, u8) {
+    if system_table.is_null() {
+        return (false, 0, 0);
+    }
+    let sig = (system_table as *const u64).read_unaligned();
+    if sig != SYSTEM_TABLE_SIGNATURE {
+        return (false, 0, 0);
+    }
+    let count = (system_table.add(SYSTEM_TABLE_NUM_TABLES_OFF) as *const usize).read_unaligned();
+    let table_ptr =
+        (system_table.add(SYSTEM_TABLE_CONFIG_TABLE_OFF) as *const *const u8).read_unaligned();
+    if table_ptr.is_null() || count == 0 {
+        return (false, 0, 0);
+    }
+    let count = count.min(MAX_CONFIG_TABLES);
+    let raw = core::slice::from_raw_parts(table_ptr, count * CONFIG_TABLE_ENTRY_SIZE);
+    let Some(phys) = rsdp_from_config_tables(raw, count) else {
+        return (false, 0, 0);
+    };
+    // The RSDP starts with "RSD PTR " and carries its revision at offset 15;
+    // reading only those bytes keeps the witness cheap.
+    let rsdp = phys as *const u8;
+    let signature = core::slice::from_raw_parts(rsdp, 8);
+    if signature != b"RSD PTR ".as_slice() {
+        return (false, phys, 0);
+    }
+    let revision = *rsdp.add(15);
+    if !info.set_rsdp(phys) {
+        return (false, phys, revision);
+    }
+    (true, phys, revision)
+}
+
+/// Emit the one-line `RSDP` witness after the GOP line:
+/// `RSDP ok=<0|1> phys=<0x...> rev=<dec>`.
+fn write_rsdp_line(ok: bool, phys: u64, revision: u8) {
+    let mut emit = com1_emit;
+    let _ = write_str(&mut emit, "RSDP ok=");
+    let _ = write_u64_dec(&mut emit, u64::from(ok));
+    let _ = write_str(&mut emit, " phys=");
+    let _ = write_u64_hex(&mut emit, phys);
+    let _ = write_str(&mut emit, " rev=");
+    let _ = write_u64_dec(&mut emit, u64::from(revision));
     let _ = write_str(&mut emit, "\n");
 }
 
@@ -5348,11 +5422,16 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
         let (gop_ok, gop_status) = fill_framebuffer(system_table, &mut info);
         let (ok, status, pushed, total, map_key, map_size, desc_size) =
             fill_boot_info(system_table, &mut info);
+        // #76 live half step (a): prove the ACPI RSDP physical address reaches
+        // the kernel handoff. Pure pointer reads; no allocation, so the
+        // `GetMemoryMap` key above stays valid for `ExitBootServices`.
+        let (rsdp_ok, rsdp_phys, rsdp_rev) = fill_rsdp(system_table, &mut info);
         let mut emit = com1_emit;
         write_boot_summary::<Infallible>(&info, &mut emit).unwrap();
         write_memmap_line::<Infallible>(ok, status, pushed, total, map_size, desc_size, &mut emit)
             .unwrap();
         write_gop_line(gop_ok, gop_status);
+        write_rsdp_line(rsdp_ok, rsdp_phys, rsdp_rev);
         // S02 slice 2: leave the firmware world. After a successful EBS no
         // boot-service call is legal — kernel_entry + GDT/IDT/`#DE` run on
         // bare CPU + our COM1 only (agent-b #38 caveat: KERNEL ok=1 must be
