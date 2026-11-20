@@ -448,9 +448,11 @@ pub trait PhysWrite: provider_sealed::Sealed {
 /// actually identity-mapped and writable. Every access is bounds-checked
 /// against that window **before** the raw dereference. The witness is only
 /// mintable through paging's active-root walk
-/// ([`IdentityWindow::from_kernel_root`]); a detached
-/// [`crate::page_table::PageTable`] model cannot forge one from outside paging
-/// (REVIEW #1116 F1, REVIEW #1120 F1).
+/// (unsafe [`IdentityWindow::from_kernel_root`], whose lookup contract the
+/// caller upholds); a detached
+/// [`crate::page_table::PageTable`] model cannot forge one from outside paging,
+/// and safe code cannot call the unsafe mint (REVIEW #1116 F1, REVIEW #1120 F1,
+/// REVIEW #1125 F1).
 /// The window records no `CR3`, so it is a proof only for the root it was
 /// built from — rebuild it after any address-space switch.
 ///

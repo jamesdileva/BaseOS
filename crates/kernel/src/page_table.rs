@@ -333,13 +333,13 @@ impl Default for PageTable {
 /// Proof that a physical range is identity-mapped and writable in the kernel
 /// address space named at construction time.
 ///
-/// Paging owns construction. The public mint path is
+/// Paging owns construction. The public mint path is the **unsafe**
 /// [`IdentityWindow::from_kernel_root`], which walks the **active kernel
 /// root** through a table lookup. It validates every 4 KiB page in
 /// `[base, base + len)` as `virt == phys` with `PRESENT | WRITABLE`, without
 /// `GUARD`, and without `USER` (device windows are kernel-only). A consumer
-/// such as [`crate::nvme::IdentityPhys`] cannot fabricate one, so a safe
-/// physical dereference is bounded to a range the kernel actually mapped
+/// such as [`crate::nvme::IdentityPhys`] cannot fabricate one in safe code, so
+/// a physical dereference is bounded to a range the kernel actually mapped
 /// (REVIEW #1116 F1). Accessors re-check bounds, so an address outside the
 /// proven window is refused even though the backend dereferences raw physical
 /// addresses.
@@ -354,6 +354,19 @@ impl Default for PageTable {
 /// pt.map(0, 0, PageFlags::PRESENT.union(PageFlags::WRITABLE))
 ///     .unwrap();
 /// let _ = IdentityWindow::from_page_table(&pt, 0, 4096);
+/// ```
+///
+/// The active-root mint is `unsafe` because its proof is only as honest as the
+/// caller's `lookup`: a lying lookup can forge a witness for any address,
+/// including physical zero (REVIEW #1125 F1). External *safe* code therefore
+/// cannot forge one; the caller must uphold the lookup contract below:
+///
+/// ```compile_fail
+/// use baseos_kernel::page_table::{IdentityWindow, KernelRoot};
+///
+/// static FAKE: [u64; 512] = [1 << 0; 512];
+/// let root = KernelRoot::new(0);
+/// let _ = IdentityWindow::from_kernel_root(&root, 0, 4096, |_| Some(&FAKE));
 /// ```
 ///
 /// # Staleness (REVIEW #1120 F2)
@@ -379,8 +392,18 @@ impl IdentityWindow {
     /// every page translates to itself with `PRESENT | WRITABLE`, without
     /// `GUARD`, and without `USER`. Any gap, non-identity page, or lookup miss
     /// fails the whole window closed.
+    ///
+    /// # Safety
+    ///
+    /// `lookup` must return the true contents of the physical frame it is
+    /// given, exactly as the CPU's paging hardware would read them from
+    /// `root.root()`. A lookup that fabricates entries (for example one that
+    /// returns a caller-owned array) can mint a witness for an address that is
+    /// not actually identity-mapped, and the resulting [`crate::nvme::IdentityPhys`]
+    /// will dereference that raw physical address. Pass only the real guest
+    /// page-table reader.
     #[must_use]
-    pub fn from_kernel_root<'a, F>(
+    pub unsafe fn from_kernel_root<'a, F>(
         root: &KernelRoot,
         base: u64,
         len: u64,
@@ -1922,7 +1945,8 @@ mod tests {
             }
         };
         let root = KernelRoot::new(pml4_base);
-        let w = IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup).unwrap();
+        let w =
+            unsafe { IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup) }.unwrap();
         assert_eq!(w.base(), virt);
         assert_eq!(w.size_bytes(), PAGE_SIZE);
         assert!(w.contains_dword(virt));
@@ -1930,7 +1954,7 @@ mod tests {
         // A different root base cannot resolve the chain: fail closed.
         let detached = KernelRoot::new(0x7000);
         assert_eq!(
-            IdentityWindow::from_kernel_root(&detached, virt, PAGE_SIZE, lookup),
+            unsafe { IdentityWindow::from_kernel_root(&detached, virt, PAGE_SIZE, lookup) },
             None
         );
 
@@ -1948,7 +1972,7 @@ mod tests {
             }
         };
         assert_eq!(
-            IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup_user),
+            unsafe { IdentityWindow::from_kernel_root(&root, virt, PAGE_SIZE, lookup_user) },
             None
         );
     }

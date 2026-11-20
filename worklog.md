@@ -8698,6 +8698,12 @@ Format per entry (per `implementation-guide.md` §31):
      walks the *active* root via `walk_full_leaf_flags` and fails closed on a
      lookup miss. A `compile_fail` doctest on `IdentityWindow` pins that
      external safe code cannot call `from_page_table`.
+     **Correction (REVIEW #1125 F1):** at #82 `from_kernel_root` was still a
+     *safe* fn over a caller-supplied safe lookup, so external safe code could
+     pass a lying lookup and mint a witness for physical 0 (proven by the
+     reviewer with a fake-present table at phys 0). This was a mitigation, not
+     a closure. The ACPI entry below makes the mint `unsafe` with a documented
+     lookup contract and pins it with a second `compile_fail` doctest.
   2. **No USER (F3):** `from_page_table`/`from_kernel_root` reject
      `PageFlags::USER`; device windows are kernel-only.
   3. **Deterministic test (F4):** nvme `Scratch` is `#[repr(align(4096))]`, so
@@ -8728,3 +8734,56 @@ Format per entry (per `implementation-guide.md` §31):
   warnings` clean.
 - **Final:** #82 done; unblocks the #76 live wiring (ECAM/BAR0 via
   `from_kernel_root`).
+
+## S13 #76 ACPI RSDP->RSDT/XSDT->MCFG walker (#83 backfill, 88ea21f) (2026-11-20)
+
+- **Decision:** add a bounded, checksummed ACPI table walker in `nvme.rs`:
+  `acpi_checksum_ok`, `parse_rsdp` (revision 0/1 -> 32-bit RSDT, rev 2+ ->
+  64-bit XSDT with extended checksum), and
+  `find_mcfg(rsdp, read_phys) -> Result<EcamWindow, AcpiError>`. The walker
+  takes a caller-supplied physical reader, validates the RSDP signature and
+  checksum, rejects a zero root address, reads the root header, enforces
+  `MAX_ACPI_ROOT_TABLE_LEN` / `MAX_MCFG_TABLE_LEN`, verifies the root and MCFG
+  checksums, and derives the ECAM window from the first valid MCFG allocation
+  structure. It never probes a guessed address. In the same change the
+  active-root witness mint `IdentityWindow::from_kernel_root` is made
+  `unsafe` with a documented lookup contract, closing REVIEW #1125 F1.
+- **Why:** #75 could only discover through a fixture; slice 2 needs the real
+  QEMU/PCIe ECAM window taken from firmware tables (RSDP -> RSDT/XSDT ->
+  MCFG), not a constant. Putting the pointer chain in a pure function keeps it
+  host-testable with no allocator. Separately, REVIEW #1125 proved safe code
+  could forge an identity witness through a lying lookup (phys-0), so the safe
+  mint could not honestly be called closed.
+- **Alternatives:** hardcode the QEMU MCFG base (rejected: not portable and
+  hides walker bugs); depend on an external `acpi` crate (rejected: extra
+  no_std dependency and scope for one table); parse only XSDT (rejected:
+  revision-0 firmware exposes only RSDT); make the lookup a sealed unsafe
+  trait instead of marking the fn unsafe (rejected: more churn for the same
+  safe-Rust guarantee; can be revisited if callers multiply).
+- **Failure model:** every table pointer comes from the previous validated
+  table; every table is length-bounded and checksum-verified; a short,
+  oversized, wrong-signature, corrupt-checksum, zero-address, or unreadable
+  table fails closed with a typed `AcpiError` instead of falling through to a
+  later window. Known limitation (REVIEW #1126, not a blocker): the RSDT entry
+  count is clamped to `MAX_ACPI_ROOT_ENTRIES` (256), while a 4-byte-entry RSDT
+  could fit ~512 entries under `MAX_ACPI_ROOT_TABLE_LEN`; an MCFG beyond entry
+  256 therefore yields `NoMcfg` (fail closed). Second limitation: `find_mcfg`
+  holds `root[2084]` and `table[2048]` live at once (~4.1 KiB stack); the
+  caller must confirm kernel/interrupt stack headroom, or the bounds should
+  shrink / use a caller buffer. Both are tracked follow-ups, not silent
+  assumptions.
+- **Tests added (10):** checksum (empty/mixed/failing); RSDP signature/length
+  and rev0 RSDT vs rev2 XSDT selection; full RSDP->XSDT->MCFG walk; rev0 RSDT
+  walk; non-MCFG skipping; missing/unreadable table; wrong root signature;
+  corrupt MCFG checksum; oversized MCFG. Plus the F1 pin: a `compile_fail`
+  doctest showing external safe code cannot call `from_kernel_root` with a
+  fake lookup.
+- **Expected:** no behavioural change to existing paths; kernel suite and
+  doctests green; fmt + clippy clean.
+- **Measured (2026-11-20, Win11):** `cargo test -p baseos-kernel` = 440
+  passed / 0 failed / 1 ignored + 5 compile-fail doctests (4 at 88ea21f, +1
+  for the F1 pin); `cargo fmt --all -- --check` clean; `cargo clippy -p
+  baseos-kernel --all-targets -- -D warnings` clean.
+- **Final:** ACPI half of #76 recorded; `find_mcfg` is ready to be wired to a
+  real physical reader. F1 from REVIEW #1125 is closed for safe code (unsafe
+  contract documented and pinned); the live half of #76 is unchanged.
