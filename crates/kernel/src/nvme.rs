@@ -879,6 +879,51 @@ where
     Err(AcpiError::NoMcfg)
 }
 
+/// Adapt a dword-only [`PhysRead`] backend to [`find_mcfg`]'s byte-granular
+/// `read_phys(addr, out)` contract.
+///
+/// The ACPI walker requests arbitrary byte ranges: a root table whose declared
+/// length is not a multiple of four leaves a trailing partial dword, and the
+/// 64-byte checksum chunks need not land on dword boundaries. This adapter
+/// fills exactly `out.len()` bytes starting at an arbitrary address, taking
+/// each byte from the dword that contains it. It never rounds the request up or
+/// down, so it cannot over-read past `out.len()` or checksum the wrong bytes.
+///
+/// On any unreadable covering dword (or an `addr + out.len()` overflow) it
+/// returns `false` with `out` left untouched, matching the walker's contract.
+pub fn byte_phys_reader<P: PhysRead>(phys: &P) -> impl FnMut(u64, &mut [u8]) -> bool + '_ {
+    move |addr, out| {
+        // Validate every covering dword before writing anything, so a failure
+        // leaves `out` untouched as the `find_mcfg` contract promises.
+        let mut checked = 0usize;
+        while checked < out.len() {
+            let Some(cur) = addr.checked_add(checked as u64) else {
+                return false;
+            };
+            if phys.read_u32_phys(cur & !3).is_none() {
+                return false;
+            }
+            checked += (4 - (cur & 3) as usize).min(out.len() - checked);
+        }
+
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some(cur) = addr.checked_add(done as u64) else {
+                return false;
+            };
+            let Some(word) = phys.read_u32_phys(cur & !3) else {
+                return false;
+            };
+            let bytes = word.to_le_bytes();
+            let start = (cur & 3) as usize;
+            let n = (4 - start).min(out.len() - done);
+            out[done..done + n].copy_from_slice(&bytes[start..start + n]);
+            done += n;
+        }
+        true
+    }
+}
+
 /// One readable dword of a PCIe configuration space.
 ///
 /// The real implementation (slice 2) maps the ECAM window and reads
@@ -2634,6 +2679,54 @@ mod tests {
         fn write_u32_phys(&mut self, addr: u64, value: u32) -> bool {
             self.0.write_u32_phys(addr, value)
         }
+    }
+
+    fn flat_phys_from_bytes(base: u64, bytes: &[u8]) -> FlatPhys {
+        let mut words = std::vec![0u32; bytes.len().div_ceil(4)];
+        for (i, &byte) in bytes.iter().enumerate() {
+            words[i / 4] |= u32::from(byte) << ((i % 4) * 8);
+        }
+        FlatPhys { base, words }
+    }
+
+    #[test]
+    fn byte_phys_reader_is_byte_granular_and_refuses_unreadable() {
+        let phys = flat_phys_from_bytes(0x1000, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let mut reader = byte_phys_reader(&phys);
+        let mut out = [0u8; 3];
+        assert!(reader(0x1001, &mut out));
+        assert_eq!(out, [0x22, 0x33, 0x44]);
+        let mut partial = [0u8; 2];
+        assert!(reader(0x1004, &mut partial));
+        assert_eq!(partial, [0x55, 0x66]);
+        let mut untouched = [0xAAu8; 4];
+        assert!(!reader(0x1006, &mut untouched));
+        assert_eq!(untouched, [0xAA; 4]);
+    }
+
+    #[test]
+    fn find_mcfg_byte_reader_handles_non_dword_aligned_root_len() {
+        let mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        // Three 4-byte entries (zero, zero, MCFG pointer) plus two trailing
+        // bytes: root_len = 36 + 12 + 2 = 50, so the final checksum chunk is 14
+        // bytes and the last dword is only partially requested.
+        let mut body = std::vec::Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0x5000u32.to_le_bytes());
+        body.extend_from_slice(&[0xA5, 0x5A]);
+        let rsdt = acpi_table(RSDT_SIGNATURE, &body);
+        assert_eq!(rsdt.len() % 4, 2);
+
+        let mut image = std::vec![0u8; 0x2000];
+        image[..rsdt.len()].copy_from_slice(&rsdt);
+        image[0x1000..0x1000 + mcfg.len()].copy_from_slice(&mcfg);
+        let phys = flat_phys_from_bytes(0x4000, &image);
+
+        let win = find_mcfg(&rsdp_rev0(0x4000), byte_phys_reader(&phys)).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+        assert_eq!(win.bus_start, 0);
+        assert_eq!(win.bus_end, 0xFF);
     }
 
     #[test]

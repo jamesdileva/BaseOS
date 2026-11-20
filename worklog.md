@@ -8823,3 +8823,33 @@ Format per entry (per `implementation-guide.md` §31):
   baseos-kernel --lib --all-targets -- -D warnings` clean.
 - **Final:** #84 done. `find_mcfg` now scans all in-budget entries and peaks at
   ~2 KiB stack; the #76 live half can call it with a real physical reader.
+
+## S13 #76 live half: byte-granular PhysRead adapter for find_mcfg (REVIEW #1131) (2026-11-20)
+
+- **Decision:** add `byte_phys_reader(&P)` in `nvme.rs`, adapting a dword-only
+  [`PhysRead`] backend to `find_mcfg`'s `read_phys(addr, out)` contract. It
+  fills exactly `out.len()` bytes from an arbitrary (not necessarily aligned)
+  address, taking each byte from its covering dword, including a trailing
+  partial dword. It validates every covering dword before writing, so an
+  unreadable address returns `false` with `out` untouched.
+- **Why:** REVIEW #1131 flagged that the only production backend exposes
+  `read_u32_phys`, while `find_mcfg`'s root length need not be 4-aligned (the
+  final checksum chunk can be e.g. 62 bytes). A rounding adapter could over-read
+  past `out.len()` or checksum the wrong bytes; the explicit byte loop keeps the
+  checksum byte-equivalent to the whole-table sum.
+- **Alternatives:** widen `PhysRead` with a byte method (rejected: every backend
+  would reimplement the same unpacking); have `find_mcfg` round its reads to
+  dwords (rejected: would change the checksum contract and read past `root_len`).
+- **Tests added (2):** `byte_phys_reader` misaligned + trailing partial dword,
+  plus an unreadable tail that leaves `out` untouched; a full `find_mcfg` walk
+  over an RSDT whose `root_len = 50` (final chunk 14 bytes, non-multiple-of-4)
+  using the dword adapter rather than the byte-slice fixture reader.
+- **Expected:** nvme + kernel suites green, fmt + clippy clean; no QEMU (host
+  adapter only; the live chain remains the open half of #76).
+- **Measured (2026-11-20, Win11):** `cargo test -p baseos-kernel nvme --lib` =
+  106 passed / 0 failed; `cargo test -p baseos-kernel --lib` = 446 passed / 0
+  failed / 1 ignored; `cargo fmt --all -- --check` clean; `cargo clippy -p
+  baseos-kernel --lib -- -D warnings` clean.
+- **Final:** adapter landed; #76 stays active until the live RSDP(UEFI config
+  table) -> find_mcfg -> ECAM -> BAR0 -> enable -> real Identify chain runs in
+  QEMU and fails loud.
