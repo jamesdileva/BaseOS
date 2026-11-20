@@ -114,9 +114,10 @@ pub const ACPI_TABLE_LENGTH_OFFSET: usize = 4;
 pub const XSDT_SIGNATURE: &[u8; 4] = b"XSDT";
 /// RSDT signature (32-bit table pointers).
 pub const RSDT_SIGNATURE: &[u8; 4] = b"RSDT";
-/// Upper bound on root-table entries walked (guards a corrupt length).
+/// Root-table size budget in 8-byte entries (guards a corrupt length). A
+/// 4-byte RSDT fits up to twice as many entries under the same byte budget.
 pub const MAX_ACPI_ROOT_ENTRIES: usize = 256;
-/// Largest root table this walker will read into its bounded stack buffer.
+/// Largest root table this walker will accept (header + entry budget).
 pub const MAX_ACPI_ROOT_TABLE_LEN: usize = ACPI_TABLE_HEADER_LEN + MAX_ACPI_ROOT_ENTRIES * 8;
 /// Largest MCFG table this walker will read (64 allocation structures).
 pub const MAX_MCFG_TABLE_LEN: usize = 2048;
@@ -772,10 +773,19 @@ pub fn parse_rsdp(rsdp: &[u8]) -> Result<u64, AcpiError> {
 /// table is checksum-verified, and every read is bounded by
 /// [`MAX_ACPI_ROOT_TABLE_LEN`] / [`MAX_MCFG_TABLE_LEN`]. A corrupt table fails
 /// closed instead of falling through to a later window.
+///
+/// Every root entry that fits within [`MAX_ACPI_ROOT_TABLE_LEN`] is scanned: a
+/// 4-byte RSDT can carry ~512 entries, so clamping to
+/// [`MAX_ACPI_ROOT_ENTRIES`] would silently hide an `MCFG` near the end.
+/// The root table is checksummed in fixed-size chunks and entries are re-read
+/// one at a time, so the root and MCFG buffers are never resident together
+/// (REVIEW #1126 F2).
 pub fn find_mcfg<F>(rsdp: &[u8], mut read_phys: F) -> Result<EcamWindow, AcpiError>
 where
     F: FnMut(u64, &mut [u8]) -> bool,
 {
+    const ROOT_CHUNK: usize = 64;
+
     let revision = if rsdp.len() > RSDP_REVISION_OFFSET {
         rsdp[RSDP_REVISION_OFFSET]
     } else {
@@ -805,37 +815,35 @@ where
         return Err(AcpiError::RootTooLarge);
     }
 
-    let mut root = [0u8; MAX_ACPI_ROOT_TABLE_LEN];
-    if !read_phys(root_addr, &mut root[..root_len]) {
-        return Err(AcpiError::Unreadable);
+    let mut sum = header.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    let mut consumed = ACPI_TABLE_HEADER_LEN;
+    let mut chunk = [0u8; ROOT_CHUNK];
+    while consumed < root_len {
+        let n = (root_len - consumed).min(ROOT_CHUNK);
+        if !read_phys(root_addr + consumed as u64, &mut chunk[..n]) {
+            return Err(AcpiError::Unreadable);
+        }
+        for &byte in &chunk[..n] {
+            sum = sum.wrapping_add(byte);
+        }
+        consumed += n;
     }
-    if !acpi_checksum_ok(&root[..root_len]) {
+    if sum != 0 {
         return Err(AcpiError::RootChecksum);
     }
 
     let entry_size = if xsdt { 8 } else { 4 };
     let count = (root_len - ACPI_TABLE_HEADER_LEN) / entry_size;
-    let count = count.min(MAX_ACPI_ROOT_ENTRIES);
+    let mut entry = [0u8; 8];
     for index in 0..count {
         let offset = ACPI_TABLE_HEADER_LEN + index * entry_size;
+        if !read_phys(root_addr + offset as u64, &mut entry[..entry_size]) {
+            return Err(AcpiError::Unreadable);
+        }
         let addr = if xsdt {
-            u64::from_le_bytes([
-                root[offset],
-                root[offset + 1],
-                root[offset + 2],
-                root[offset + 3],
-                root[offset + 4],
-                root[offset + 5],
-                root[offset + 6],
-                root[offset + 7],
-            ])
+            u64::from_le_bytes(entry)
         } else {
-            u64::from(u32::from_le_bytes([
-                root[offset],
-                root[offset + 1],
-                root[offset + 2],
-                root[offset + 3],
-            ]))
+            u64::from(u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]))
         };
         if addr == 0 {
             continue;
@@ -2428,6 +2436,60 @@ mod tests {
         assert_eq!(
             find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)),
             Err(AcpiError::McfgTooLarge)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_scans_rsdt_entries_past_256() {
+        let mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        let mut body = std::vec![0u8; 300 * 4];
+        let last = 299 * 4;
+        body[last..last + 4].copy_from_slice(&0x5000u32.to_le_bytes());
+        let rsdt = acpi_table(RSDT_SIGNATURE, &body);
+        let tables = std::vec![(0x4000u64, rsdt), (0x5000u64, mcfg)];
+        let win = find_mcfg(&rsdp_rev0(0x4000), memory_reader(&tables)).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+    }
+
+    #[test]
+    fn find_mcfg_rejects_oversized_root() {
+        let mut oversized = std::vec![0u8; MAX_ACPI_ROOT_TABLE_LEN + 1];
+        oversized[0..4].copy_from_slice(XSDT_SIGNATURE);
+        oversized[ACPI_TABLE_LENGTH_OFFSET..ACPI_TABLE_LENGTH_OFFSET + 4]
+            .copy_from_slice(&((MAX_ACPI_ROOT_TABLE_LEN + 1) as u32).to_le_bytes());
+        let tables = std::vec![(0x4000u64, oversized)];
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)),
+            Err(AcpiError::RootTooLarge)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_rejects_corrupt_root_checksum() {
+        let mut rsdt = acpi_table(RSDT_SIGNATURE, &0x5000u32.to_le_bytes());
+        rsdt[ACPI_TABLE_HEADER_LEN] ^= 0xFF;
+        let tables = std::vec![(0x4000u64, rsdt)];
+        assert_eq!(
+            find_mcfg(&rsdp_rev0(0x4000), memory_reader(&tables)),
+            Err(AcpiError::RootChecksum)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_reports_unreadable_root_body() {
+        let rsdt = acpi_table(RSDT_SIGNATURE, &0x5000u32.to_le_bytes());
+        let header = rsdt[..ACPI_TABLE_HEADER_LEN].to_vec();
+        let reader = move |addr: u64, out: &mut [u8]| {
+            if addr == 0x4000 && out.len() == ACPI_TABLE_HEADER_LEN {
+                out.copy_from_slice(&header);
+                true
+            } else {
+                false
+            }
+        };
+        assert_eq!(
+            find_mcfg(&rsdp_rev0(0x4000), reader),
+            Err(AcpiError::Unreadable)
         );
     }
 

@@ -8787,3 +8787,39 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** ACPI half of #76 recorded; `find_mcfg` is ready to be wired to a
   real physical reader. F1 from REVIEW #1125 is closed for safe code (unsafe
   contract documented and pinned); the live half of #76 is unchanged.
+
+## S13 #84: scan every RSDT entry + drop find_mcfg dual-buffer stack (2026-11-20)
+
+- **Decision:** close both REVIEW #1126 findings on the ACPI walker before the
+  #76 live wiring calls it with real firmware tables. (1) Stop clamping the
+  root entry count to `MAX_ACPI_ROOT_ENTRIES`; scan every entry that fits in
+  `MAX_ACPI_ROOT_TABLE_LEN`, so a 4-byte RSDT may yield ~512 entries and an
+  MCFG near the end is still found. (2) Check the root checksum in fixed
+  64-byte chunks and re-read each entry one at a time, so the 2084-byte root
+  buffer and 2048-byte MCFG buffer are never resident together.
+- **Why:** the clamp silently turned a legal RSDT into `NoMcfg` (fail closed,
+  but wrong for firmware that packs MCFG past entry 256). The old path also
+  peaked at ~4.1 KiB of stack in a function intended for the kernel/interrupt
+  context; streaming lowers the peak to the MCFG table plus a 64-byte chunk.
+- **Alternatives:** fail closed with `RootTooLarge` when count > 256 (rejected:
+  rejects valid firmware the byte budget already accommodates); shrink
+  `MAX_MCFG_TABLE_LEN` (rejected: would drop legal MCFG allocation entries);
+  take a caller-supplied buffer (rejected for now: more call-site churn than
+  the streaming fix; revisit if the reader needs DMA-safe memory).
+- **Failure model:** unchanged fail-closed surface. A body chunk or entry read
+  that the backend cannot fill returns `Unreadable`; a root length over the
+  budget returns `RootTooLarge`; a non-zero streamed sum returns
+  `RootChecksum`. `MAX_ACPI_ROOT_ENTRIES` now only sizes the byte budget, and
+  its doc says so.
+- **Tests added (4):** 300-entry RSDT whose MCFG is at index 299 (regression
+  for the old 256 clamp); oversized root -> `RootTooLarge`; corrupt root
+  checksum via the streamed path -> `RootChecksum`; a reader that serves only
+  the header -> `Unreadable` on the body.
+- **Expected:** nvme tests green, kernel suite green, fmt + clippy clean; no
+  QEMU (host-only walker).
+- **Measured (2026-11-20, Win11):** `cargo test -p baseos-kernel nvme --lib` =
+  104 passed / 0 failed; `cargo test -p baseos-kernel --lib` = 444 passed / 0
+  failed / 1 ignored; `cargo fmt --all -- --check` clean; `cargo clippy -p
+  baseos-kernel --lib --all-targets -- -D warnings` clean.
+- **Final:** #84 done. `find_mcfg` now scans all in-budget entries and peaks at
+  ~2 KiB stack; the #76 live half can call it with a real physical reader.
