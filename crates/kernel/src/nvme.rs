@@ -93,6 +93,34 @@ pub const PCI_BAR_TYPE_MASK: u64 = 0x6;
 /// `BAR0..BAR0+4` address bits for a 64-bit memory BAR.
 pub const PCI_BAR_TYPE_64: u64 = 0x4;
 
+/// ACPI RSDP signature (first eight bytes of the Root System Description
+/// Pointer).
+pub const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+/// ACPI 1.0 RSDP length (the 20-byte checksummed prefix).
+pub const RSDP_V1_LEN: usize = 20;
+/// ACPI 2.0+ RSDP length (the 36-byte structure with the XSDT pointer).
+pub const RSDP_V2_LEN: usize = 36;
+/// Offset of the RSDP revision byte.
+pub const RSDP_REVISION_OFFSET: usize = 15;
+/// Offset of the 32-bit RSDT physical address in a revision 0/1 RSDP.
+pub const RSDP_RSDT_ADDR_OFFSET: usize = 16;
+/// Offset of the 64-bit XSDT physical address in a revision >= 2 RSDP.
+pub const RSDP_XSDT_ADDR_OFFSET: usize = 24;
+/// Common ACPI table header length (signature, length, revision, checksum...).
+pub const ACPI_TABLE_HEADER_LEN: usize = 36;
+/// Offset of the 32-bit table length inside the common ACPI header.
+pub const ACPI_TABLE_LENGTH_OFFSET: usize = 4;
+/// XSDT signature (64-bit table pointers).
+pub const XSDT_SIGNATURE: &[u8; 4] = b"XSDT";
+/// RSDT signature (32-bit table pointers).
+pub const RSDT_SIGNATURE: &[u8; 4] = b"RSDT";
+/// Upper bound on root-table entries walked (guards a corrupt length).
+pub const MAX_ACPI_ROOT_ENTRIES: usize = 256;
+/// Largest root table this walker will read into its bounded stack buffer.
+pub const MAX_ACPI_ROOT_TABLE_LEN: usize = ACPI_TABLE_HEADER_LEN + MAX_ACPI_ROOT_ENTRIES * 8;
+/// Largest MCFG table this walker will read (64 allocation structures).
+pub const MAX_MCFG_TABLE_LEN: usize = 2048;
+
 /// ACPI MCFG table signature (`"MCFG"`).
 pub const MCFG_SIGNATURE: &[u8; 4] = b"MCFG";
 /// MCFG header length; the first allocation structure starts here.
@@ -264,6 +292,37 @@ pub enum McfgError {
     NoAllocation,
     /// An allocation structure carries a zero base or `start > end`.
     BadWindow,
+}
+
+/// ACPI root-table walk failure (fail-closed: never a guessed table address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpiError {
+    /// The RSDP is shorter than the revision it declares.
+    RsdpTooShort,
+    /// The RSDP does not start with `"RSD PTR "`.
+    RsdpSignature,
+    /// The RSDP checksum (prefix or extended) does not sum to zero.
+    RsdpChecksum,
+    /// The RSDP carries a zero RSDT/XSDT address.
+    RsdpAddress,
+    /// The root table declares a length below the common header.
+    RootTooShort,
+    /// The root table is larger than [`MAX_ACPI_ROOT_TABLE_LEN`].
+    RootTooLarge,
+    /// The root table signature does not match the RSDP revision.
+    RootSignature,
+    /// The root table checksum does not sum to zero.
+    RootChecksum,
+    /// A table pointer or header could not be read by the caller's backend.
+    Unreadable,
+    /// No `MCFG` table is reachable from the RSDP.
+    NoMcfg,
+    /// The `MCFG` table exceeds [`MAX_MCFG_TABLE_LEN`].
+    McfgTooLarge,
+    /// The `MCFG` table checksum does not sum to zero.
+    McfgChecksum,
+    /// The `MCFG` table was structurally invalid (see [`McfgError`]).
+    Mcfg(McfgError),
 }
 
 /// One validated PCIe ECAM window from an MCFG allocation structure.
@@ -639,6 +698,175 @@ pub fn parse_mcfg(table: &[u8]) -> Result<EcamWindow, McfgError> {
     let bus_start = e[10];
     let bus_end = e[11];
     EcamWindow::new(base, bus_start, bus_end).ok_or(McfgError::BadWindow)
+}
+
+/// True when every byte of `bytes` sums to zero modulo 256 (the ACPI checksum
+/// invariant). An empty slice sums to zero; callers bound the length first.
+#[must_use]
+pub const fn acpi_checksum_ok(bytes: &[u8]) -> bool {
+    let mut sum: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        sum = sum.wrapping_add(bytes[i]);
+        i += 1;
+    }
+    sum == 0
+}
+
+/// Validate an RSDP and return the physical address of its root table.
+///
+/// Revision 0/1 yields the 32-bit RSDT address; revision 2+ verifies the
+/// extended checksum and yields the 64-bit XSDT address. A zero address is
+/// [`AcpiError::RsdpAddress`], never a reason to probe physical address zero.
+pub fn parse_rsdp(rsdp: &[u8]) -> Result<u64, AcpiError> {
+    if rsdp.len() < RSDP_V1_LEN {
+        return Err(AcpiError::RsdpTooShort);
+    }
+    if &rsdp[0..8] != RSDP_SIGNATURE {
+        return Err(AcpiError::RsdpSignature);
+    }
+    if !acpi_checksum_ok(&rsdp[..RSDP_V1_LEN]) {
+        return Err(AcpiError::RsdpChecksum);
+    }
+    if rsdp[RSDP_REVISION_OFFSET] < 2 {
+        let addr = u32::from_le_bytes([
+            rsdp[RSDP_RSDT_ADDR_OFFSET],
+            rsdp[RSDP_RSDT_ADDR_OFFSET + 1],
+            rsdp[RSDP_RSDT_ADDR_OFFSET + 2],
+            rsdp[RSDP_RSDT_ADDR_OFFSET + 3],
+        ]);
+        if addr == 0 {
+            return Err(AcpiError::RsdpAddress);
+        }
+        return Ok(u64::from(addr));
+    }
+    if rsdp.len() < RSDP_V2_LEN {
+        return Err(AcpiError::RsdpTooShort);
+    }
+    if !acpi_checksum_ok(&rsdp[..RSDP_V2_LEN]) {
+        return Err(AcpiError::RsdpChecksum);
+    }
+    let addr = u64::from_le_bytes([
+        rsdp[RSDP_XSDT_ADDR_OFFSET],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 1],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 2],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 3],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 4],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 5],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 6],
+        rsdp[RSDP_XSDT_ADDR_OFFSET + 7],
+    ]);
+    if addr == 0 {
+        return Err(AcpiError::RsdpAddress);
+    }
+    Ok(addr)
+}
+
+/// Walk RSDP -> RSDT/XSDT -> `MCFG` and return its validated ECAM window.
+///
+/// `read_phys(addr, out)` must fill all of `out` from physical memory and
+/// return `true`, or leave it untouched and return `false`. The walker never
+/// guesses an address: every pointer comes from the previous table, every
+/// table is checksum-verified, and every read is bounded by
+/// [`MAX_ACPI_ROOT_TABLE_LEN`] / [`MAX_MCFG_TABLE_LEN`]. A corrupt table fails
+/// closed instead of falling through to a later window.
+pub fn find_mcfg<F>(rsdp: &[u8], mut read_phys: F) -> Result<EcamWindow, AcpiError>
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
+    let revision = if rsdp.len() > RSDP_REVISION_OFFSET {
+        rsdp[RSDP_REVISION_OFFSET]
+    } else {
+        0
+    };
+    let root_addr = parse_rsdp(rsdp)?;
+    let xsdt = revision >= 2;
+    let expected = if xsdt { XSDT_SIGNATURE } else { RSDT_SIGNATURE };
+
+    let mut header = [0u8; ACPI_TABLE_HEADER_LEN];
+    if !read_phys(root_addr, &mut header) {
+        return Err(AcpiError::Unreadable);
+    }
+    if &header[0..4] != expected {
+        return Err(AcpiError::RootSignature);
+    }
+    let root_len = u32::from_le_bytes([
+        header[ACPI_TABLE_LENGTH_OFFSET],
+        header[ACPI_TABLE_LENGTH_OFFSET + 1],
+        header[ACPI_TABLE_LENGTH_OFFSET + 2],
+        header[ACPI_TABLE_LENGTH_OFFSET + 3],
+    ]) as usize;
+    if root_len < ACPI_TABLE_HEADER_LEN {
+        return Err(AcpiError::RootTooShort);
+    }
+    if root_len > MAX_ACPI_ROOT_TABLE_LEN {
+        return Err(AcpiError::RootTooLarge);
+    }
+
+    let mut root = [0u8; MAX_ACPI_ROOT_TABLE_LEN];
+    if !read_phys(root_addr, &mut root[..root_len]) {
+        return Err(AcpiError::Unreadable);
+    }
+    if !acpi_checksum_ok(&root[..root_len]) {
+        return Err(AcpiError::RootChecksum);
+    }
+
+    let entry_size = if xsdt { 8 } else { 4 };
+    let count = (root_len - ACPI_TABLE_HEADER_LEN) / entry_size;
+    let count = count.min(MAX_ACPI_ROOT_ENTRIES);
+    for index in 0..count {
+        let offset = ACPI_TABLE_HEADER_LEN + index * entry_size;
+        let addr = if xsdt {
+            u64::from_le_bytes([
+                root[offset],
+                root[offset + 1],
+                root[offset + 2],
+                root[offset + 3],
+                root[offset + 4],
+                root[offset + 5],
+                root[offset + 6],
+                root[offset + 7],
+            ])
+        } else {
+            u64::from(u32::from_le_bytes([
+                root[offset],
+                root[offset + 1],
+                root[offset + 2],
+                root[offset + 3],
+            ]))
+        };
+        if addr == 0 {
+            continue;
+        }
+        let mut table_header = [0u8; ACPI_TABLE_HEADER_LEN];
+        if !read_phys(addr, &mut table_header) {
+            return Err(AcpiError::Unreadable);
+        }
+        if &table_header[0..4] != MCFG_SIGNATURE {
+            continue;
+        }
+        let len = u32::from_le_bytes([
+            table_header[ACPI_TABLE_LENGTH_OFFSET],
+            table_header[ACPI_TABLE_LENGTH_OFFSET + 1],
+            table_header[ACPI_TABLE_LENGTH_OFFSET + 2],
+            table_header[ACPI_TABLE_LENGTH_OFFSET + 3],
+        ]) as usize;
+        if len < ACPI_TABLE_HEADER_LEN {
+            return Err(AcpiError::Mcfg(McfgError::TooShort));
+        }
+        if len > MAX_MCFG_TABLE_LEN {
+            return Err(AcpiError::McfgTooLarge);
+        }
+        let mut table = [0u8; MAX_MCFG_TABLE_LEN];
+        if !read_phys(addr, &mut table[..len]) {
+            return Err(AcpiError::Unreadable);
+        }
+        if !acpi_checksum_ok(&table[..len]) {
+            return Err(AcpiError::McfgChecksum);
+        }
+        return parse_mcfg(&table[..len]).map_err(AcpiError::Mcfg);
+    }
+    Err(AcpiError::NoMcfg)
 }
 
 /// One readable dword of a PCIe configuration space.
@@ -2031,7 +2259,174 @@ mod tests {
         t[off..off + 8].copy_from_slice(&base.to_le_bytes());
         t[off + 10] = bus_start;
         t[off + 11] = bus_end;
+        let sum = t.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        t[9] = 0u8.wrapping_sub(sum);
         t
+    }
+
+    fn acpi_table(sig: &[u8; 4], body: &[u8]) -> std::vec::Vec<u8> {
+        let len = ACPI_TABLE_HEADER_LEN + body.len();
+        let mut t = std::vec![0u8; len];
+        t[0..4].copy_from_slice(sig);
+        t[ACPI_TABLE_LENGTH_OFFSET..ACPI_TABLE_LENGTH_OFFSET + 4]
+            .copy_from_slice(&(len as u32).to_le_bytes());
+        t[ACPI_TABLE_HEADER_LEN..].copy_from_slice(body);
+        let sum = t.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        t[9] = 0u8.wrapping_sub(sum);
+        t
+    }
+
+    fn xsdt_with(entries: &[u64]) -> std::vec::Vec<u8> {
+        let mut body = std::vec::Vec::new();
+        for entry in entries {
+            body.extend_from_slice(&entry.to_le_bytes());
+        }
+        acpi_table(XSDT_SIGNATURE, &body)
+    }
+
+    fn rsdp_rev2(xsdt: u64) -> std::vec::Vec<u8> {
+        let mut r = std::vec![0u8; RSDP_V2_LEN];
+        r[0..8].copy_from_slice(RSDP_SIGNATURE);
+        r[RSDP_REVISION_OFFSET] = 2;
+        r[RSDP_XSDT_ADDR_OFFSET..RSDP_XSDT_ADDR_OFFSET + 8].copy_from_slice(&xsdt.to_le_bytes());
+        let sum = r[..RSDP_V1_LEN].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        r[8] = 0u8.wrapping_sub(sum);
+        let ext = r.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        r[32] = 0u8.wrapping_sub(ext);
+        r
+    }
+
+    fn rsdp_rev0(rsdt: u32) -> std::vec::Vec<u8> {
+        let mut r = std::vec![0u8; RSDP_V1_LEN];
+        r[0..8].copy_from_slice(RSDP_SIGNATURE);
+        r[RSDP_RSDT_ADDR_OFFSET..RSDP_RSDT_ADDR_OFFSET + 4].copy_from_slice(&rsdt.to_le_bytes());
+        let sum = r.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        r[8] = 0u8.wrapping_sub(sum);
+        r
+    }
+
+    fn memory_reader<'a>(
+        tables: &'a [(u64, std::vec::Vec<u8>)],
+    ) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
+        move |addr, out| {
+            for (base, data) in tables {
+                let start = *base as usize;
+                let at = addr as usize;
+                if at >= start && at + out.len() <= start + data.len() {
+                    out.copy_from_slice(&data[at - start..at - start + out.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn acpi_checksum_accepts_only_zero_sum() {
+        assert!(acpi_checksum_ok(&[]));
+        assert!(acpi_checksum_ok(&[1, 2, 253]));
+        assert!(!acpi_checksum_ok(&[1]));
+    }
+
+    #[test]
+    fn parse_rsdp_validates_signature_length_and_checksum() {
+        assert_eq!(parse_rsdp(&rsdp_rev2(0x4000)), Ok(0x4000));
+        assert_eq!(parse_rsdp(&[]), Err(AcpiError::RsdpTooShort));
+        let mut short = rsdp_rev2(0x4000);
+        short.truncate(RSDP_V1_LEN);
+        assert_eq!(parse_rsdp(&short), Err(AcpiError::RsdpTooShort));
+        let mut sig = rsdp_rev2(0x4000);
+        sig[0] = b'X';
+        assert_eq!(parse_rsdp(&sig), Err(AcpiError::RsdpSignature));
+        let mut sum = rsdp_rev2(0x4000);
+        sum[9] ^= 0x01;
+        assert_eq!(parse_rsdp(&sum), Err(AcpiError::RsdpChecksum));
+        assert_eq!(parse_rsdp(&rsdp_rev2(0)), Err(AcpiError::RsdpAddress));
+    }
+
+    #[test]
+    fn parse_rsdp_rev0_returns_rsdt_address() {
+        assert_eq!(parse_rsdp(&rsdp_rev0(0x4000)), Ok(0x4000));
+        assert_eq!(parse_rsdp(&rsdp_rev0(0)), Err(AcpiError::RsdpAddress));
+    }
+
+    #[test]
+    fn find_mcfg_walks_rsdp_xsdt_to_window() {
+        let mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        let tables = std::vec![(0x4000u64, xsdt_with(&[0x5000])), (0x5000u64, mcfg)];
+        let win = find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+        assert_eq!(win.bus_start, 0);
+        assert_eq!(win.bus_end, 0xFF);
+    }
+
+    #[test]
+    fn find_mcfg_walks_rev0_rsdt() {
+        let mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        let rsdt = acpi_table(RSDT_SIGNATURE, &0x5000u32.to_le_bytes());
+        let tables = std::vec![(0x4000u64, rsdt), (0x5000u64, mcfg)];
+        let win = find_mcfg(&rsdp_rev0(0x4000), memory_reader(&tables)).unwrap();
+        assert_eq!(win.base, 0xE000_0000);
+    }
+
+    #[test]
+    fn find_mcfg_skips_non_mcfg_tables() {
+        let other = acpi_table(b"FACP", &[]);
+        let mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        let tables = std::vec![
+            (0x4000u64, xsdt_with(&[0x5000, 0x6000])),
+            (0x5000u64, other),
+            (0x6000u64, mcfg),
+        ];
+        assert!(find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)).is_ok());
+    }
+
+    #[test]
+    fn find_mcfg_fails_closed_on_missing_or_unreadable() {
+        let empty = std::vec![(0x4000u64, xsdt_with(&[]))];
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&empty)),
+            Err(AcpiError::NoMcfg)
+        );
+        let none: std::vec::Vec<(u64, std::vec::Vec<u8>)> = std::vec::Vec::new();
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&none)),
+            Err(AcpiError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_rejects_wrong_root_signature() {
+        let rsdt = acpi_table(RSDT_SIGNATURE, &[]);
+        let tables = std::vec![(0x4000u64, rsdt)];
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)),
+            Err(AcpiError::RootSignature)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_rejects_corrupt_mcfg_checksum() {
+        let mut mcfg = mcfg_table(0xE000_0000, 0, 0xFF);
+        mcfg[MCFG_HEADER_LEN] ^= 0xFF;
+        let tables = std::vec![(0x4000u64, xsdt_with(&[0x5000])), (0x5000u64, mcfg)];
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)),
+            Err(AcpiError::McfgChecksum)
+        );
+    }
+
+    #[test]
+    fn find_mcfg_rejects_oversized_mcfg() {
+        let mut oversized = std::vec![0u8; MAX_MCFG_TABLE_LEN + 1];
+        oversized[0..4].copy_from_slice(MCFG_SIGNATURE);
+        oversized[ACPI_TABLE_LENGTH_OFFSET..ACPI_TABLE_LENGTH_OFFSET + 4]
+            .copy_from_slice(&((MAX_MCFG_TABLE_LEN + 1) as u32).to_le_bytes());
+        let tables = std::vec![(0x4000u64, xsdt_with(&[0x5000])), (0x5000u64, oversized)];
+        assert_eq!(
+            find_mcfg(&rsdp_rev2(0x4000), memory_reader(&tables)),
+            Err(AcpiError::McfgTooLarge)
+        );
     }
 
     #[test]
