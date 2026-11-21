@@ -326,6 +326,35 @@ pub enum AcpiError {
     Mcfg(McfgError),
 }
 
+impl AcpiError {
+    /// Stable fail-closed reason token for the `MCFG ok=0 reason=<token>` witness.
+    ///
+    /// These strings are a diagnostic contract: the QEMU gate and worklog use
+    /// them to tell "no MCFG table" apart from a mapping/checksum rejection, so
+    /// changing one is a witness-format change, not a refactor.
+    #[must_use]
+    pub const fn reason_token(self) -> &'static str {
+        match self {
+            Self::RsdpTooShort => "rsdp-too-short",
+            Self::RsdpSignature => "rsdp-sig",
+            Self::RsdpChecksum => "rsdp-csum",
+            Self::RsdpAddress => "rsdp-addr",
+            Self::RootTooShort => "root-too-short",
+            Self::RootTooLarge => "root-too-large",
+            Self::RootSignature => "root-sig",
+            Self::RootChecksum => "root-csum",
+            Self::Unreadable => "unreadable",
+            Self::NoMcfg => "nomcfg",
+            Self::McfgTooLarge => "mcfg-too-large",
+            Self::McfgChecksum => "mcfg-csum",
+            Self::Mcfg(McfgError::Missing) => "mcfg-missing",
+            Self::Mcfg(McfgError::TooShort) => "mcfg-too-short",
+            Self::Mcfg(McfgError::NoAllocation) => "mcfg-no-alloc",
+            Self::Mcfg(McfgError::BadWindow) => "mcfg-bad-window",
+        }
+    }
+}
+
 /// One validated PCIe ECAM window from an MCFG allocation structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EcamWindow {
@@ -1994,14 +2023,22 @@ pub fn write_nvme_line<E>(
 /// On success the line carries the selected ECAM window so the QEMU gate can
 /// prove the kernel read the firmware tables: `MCFG ok=1 base=0x... seg=0
 /// bus=<start>-<end>`. `seg` is always 0 because [`parse_mcfg`] rejects any
-/// other PCI segment group. On a fail-closed walk error it emits `MCFG ok=0`
-/// (the specific error stays with the caller, so the gate shape is stable).
+/// other PCI segment group. On a fail-closed walk error it emits
+/// `MCFG ok=0 reason=<token>` using [`AcpiError::reason_token`], so the gate can
+/// distinguish `nomcfg` (no table, e.g. i440fx) from `unreadable` (a real
+/// mapping/witness bug) or a checksum/signature rejection without re-adding
+/// temporary debug. The `ok=1` shape is unchanged.
 pub fn write_mcfg_line<E>(
     result: Result<EcamWindow, AcpiError>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
-    let Ok(window) = result else {
-        return write_str(emit, "MCFG ok=0\n");
+    let window = match result {
+        Ok(window) => window,
+        Err(err) => {
+            write_str(emit, "MCFG ok=0 reason=")?;
+            write_str(emit, err.reason_token())?;
+            return write_str(emit, "\n");
+        }
     };
     write_str(emit, "MCFG ok=1 base=")?;
     write_u64_hex(emit, window.base)?;
@@ -2351,9 +2388,48 @@ mod tests {
     }
 
     #[test]
-    fn write_mcfg_line_fails_closed_on_error() {
-        assert_eq!(collect_mcfg(Err(AcpiError::NoMcfg)), "MCFG ok=0\n");
-        assert_eq!(collect_mcfg(Err(AcpiError::RsdpSignature)), "MCFG ok=0\n");
+    fn write_mcfg_line_fails_closed_with_reason() {
+        assert_eq!(
+            collect_mcfg(Err(AcpiError::NoMcfg)),
+            "MCFG ok=0 reason=nomcfg\n"
+        );
+        assert_eq!(
+            collect_mcfg(Err(AcpiError::Unreadable)),
+            "MCFG ok=0 reason=unreadable\n"
+        );
+        assert_eq!(
+            collect_mcfg(Err(AcpiError::RsdpSignature)),
+            "MCFG ok=0 reason=rsdp-sig\n"
+        );
+        assert_eq!(
+            collect_mcfg(Err(AcpiError::Mcfg(McfgError::BadWindow))),
+            "MCFG ok=0 reason=mcfg-bad-window\n"
+        );
+    }
+
+    #[test]
+    fn acpi_error_reason_tokens_are_stable() {
+        let cases = [
+            (AcpiError::RsdpTooShort, "rsdp-too-short"),
+            (AcpiError::RsdpSignature, "rsdp-sig"),
+            (AcpiError::RsdpChecksum, "rsdp-csum"),
+            (AcpiError::RsdpAddress, "rsdp-addr"),
+            (AcpiError::RootTooShort, "root-too-short"),
+            (AcpiError::RootTooLarge, "root-too-large"),
+            (AcpiError::RootSignature, "root-sig"),
+            (AcpiError::RootChecksum, "root-csum"),
+            (AcpiError::Unreadable, "unreadable"),
+            (AcpiError::NoMcfg, "nomcfg"),
+            (AcpiError::McfgTooLarge, "mcfg-too-large"),
+            (AcpiError::McfgChecksum, "mcfg-csum"),
+            (AcpiError::Mcfg(McfgError::Missing), "mcfg-missing"),
+            (AcpiError::Mcfg(McfgError::TooShort), "mcfg-too-short"),
+            (AcpiError::Mcfg(McfgError::NoAllocation), "mcfg-no-alloc"),
+            (AcpiError::Mcfg(McfgError::BadWindow), "mcfg-bad-window"),
+        ];
+        for (err, token) in cases {
+            assert_eq!(err.reason_token(), token);
+        }
     }
 
     fn mcfg_table(base: u64, bus_start: u8, bus_end: u8) -> std::vec::Vec<u8> {

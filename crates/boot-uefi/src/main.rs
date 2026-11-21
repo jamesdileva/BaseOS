@@ -5466,7 +5466,7 @@ unsafe fn live_mcfg_window(info: &BootInfo) -> Result<EcamWindow, AcpiError> {
 /// via `BootInfo.rsdp_phys` rather than a fixture; the QEMU gate will
 /// hard-require `ok=1` with a non-zero base once the boot machine exposes an
 /// MCFG table (the default `pc`/i440fx machine has none, so today it reports
-/// `MCFG ok=0` fail-closed).
+/// `MCFG ok=0 reason=nomcfg` fail-closed).
 ///
 /// # Safety
 /// Post-EBS only, on the boot thread (see [`live_mcfg_window`]).
@@ -5761,7 +5761,8 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // S13 #76(b): the kernel consumes the ACPI RSDP from BootInfo
                 // and walks RSDP -> XSDT/RSDT -> MCFG over the identity dword
                 // backend. Emits `MCFG ok=1 base=... seg=0 bus=...`; any
-                // absent/unreadable table prints `MCFG ok=0` fail-closed.
+                // absent/unreadable table prints `MCFG ok=0 reason=<token>`
+                // fail-closed (see `AcpiError::reason_token`).
                 let _ = probe_acpi_mcfg::<Infallible>(&info, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
