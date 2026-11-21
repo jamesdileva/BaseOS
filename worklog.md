@@ -8907,12 +8907,15 @@ Format per entry (per `implementation-guide.md` §31):
 - **Failure model:** absent/zero `rsdp_phys`, an unmapped ACPI page, a bad
   signature/checksum, or no MCFG all print `MCFG ok=0` (fail-closed, no guessed
   base). No gate added yet because the default machine cannot pass it (below).
+  (Superseded by 17a2a3a below: the fail line now carries a `reason=<token>`
+  class.)
 - **Expected:** host suites + clippy clean; QEMU keeps all existing gates green
   and prints an `MCFG` witness line.
 - **Measured (2026-11-20, Win11):** kernel lib 448 passed / 0 failed / 1
   ignored; boot-uefi host 74/74; fmt clean; kernel and
   `x86_64-unknown-uefi` clippy `-D warnings` clean; QEMU/OVMF e2e PASS with
-  `RSDP ok=1 phys=0xf77e014 rev=2` and `MCFG ok=0`. Diagnosed (temporary debug,
+  `RSDP ok=1 phys=0xf77e014 rev=2` and `MCFG ok=0` (plain shape; the
+  `reason=<token>` class was added later in 17a2a3a). Diagnosed (temporary debug,
   removed) as `AcpiError::NoMcfg`: the default `pc`/i440fx machine has no MCFG
   table. `-machine q35` was tried and OVMF dropped to the UEFI shell because
   the fixed SATA FAT ESP is not an automatic fallback boot target; the run also
@@ -8921,3 +8924,41 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** kernel consumer + witness emitter landed; #76(b) stays active.
   Live MCFG `ok=1` requires bringing up a q35 OVMF boot (removable ESP or an
   explicit boot entry), then adding the `MCFG ok=1 base=0x<nonzero>` gate.
+
+## S13 #76(b): fail-closed MCFG reason token in the witness (17a2a3a, 2026-11-20)
+
+- **Decision:** add `AcpiError::reason_token()` (16 stable tokens, one per
+  variant, `AcpiError::Mcfg(McfgError::*)` split into four) and have
+  `write_mcfg_line` emit `MCFG ok=0 reason=<token>` on every walk error. The
+  `MCFG ok=1 base=0x.. seg=0 bus=<a>-<b>` success shape is unchanged.
+- **Why:** REVIEW #1139/#1142 — a bare `MCFG ok=0` could not tell "this machine
+  has no MCFG table" (`nomcfg`, expected on `pc`/i440fx) apart from a real
+  mapping/witness bug (`unreadable`) or a checksum/signature rejection. The
+  distinction is required before #88 (q35 ESP boot) and the `MCFG ok=1` gate:
+  an `unreadable` on q35 must not be hand-waved as an absent table.
+- **Alternatives:** leave plain `ok=0` and re-add temporary debug on q35
+  (rejected: non-reproducible diagnosis, already burned once); print the
+  integer discriminator (rejected: opaque in wire logs, unstable); fold the
+  reason into the success line (rejected: changes the ok=1 gate shape).
+- **Failure model:** `probe_acpi_mcfg` forwards the `Result` to
+  `write_mcfg_line`; only `()` was previously dropped by `let _ =`, so the
+  witness is load-bearing. Every `AcpiError` maps to a token via an exhaustive
+  `match`, so a new variant fails to compile instead of silently printing a
+  default. `reason_token` strings are a **diagnostic contract**: changing one is
+  a witness-format change, not a refactor (host test pins the mapping).
+- **Tests added (host):** reason tokens for all 16 variants plus
+  `write_mcfg_line` cases `ok=0 reason=nomcfg` / `reason=unreadable` /
+  `reason=rsdp-sig` / `reason=mcfg-bad-window`, and the unchanged `ok=1` shapes.
+- **Expected:** host suites + clippy clean; i440fx QEMU prints
+  `MCFG ok=0 reason=nomcfg` and stays green.
+- **Measured (2026-11-20, Win11):** `cargo test -p baseos-kernel --lib` =
+  449 passed / 0 failed / 1 ignored; host nvme 109/0; `cargo fmt --all --
+  --check` clean; kernel + `x86_64-unknown-uefi` clippy `-D warnings` clean.
+  Independent live re-run by agent-b (REVIEW #1145): serial shows
+  `MCFG ok=0 reason=nomcfg` and boot PASS (a pre-commit artifact showed the
+  plain `MCFG ok=0`, confirming the token is the new output).
+- **Final:** fail-closed reason class landed and live-proven on i440fx;
+  REVIEW #1142 F1 closed at host+live level. Still open: F2
+  (`IdentityWindow::from_kernel_root` demands WRITABLE while ACPI reads are
+  semantically RO) — decide after the #88 q35 boot; until then `unreadable` is
+  the expected F2 signal and must not be read as an absent table.
