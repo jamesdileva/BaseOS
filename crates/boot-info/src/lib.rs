@@ -155,8 +155,9 @@ pub struct BootInfo {
     /// GUID preferred, ACPI 1.0 fallback) via
     /// [`rsdp_from_config_tables`]. The firmware pointer is stored verbatim:
     /// pre-`ExitBootServices` OVMF identity-maps its tables, so the pointer
-    /// value is the physical address. The kernel still validates the RSDP
-    /// signature/checksum before trusting it.
+    /// value is the physical address. The kernel-side ACPI walker
+    /// (`baseos_kernel::nvme::find_mcfg`) re-validates the RSDP signature and
+    /// checksum before trusting it; this field is only a provenance pointer.
     pub rsdp_phys: u64,
 }
 

@@ -8887,3 +8887,37 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** RSDP handoff proven end-to-end. Remaining #76 live chain is now
   (b) live `find_mcfg` over the dword backend, (c) ECAM + BAR0 + controller
   enable, (d) real admin Identify + `src=hw` gate flip; tracked as split tasks.
+
+## S13 #76(b): wire BootInfo.rsdp_phys -> find_mcfg over the identity dword backend (2026-11-20)
+
+- **Decision:** the guest now consumes `BootInfo.rsdp_phys` in
+  `probe_acpi_mcfg`: it reads the RSDP, then walks RSDP -> XSDT/RSDT -> MCFG
+  via `find_mcfg` over `byte_phys_reader(&IdentityPhys)`. Because ACPI tables
+  are not guaranteed contiguous, `read_identity_range` mints a fresh
+  `IdentityWindow` from the active kernel root for exactly the page range of
+  each read (page-rounded, fail-closed) instead of assuming one span. Emits
+  `MCFG ok=<0|1> base=0x.. seg=0 bus=<a>-<b>` (`write_mcfg_line`, host-tested);
+  ok=0 is failure.
+- **Why:** REVIEW #1139 F2 — step (a) only proved the BootInfo store, and
+  `find_mcfg`/`byte_phys_reader` still had zero production callers. This lands
+  the kernel consumer so the RSDP handoff is load-bearing.
+- **Alternatives:** one giant identity window over RAM (rejected: MMIO holes
+  make it invalid); trust the QEMU MCFG address (rejected: no provenance);
+  keep the consumer for (c) (rejected: accumulates validated-but-unwired code).
+- **Failure model:** absent/zero `rsdp_phys`, an unmapped ACPI page, a bad
+  signature/checksum, or no MCFG all print `MCFG ok=0` (fail-closed, no guessed
+  base). No gate added yet because the default machine cannot pass it (below).
+- **Expected:** host suites + clippy clean; QEMU keeps all existing gates green
+  and prints an `MCFG` witness line.
+- **Measured (2026-11-20, Win11):** kernel lib 448 passed / 0 failed / 1
+  ignored; boot-uefi host 74/74; fmt clean; kernel and
+  `x86_64-unknown-uefi` clippy `-D warnings` clean; QEMU/OVMF e2e PASS with
+  `RSDP ok=1 phys=0xf77e014 rev=2` and `MCFG ok=0`. Diagnosed (temporary debug,
+  removed) as `AcpiError::NoMcfg`: the default `pc`/i440fx machine has no MCFG
+  table. `-machine q35` was tried and OVMF dropped to the UEFI shell because
+  the fixed SATA FAT ESP is not an automatic fallback boot target; the run also
+  left `target/esp/NvVars`, which must be deleted before the `pc` boot gate
+  (it otherwise pins the shell boot order).
+- **Final:** kernel consumer + witness emitter landed; #76(b) stays active.
+  Live MCFG `ok=1` requires bringing up a q35 OVMF boot (removable ESP or an
+  explicit boot entry), then adding the `MCFG ok=1 base=0x<nonzero>` gate.

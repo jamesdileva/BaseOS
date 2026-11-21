@@ -1989,6 +1989,29 @@ pub fn write_nvme_line<E>(
     write_str(emit, "\n")
 }
 
+/// Emit `MCFG ok=<0|1> ...` for an ACPI `MCFG` walk (S13 #76(b) guest proof).
+///
+/// On success the line carries the selected ECAM window so the QEMU gate can
+/// prove the kernel read the firmware tables: `MCFG ok=1 base=0x... seg=0
+/// bus=<start>-<end>`. `seg` is always 0 because [`parse_mcfg`] rejects any
+/// other PCI segment group. On a fail-closed walk error it emits `MCFG ok=0`
+/// (the specific error stays with the caller, so the gate shape is stable).
+pub fn write_mcfg_line<E>(
+    result: Result<EcamWindow, AcpiError>,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    let Ok(window) = result else {
+        return write_str(emit, "MCFG ok=0\n");
+    };
+    write_str(emit, "MCFG ok=1 base=")?;
+    write_u64_hex(emit, window.base)?;
+    write_str(emit, " seg=0 bus=")?;
+    write_u64_dec(emit, u64::from(window.bus_start))?;
+    write_str(emit, "-")?;
+    write_u64_dec(emit, u64::from(window.bus_end))?;
+    write_str(emit, "\n")
+}
+
 /// Build a zeroed 4096-byte Identify Controller buffer with the fixed fields
 /// filled in (host tests and the guest proof share one fixture).
 #[must_use]
@@ -2303,6 +2326,34 @@ mod tests {
             collect(NvmeSource::Hardware, Err(NvmeError::BadBar)),
             "NVME ok=0\n"
         );
+    }
+
+    fn collect_mcfg(result: Result<EcamWindow, AcpiError>) -> std::string::String {
+        let mut out = std::vec::Vec::new();
+        write_mcfg_line::<core::convert::Infallible>(result, &mut |b| {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        std::string::String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn write_mcfg_line_pins_selected_window() {
+        assert_eq!(
+            collect_mcfg(Ok(EcamWindow::new(0xE000_0000, 0, 0xFF).unwrap())),
+            "MCFG ok=1 base=0xe0000000 seg=0 bus=0-255\n"
+        );
+        assert_eq!(
+            collect_mcfg(Ok(EcamWindow::new(0x8000_0000, 2, 5).unwrap())),
+            "MCFG ok=1 base=0x80000000 seg=0 bus=2-5\n"
+        );
+    }
+
+    #[test]
+    fn write_mcfg_line_fails_closed_on_error() {
+        assert_eq!(collect_mcfg(Err(AcpiError::NoMcfg)), "MCFG ok=0\n");
+        assert_eq!(collect_mcfg(Err(AcpiError::RsdpSignature)), "MCFG ok=0\n");
     }
 
     fn mcfg_table(base: u64, bus_start: u8, bus_end: u8) -> std::vec::Vec<u8> {

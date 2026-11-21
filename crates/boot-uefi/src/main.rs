@@ -63,9 +63,12 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    discover, identify_fixture, write_nvme_line, Bdf, ConfigShim, RegisterShim, PCI_BAR0_OFFSET,
-    PCI_CLASS_OFFSET,
+    byte_phys_reader, discover, find_mcfg, identify_fixture, write_mcfg_line, write_nvme_line,
+    AcpiError, Bdf, ConfigShim, EcamWindow, IdentityPhys, RegisterShim, PCI_BAR0_OFFSET,
+    PCI_CLASS_OFFSET, RSDP_V2_LEN,
 };
+#[cfg(not(test))]
+use baseos_kernel::page_table::IdentityWindow;
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5393,6 +5396,89 @@ fn probe_nvme_discovery<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result
     write_nvme_line(result, emit)
 }
 
+/// Copy `out` from physical memory through a fresh [`IdentityWindow`] covering
+/// exactly the pages the request touches.
+///
+/// The ACPI tables are not guaranteed to be contiguous, so a single window
+/// spanning the RSDP, XSDT/RSDT and MCFG may not exist. The walker instead
+/// mints one window per read from the active kernel root: the physical range is
+/// page-rounded, proven identity-mapped/present/writable/kernel-only by
+/// [`IdentityWindow::from_kernel_root`], then read through [`IdentityPhys`] and
+/// the byte-granular [`byte_phys_reader`] adapter.
+///
+/// # Safety
+/// Post-EBS single-threaded boot context; `lookup` must be the real firmware
+/// page-table reader (`phys_to_table_ptr`) and `root` the active root, exactly
+/// as [`IdentityWindow::from_kernel_root`] requires.
+#[cfg(not(test))]
+fn read_identity_range<'a, F>(root: &KernelRoot, lookup: &F, addr: u64, out: &mut [u8]) -> bool
+where
+    F: Fn(u64) -> Option<&'a [u64; 512]>,
+{
+    let Some(end) = addr.checked_add(out.len() as u64) else {
+        return false;
+    };
+    let base = addr & !PAGE_OFFSET_MASK;
+    let Some(aligned_end) = end
+        .checked_add(PAGE_OFFSET_MASK)
+        .map(|v| v & !PAGE_OFFSET_MASK)
+    else {
+        return false;
+    };
+    // SAFETY: `lookup` is the guest's firmware page-table reader and `root` is
+    // the active kernel root, so the witness proves the real mapping.
+    let Some(window) =
+        (unsafe { IdentityWindow::from_kernel_root(root, base, aligned_end - base, lookup) })
+    else {
+        return false;
+    };
+    let phys = IdentityPhys::new(window);
+    let mut read = byte_phys_reader(&phys);
+    read(addr, out)
+}
+
+/// S13 #76(b): resolve the live ECAM window from `BootInfo.rsdp_phys` by
+/// walking ACPI over the identity-backend dword reader.
+///
+/// Fail closed: an absent RSDP address or any unreadable page is
+/// [`AcpiError::Unreadable`] (never a guessed table address).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
+/// firmware page tables through [`phys_to_table_ptr`] (identity-mapped).
+#[cfg(not(test))]
+unsafe fn live_mcfg_window(info: &BootInfo) -> Result<EcamWindow, AcpiError> {
+    let Some(rsdp_phys) = info.rsdp_phys_opt() else {
+        return Err(AcpiError::Unreadable);
+    };
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let lookup = |base| phys_to_table_ptr(info, base);
+    let read = |addr: u64, out: &mut [u8]| read_identity_range(&root, &lookup, addr, out);
+    let mut rsdp = [0u8; RSDP_V2_LEN];
+    if !read(rsdp_phys, &mut rsdp) {
+        return Err(AcpiError::Unreadable);
+    }
+    find_mcfg(&rsdp, read)
+}
+
+/// Emit the kernel-side `MCFG ok=<0|1> base=0x... seg=0 bus=<a>-<b>` witness
+/// (S13 #76(b)). This line proves the kernel itself read the firmware tables
+/// via `BootInfo.rsdp_phys` rather than a fixture; the QEMU gate will
+/// hard-require `ok=1` with a non-zero base once the boot machine exposes an
+/// MCFG table (the default `pc`/i440fx machine has none, so today it reports
+/// `MCFG ok=0` fail-closed).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_mcfg_window`]).
+#[cfg(not(test))]
+unsafe fn probe_acpi_mcfg<E>(
+    info: &BootInfo,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    let result = unsafe { live_mcfg_window(info) };
+    write_mcfg_line(result, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -5672,6 +5758,11 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // when enumeration, register reads, and identify parsing all
                 // hold; any fail-closed error prints `NVME ok=0`.
                 let _ = probe_nvme_discovery::<Infallible>(&mut emit);
+                // S13 #76(b): the kernel consumes the ACPI RSDP from BootInfo
+                // and walks RSDP -> XSDT/RSDT -> MCFG over the identity dword
+                // backend. Emits `MCFG ok=1 base=... seg=0 bus=...`; any
+                // absent/unreadable table prints `MCFG ok=0` fail-closed.
+                let _ = probe_acpi_mcfg::<Infallible>(&info, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
