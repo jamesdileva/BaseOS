@@ -58,6 +58,10 @@
   bdf/vs/cc/csts/vid/ssvid/mqes/mdts/SN/MN / newline-split fail. A pattern lock
   keeps `src=fixture` bound to the fixture identity and forbids `src=hw` until
   #76 has a real QEMU line, so a token-only flip is caught.
+  MCFG (S13 #88 q35 live ACPI): ok=1 base=0x<nonzero> seg=0 bus=<a>-<b>
+  passes; ok=0 / zero base / nonzero seg / missing bus / ok=10 /
+  newline-split fail (fail-closed value gate; on pc/i440fx the walker
+  emits `MCFG ok=0 reason=nomcfg`, so the gate must fail there).
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -100,6 +104,7 @@ $bl = Get-Pat "blockPat"
 $bll = Get-Pat "blockLatPat"
 $blt = Get-Pat "blockThruPat"
 $nv = Get-Pat "nvmePat"
+$mc = Get-Pat "mcfgPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -515,6 +520,13 @@ $cases = @(
   @("NV-ten", $nv, "NVME ok=10 src=fixture bdf=24 vs=0x10300 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "ok=10 fails"),
   @("NV-novs", $nv, "NVME ok=1 src=fixture bdf=24 cc=0x460000 csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "missing vs fails"),
   @("NV-split", $nv, "NVME ok=1 src=fixture bdf=24 vs=0x10300 cc=0x460000`n csts=0x1 vid=0x1b36 ssvid=0x1b36 mqes=1023 mdts=5 sn=BASEOFAKE12345678901 mn=BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ`n", $false, "newline-split fails"),
+  @("MC-good", $mc, "MCFG ok=1 base=0xe0000000 seg=0 bus=0-255`n", $true, "ok=1 nonzero base seg=0 bus range passes"),
+  @("MC-ok0", $mc, "MCFG ok=0 reason=nomcfg`n", $false, "ok=0 fails fail-closed"),
+  @("MC-base0", $mc, "MCFG ok=1 base=0x0 seg=0 bus=0-255`n", $false, "zero base fails"),
+  @("MC-seg1", $mc, "MCFG ok=1 base=0xe0000000 seg=1 bus=0-255`n", $false, "wrong segment fails"),
+  @("MC-nobus", $mc, "MCFG ok=1 base=0xe0000000 seg=0`n", $false, "missing bus range fails"),
+  @("MC-ten", $mc, "MCFG ok=10 base=0xe0000000 seg=0 bus=0-255`n", $false, "ok=10 fails"),
+  @("MC-split", $mc, "MCFG ok=1 base=0xe0000000`n seg=0 bus=0-255`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

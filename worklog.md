@@ -8962,3 +8962,38 @@ Format per entry (per `implementation-guide.md` §31):
   (`IdentityWindow::from_kernel_root` demands WRITABLE while ACPI reads are
   semantically RO) — decide after the #88 q35 boot; until then `unreadable` is
   the expected F2 signal and must not be read as an absent table.
+
+## S13 #88: q35 OVMF boot + hard live-MCFG gate (2026-11-21)
+
+- **Decision:** default `tools/qemu/boot-uefi.ps1` to `-machine q35` (new
+  `-Machine pc|q35` param), delete a stale `target/esp/NvVars` before every
+  run, and add a hard `MCFG ok=1 base=0x<nonzero> seg=0 bus=<a>-<b>` gate
+  (plus checked-in gate cases).
+- **Why:** the live `MCFG ok=1` proof is required before #76(b) can plumb a
+  real ECAM window; the `pc`/i440fx default has no MCFG table, so the walker
+  could only ever print `reason=nomcfg` there. The stale ESP `NvVars` was the
+  known failure mode that dropped a prior q35 attempt to the UEFI shell.
+- **Alternatives:** removable ESP via `xhci`+`usb-storage` or an explicit
+  `bcfg` boot entry (rejected: plain SATA FAT ESP boots fine on this OVMF once
+  `NvVars` is deleted and a fresh pflash vars store is used — less moving
+  parts); keep `pc` default and only gate MCFG under a q35 flag (rejected:
+  leaves the default boot unable to prove the S13 ACPI path).
+- **Failure model:** the gate pins a non-zero ECAM base (`[1-9a-f]...`),
+  `seg=0`, and a bus range same-line; `ok=0` (`reason=nomcfg`/`unreadable`),
+  zero base, wrong segment, missing bus, `ok=10`, or a newline-split all fail
+  closed. On `pc` the guest prints `MCFG ok=0 reason=nomcfg`, so the gate
+  fails there by design (verified).
+- **Tests:** `test-boot-uefi-gates.ps1` gains MC-good/MC-ok0/MC-base0/MC-seg1/
+  MC-nobus/MC-ten/MC-split.
+- **Expected:** gate control 214/214; q35 boot PASS with all prior gates plus
+  `MCFG ok=1`; `-Machine pc` boot FAILs only on the MCFG shape.
+- **Measured (2026-11-21, Win11, QEMU 11.1, edk2-x86_64-code.fd):** gate test
+  214/214 PASS; q35 e2e PASS with
+  `MCFG ok=1 base=0xe0000000 seg=0 bus=0-255` alongside `RSDP ok=1
+  phys=0xf77e014 rev=2` and every pre-existing gate green (NVME stays
+  `src=fixture bdf=24`, unaffected by the chipset). `-Machine pc` e2e FAILs
+  with `MCFG ... present=False` and every other gate present — the gate is the
+  sole differentiator.
+- **Final:** #88 done; live MCFG now proven and gated. F2 (RO ACPI vs
+  WRITABLE IdentityWindow) is now decidable against a real q35 table and
+  stays the next #76(b) decision before wiring the ECAM window (#86).
