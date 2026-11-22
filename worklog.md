@@ -8997,3 +8997,44 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #88 done; live MCFG now proven and gated. F2 (RO ACPI vs
   WRITABLE IdentityWindow) is now decidable against a real q35 table and
   stays the next #76(b) decision before wiring the ECAM window (#86).
+
+## S13 #76(b)/#85: read-only identity witness for ACPI (REVIEW #1150 F2) (2026-11-21)
+
+- **Decision:** add `page_table::IdentityReadWindow` (identity + present +
+  kernel-only, **no** WRITABLE requirement) and a read-only `nvme::IdentityReadPhys`
+  backend, and route the live ACPI walker (`read_identity_range`) through them.
+  `IdentityWindow` / `IdentityPhys` keep their writable contract for MMIO.
+- **Why:** REVIEW #1150 found F2 only *untriggered*, not resolved: `MCFG ok=1`
+  on q35 proved `IdentityWindow::from_kernel_root` could mint a **writable**
+  witness over this OVMF's ACPI page, not that a genuinely read-only firmware
+  mapping works. ACPI reads are semantically read-only, so they must not depend
+  on write permission. The walker previously emitted `unreadable` on a real RO
+  map (fail-closed but wrong reason).
+- **Alternatives:** relax `IdentityWindow` to accept RO globally (rejected:
+  would let `IdentityPhys` write to a page the kernel mapped read-only); keep
+  the writable witness and document F2 as accepted risk (rejected: the q35 pass
+  is not evidence of RO support); probe writability with a scratch write
+  (rejected: writing a firmware table is exactly what we must not do).
+- **Failure model:** the read witness still fails closed on non-identity,
+  absent, `GUARD`, `USER`, gaps, unaligned/zero/overflowing ranges. There is no
+  `PhysWrite` impl for `IdentityReadPhys`, so a read-only window cannot be used
+  to write. The mint stays `unsafe` (honest-lookup contract) and stale after a
+  `CR3` switch, same as `IdentityWindow`.
+- **Tests added (host):** `identity_read_window_accepts_read_only_identity_pages`
+  (RO accepted, RW accepted, non-identity/USER/gap/unaligned rejected; the
+  writable witness still rejects RO), `identity_read_window_from_kernel_root_
+  accepts_ro_mapping` (active-root walk over an RO leaf), and nvme
+  `identity_read_phys_reads_through_a_read_only_window` /
+  `identity_read_window_rejects_non_identity_and_user_pages`.
+- **Expected:** host suites + both clippy targets + fmt clean; live q35 gate
+  unchanged (`MCFG ok=1`) because the read witness accepts the RW q35 page too.
+- **Measured (2026-11-21, Win11):** `cargo test -p baseos-kernel` = 453 passed /
+  0 failed / 1 ignored plus 5 doc-tests passed; `cargo fmt --check` clean;
+  `cargo clippy --all-targets -- -D warnings` clean (host) and
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean. Live QEMU re-run not repeated this cycle (no change to the emitted
+  witness shape or the gate; q35 mapping is RW so both witnesses accept it).
+- **Final:** F2 resolved at the type level: the ACPI read path no longer needs
+  a writable mapping, so a genuinely RO firmware table is read rather than
+  reported `unreadable`. #85 remains active for the EcamWindow plumbing into
+  `BootInfo`; #86/#87 unchanged.

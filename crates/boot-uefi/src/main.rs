@@ -64,11 +64,11 @@ use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
     byte_phys_reader, discover, find_mcfg, identify_fixture, write_mcfg_line, write_nvme_line,
-    AcpiError, Bdf, ConfigShim, EcamWindow, IdentityPhys, RegisterShim, PCI_BAR0_OFFSET,
+    AcpiError, Bdf, ConfigShim, EcamWindow, IdentityReadPhys, RegisterShim, PCI_BAR0_OFFSET,
     PCI_CLASS_OFFSET, RSDP_V2_LEN,
 };
 #[cfg(not(test))]
-use baseos_kernel::page_table::IdentityWindow;
+use baseos_kernel::page_table::IdentityReadWindow;
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5396,20 +5396,24 @@ fn probe_nvme_discovery<E>(emit: &mut impl FnMut(u8) -> Result<(), E>) -> Result
     write_nvme_line(result, emit)
 }
 
-/// Copy `out` from physical memory through a fresh [`IdentityWindow`] covering
-/// exactly the pages the request touches.
+/// Copy `out` from physical memory through a fresh [`IdentityReadWindow`]
+/// covering exactly the pages the request touches.
 ///
 /// The ACPI tables are not guaranteed to be contiguous, so a single window
 /// spanning the RSDP, XSDT/RSDT and MCFG may not exist. The walker instead
 /// mints one window per read from the active kernel root: the physical range is
-/// page-rounded, proven identity-mapped/present/writable/kernel-only by
-/// [`IdentityWindow::from_kernel_root`], then read through [`IdentityPhys`] and
-/// the byte-granular [`byte_phys_reader`] adapter.
+/// page-rounded and proven identity-mapped/present/kernel-only by
+/// [`IdentityReadWindow::from_kernel_root`], then read through
+/// [`IdentityReadPhys`] and the byte-granular [`byte_phys_reader`] adapter.
+///
+/// This is the read-only witness, not the writable `IdentityWindow`: firmware
+/// may map ACPI read-only, and a read-only mapping is enough to read the tables
+/// (REVIEW #1150 F2). Nothing on this path writes the page.
 ///
 /// # Safety
 /// Post-EBS single-threaded boot context; `lookup` must be the real firmware
 /// page-table reader (`phys_to_table_ptr`) and `root` the active root, exactly
-/// as [`IdentityWindow::from_kernel_root`] requires.
+/// as [`IdentityReadWindow::from_kernel_root`] requires.
 #[cfg(not(test))]
 fn read_identity_range<'a, F>(root: &KernelRoot, lookup: &F, addr: u64, out: &mut [u8]) -> bool
 where
@@ -5428,11 +5432,11 @@ where
     // SAFETY: `lookup` is the guest's firmware page-table reader and `root` is
     // the active kernel root, so the witness proves the real mapping.
     let Some(window) =
-        (unsafe { IdentityWindow::from_kernel_root(root, base, aligned_end - base, lookup) })
+        (unsafe { IdentityReadWindow::from_kernel_root(root, base, aligned_end - base, lookup) })
     else {
         return false;
     };
-    let phys = IdentityPhys::new(window);
+    let phys = IdentityReadPhys::new(window);
     let mut read = byte_phys_reader(&phys);
     read(addr, out)
 }

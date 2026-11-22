@@ -64,7 +64,7 @@
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
-use crate::page_table::IdentityWindow;
+use crate::page_table::{IdentityReadWindow, IdentityWindow};
 
 /// PCI base class for mass-storage controllers.
 pub const PCI_CLASS_MASS_STORAGE: u32 = 0x01;
@@ -547,6 +547,58 @@ impl PhysWrite for IdentityPhys {
         // MMIO doorbell is not elided.
         unsafe { core::ptr::write_volatile(ptr, value) };
         true
+    }
+}
+
+/// Identity-mapped physical **read-only** backend for firmware tables that a
+/// platform may map read-only (ACPI RSDP/XSDT/RSDT/MCFG).
+///
+/// This is the read-only sibling of [`IdentityPhys`]: it holds an
+/// [`IdentityReadWindow`] — a paging-owned proof that the range is
+/// identity-mapped and present but not necessarily writable — and implements
+/// only [`PhysRead`]. There is deliberately no [`PhysWrite`] implementation, so
+/// a firmware page that the platform maps read-only can be read without ever
+/// being written. It carries [`NvmeSource::Hardware`] for the same provenance
+/// reason as [`IdentityPhys`]: it dereferences real physical memory through a
+/// paging-owned witness.
+///
+/// Every access is bounds-checked against the window before the raw
+/// dereference, and the window records no `CR3`, so rebuild it after any
+/// address-space switch.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityReadPhys {
+    window: IdentityReadWindow,
+}
+
+impl IdentityReadPhys {
+    /// Wrap a paging-proven read-only identity window.
+    #[must_use]
+    pub const fn new(window: IdentityReadWindow) -> Self {
+        Self { window }
+    }
+
+    /// The proven window this backend may touch.
+    #[must_use]
+    pub const fn window(&self) -> IdentityReadWindow {
+        self.window
+    }
+}
+
+impl provider_sealed::Sealed for IdentityReadPhys {}
+
+impl PhysRead for IdentityReadPhys {
+    const SOURCE: NvmeSource = NvmeSource::Hardware;
+
+    fn read_u32_phys(&self, addr: u64) -> Option<u32> {
+        if addr & 3 != 0 || !self.window.contains_dword(addr) {
+            return None;
+        }
+        let ptr = addr as *const u32;
+        // SAFETY: `addr` is dword-aligned and inside the `IdentityReadWindow`,
+        // which paging only hands out after proving every page in the range is
+        // identity-mapped, present, and kernel-only. The read is volatile so the
+        // compiler cannot elide or reorder a firmware-table access.
+        Some(unsafe { core::ptr::read_volatile(ptr) })
     }
 }
 
@@ -4107,6 +4159,52 @@ mod tests {
             .unwrap();
         assert_eq!(
             IdentityWindow::from_page_table(&aliased, 0x8000, crate::page_table::PAGE_SIZE),
+            None
+        );
+    }
+
+    #[test]
+    fn identity_read_phys_reads_through_a_read_only_window() {
+        use crate::page_table::PageFlags;
+        let mut scratch = Scratch([0x1122_3344, 0x5566_7788, 0, 0, 0, 0, 0, 0]);
+        let addr = scratch.0.as_mut_ptr() as u64;
+        let base = addr & !crate::page_table::PAGE_OFFSET_MASK;
+        let mut pt = PageTable::new();
+        pt.map(base, base, PageFlags::PRESENT).unwrap();
+        let window = IdentityReadWindow::from_page_table(&pt, base, crate::page_table::PAGE_SIZE)
+            .expect("scratch page is identity-mapped RO");
+        let phys = IdentityReadPhys::new(window);
+        assert_eq!(<IdentityReadPhys as PhysRead>::SOURCE, NvmeSource::Hardware);
+        assert_eq!(phys.read_u32_phys(addr), Some(0x1122_3344));
+        assert_eq!(phys.read_u32_phys(addr + 4), Some(0x5566_7788));
+        // Misaligned and out-of-window reads fail closed without dereferencing.
+        assert_eq!(phys.read_u32_phys(addr + 1), None);
+        assert_eq!(
+            phys.read_u32_phys(base + crate::page_table::PAGE_SIZE),
+            None
+        );
+    }
+
+    #[test]
+    fn identity_read_window_rejects_non_identity_and_user_pages() {
+        use crate::page_table::PageFlags;
+        let mut aliased = PageTable::new();
+        aliased
+            .map(
+                0x8000,
+                0x9000,
+                PageFlags::PRESENT.union(PageFlags::WRITABLE),
+            )
+            .unwrap();
+        assert_eq!(
+            IdentityReadWindow::from_page_table(&aliased, 0x8000, crate::page_table::PAGE_SIZE),
+            None
+        );
+        let mut user = PageTable::new();
+        user.map(0x8000, 0x8000, PageFlags::PRESENT.union(PageFlags::USER))
+            .unwrap();
+        assert_eq!(
+            IdentityReadWindow::from_page_table(&user, 0x8000, crate::page_table::PAGE_SIZE),
             None
         );
     }
