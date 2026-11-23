@@ -9038,3 +9038,28 @@ Format per entry (per `implementation-guide.md` Â§31):
   a writable mapping, so a genuinely RO firmware table is read rather than
   reported `unreadable`. #85 remains active for the EcamWindow plumbing into
   `BootInfo`; #86/#87 unchanged.
+
+## S13 #76(b)/#85: precise failure diagnostic for the boot gate (REVIEW #1150 F3) (2026-11-23)
+
+- **Decision:** on UEFI BOOT FAIL, print the exact gate tags that failed
+  (`Missing gates: ...`) instead of the generic
+  `guest GetMemoryMap/GOP/ExitBootServices/... path failed` tail. The tag
+  list is built from the same booleans as the PASS conjunction; if the list is
+  empty on failure the gate prints `summary mismatch` so the two cannot drift
+  silently.
+- **Why:** REVIEW #1150 (c) showed `-Machine pc` exits 1 with only
+  `MCFG ok=1` absent, yet the tail blamed the whole guest bring-up path —
+  a misleading diagnostic that hides single-gate misses.
+- **Alternatives:** leave it (rejected: the failure text was the reported
+  defect); hand-maintain a second if/else ladder (rejected: duplication would
+  drift from the PASS conjunction); parse the `present=...` block (rejected:
+  noisier and still needs the same boolean set).
+- **Failure model:** diagnosis only — no gate is added, removed, or loosened.
+  PASS/FAIL semantics are unchanged; the same 214 gate-control cases still pass.
+- **Expected / Measured:** `test-boot-uefi-gates.ps1` = 214/214 PASS;
+  `boot-uefi.ps1` parses clean (PowerShell AST, zero errors); the
+  missing-list expression was unit-checked in isolation (2-of-3 false -> B, C).
+  No Rust changed, so no cargo rebuild was required for this slice.
+- **Final:** failure output names the gate(s) that actually failed. (b) is
+  intentionally deferred to #87: the `src=hw` pattern must be introduced
+  together with the real QEMU NVMe line, not before.

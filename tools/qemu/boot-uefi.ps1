@@ -605,6 +605,48 @@ if ($serialText -and $serialText.Contains($marker)) {
    $hasTr = [regex]::IsMatch($serialText, $trPat)
   $noTrFail = -not $serialText.Contains($trFail)
   $hasExc = $serialText.Contains($exc)
+  # REVIEW #1150 F3: report the gates that actually failed instead of a
+  # generic "GetMemoryMap/GOP/... path" tail that misleads on a single-gate
+  # miss (e.g. only `MCFG ok=1` missing under `-Machine pc`). Every entry
+  # mirrors an operand of the PASS conjunction below; a mismatch between the
+  # two lists is itself reported as "summary mismatch" rather than hidden.
+  $gateChecks = @(
+    @("BOOTINFO", $hasBootinfo), @("MEMMAP", $hasMemmap),
+    @("notrunc", $hasNotrunc), @("map_size", $hasMapsize),
+    @("desc_size", $hasDescsize), @("budget", $budgetOk),
+    @("FB", $hasFb), @("GOP", $hasGop), @("EBS", $hasEbs),
+    @("KERNEL", $hasKernel), @("FRAMEALLOC", $hasFramealloc),
+    @("PAGING", $hasPaging), @("PERM", $hasPerm), @("GUARD", $hasGuard),
+    @("USER", $hasUser), @("PERMAUDIT", $hasPermaudit),
+    @("PERMAUDIT-w", $hasPermauditW), @("PERMAUDIT-user/nx", $hasPermauditUN),
+    @("PERMAUDIT2", $hasPermaudit2), @("PERMAUDIT2-w", $hasPermaudit2W),
+    @("PERMAUDIT2-user/nx", $hasPermaudit2UN), @("RMBZ", $hasRmbz),
+    @("THREAD", $hasThread), @("THREAD-RUN", $hasThreadRun),
+    @("THREAD-CS", $hasThreadCs), @("THREAD-SAVE", $hasThreadSave),
+    @("THREAD-PONG", $hasThreadPong), @("THREAD-PONG-RUN", $hasThreadPongRun),
+    @("SCHED-SWITCH", $hasSchedSwitch), @("SWITCH-LAT", $hasSwitchLat),
+    @("SCHED-EXIT", $hasSchedExit), @("SCHED-JOIN", $hasSchedJoin),
+    @("SCHED-STAT", $hasSchedStat), @("SCHED-FAIR", $hasSchedFair),
+    @("SCHED-TRACE", $hasSchedTrace), @("SCHED-TRACE-X", $hasSchedTraceX),
+    @("SCHED-TICK", $hasSchedTick), @("TICK", $hasTick),
+    @("STI", $hasSti), @("IRQSTACK", $hasIrqstack),
+    @("THREAD-JUMP", $hasThreadJump), @("THREAD-JUMP-RUN", $hasThreadJumpRun),
+    @("THREAD-JUMP-refusal", $hasThreadJumpRefusal),
+    @("no-REFUSAL-FAIL", $noRefusalFail), @("CHAIN-order", $chainOrderOk),
+    @("CHAIN-CURSOR", $hasChainCursor), @("PF", $hasPf),
+    @("PFUS", $hasPfus), @("PFCPL", $hasPfcpl), @("PFFRAME", $hasPfframe),
+    @("TRYSTORE", $hasTrystore), @("TRYSTORE-NMI", $hasTrystoreNmi),
+    @("OWNEDPT", $hasOwnedpt), @("CR3GATE", $hasCr3gate),
+    @("UMAP", $hasUmap), @("UCODE", $hasUcode),
+    @("SYSCALL n=1", $hasSyscall), @("SYSCALL n=2", $hasSyscallGetPid),
+    @("SYSCALL n=99", $hasSyscallUnknown), @("SYSCALL n=3", $hasSyscallSend),
+    @("SYSCALL n=4", $hasSyscallRecv), @("SENDPROOF", $hasSendproof),
+    @("USTACK", $hasUstack), @("PROC", $hasProc), @("IPC", $hasIpc),
+    @("BLOCK", $hasBlock), @("BLOCK-LAT", $hasBlockLat),
+    @("BLOCK-THRU", $hasBlockThru), @("NVME", $hasNvme),
+    @("RSDP", $hasRsdp), @("MCFG", $hasMcfg), @("TR", $hasTr),
+    @("no-TR-ok=0", $noTrFail), @("EXC", $hasExc)
+  )
    if ($hasBootinfo -and $hasMemmap -and $hasNotrunc -and $hasMapsize -and $hasDescsize -and $budgetOk -and $hasFb -and $hasGop -and $hasEbs -and $hasKernel -and $hasFramealloc -and $hasPaging -and $hasPerm -and $hasGuard -and $hasUser -and $hasPermaudit -and $hasPermauditW -and $hasPermauditUN -and $hasPermaudit2 -and $hasPermaudit2W -and $hasPermaudit2UN -and $hasRmbz -and $hasThread -and $hasThreadRun -and $hasThreadCs -and $hasThreadSave -and $hasThreadPong -and $hasThreadPongRun -and $hasSchedSwitch -and $hasSwitchLat -and $hasSchedExit -and $hasSchedJoin -and $hasSchedStat -and $hasSchedFair -and $hasSchedTrace -and $hasSchedTraceX -and $hasSchedTick -and $hasTick -and $hasSti -and $hasIrqstack -and $hasThreadJump -and $hasThreadJumpRun -and    $hasThreadJumpRefusal -and $noRefusalFail -and $chainOrderOk -and $hasChainCursor -and    $hasPf -and $hasPfus -and $hasPfcpl -and $hasPfframe -and $hasTrystore -and $hasTrystoreNmi -and $hasUstack -and $hasUmap -and $hasOwnedpt -and $hasCr3gate -and $hasUcode -and $hasSyscall -and $hasSyscallGetPid -and $hasSyscallUnknown -and $hasSendproof -and $hasSyscallSend -and $hasSyscallRecv -and $hasProc -and $hasIpc -and $hasBlock -and $hasBlockLat -and $hasBlockThru -and $hasNvme -and $hasRsdp -and $hasMcfg -and $hasTr -and $noTrFail -and $hasExc) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
       "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1 src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
@@ -675,9 +717,13 @@ if ($serialText -and $serialText.Contains($marker)) {
        "MCFG ok=1 base/seg/bus-shape present=$hasMcfg, " +
       "TR ok=1 sel=0x28-shape present=$hasTr, " +
       "no TR ok=0 present=$noTrFail, " +
-      "EXC ok=1 vector=0 present=$hasExc; " +
-      "guest GetMemoryMap/GOP/ExitBootServices/kernel-entry/frame-alloc/#PF/#DE path failed " +
-      "-- see serial log)")
+      "EXC ok=1 vector=0 present=$hasExc")
+    $missingGates = @($gateChecks | Where-Object { -not $_[1] } | ForEach-Object { $_[0] })
+    if ($missingGates.Count -gt 0) {
+      Write-Output ("Missing gates: " + ($missingGates -join ", ") + " -- see serial log")
+    } else {
+      Write-Output "Missing gates: (none; summary mismatch -- inspect serial log)"
+    }
     Write-Output "UEFI BOOT FAIL"
     exit 1
   }
