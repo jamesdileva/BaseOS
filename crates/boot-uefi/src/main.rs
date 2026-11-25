@@ -63,13 +63,12 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    byte_phys_reader, discover, enable_controller, find_mcfg, find_nvme, identify_fixture,
-    read_controller_cap, write_mcfg_line, write_nvme_line, AcpiError, Bdf, ConfigShim, EcamWindow,
+    byte_phys_reader, discover, find_mcfg, find_nvme, identify_fixture, read_controller_cap,
+    write_mcfg_line, write_nvme_line, AcpiError, Bdf, ConfigShim, Ecam, EcamWindow,
     EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, RegisterShim,
-    ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS, PCI_BAR0_OFFSET,
-    PCI_CLASS_OFFSET, RSDP_V2_LEN,
+    ECAM_BUS_STRIDE, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
-use baseos_kernel::nvme::{NvmeError, NvmeFunction, NvmeRegisters};
+use baseos_kernel::nvme::{NvmeError, NvmeFunction};
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5490,7 +5489,11 @@ unsafe fn probe_acpi_mcfg<E>(
 #[derive(Debug, Clone, Copy)]
 struct LiveNvme {
     function: NvmeFunction,
-    registers: NvmeRegisters,
+    /// Vendor id of the q35 host bridge (`00:00.0`) read through the same ECAM
+    /// window. Proves the window really enumerated config space, so an
+    /// accompanying `no-controller` is not just an unreadable window
+    /// (REVIEW #1154 F2).
+    host_bridge_vendor: u32,
 }
 
 /// Fail-closed reason for a live NVMe bring-up attempt.
@@ -5502,6 +5505,10 @@ enum LiveNvmeError {
     EcamWindow,
     /// BAR0 is not identity-mapped/present/writable.
     Bar0Window,
+    /// No NVMe function was found *although* the ECAM window enumerated config
+    /// space (`probe` is the host-bridge vendor read through that window). This
+    /// distinguishes an absent controller from an unreadable window.
+    NoController { probe: u32 },
     /// The kernel NVMe path refused (see [`LiveNvmeError::token`]).
     Nvme(NvmeError),
 }
@@ -5512,6 +5519,7 @@ impl LiveNvmeError {
             Self::Mcfg => "mcfg",
             Self::EcamWindow => "ecam-window",
             Self::Bar0Window => "bar0-window",
+            Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
                 NvmeError::EcamUnreadable => "ecam-unreadable",
@@ -5528,25 +5536,29 @@ impl LiveNvmeError {
     }
 }
 
-/// Emit `NVME-HW ok=<0|1> ...` for the live ECAM/BAR0/enable slice.
+/// Emit `NVME-HW ok=<0|1> ...` for the live ECAM/BAR0 slice.
 ///
-/// Success pins `bdf`, `bar0`, and the post-enable `cc`/`csts` so a gate can
-/// prove a real controller reached `CSTS.RDY`. A failure prints a stable
-/// `NVME-HW ok=0 reason=<token>` so a mapping/parse refusal is diagnosable.
+/// Success pins `stage=bar0`, `bdf`, `bar0`, and the host-bridge `probe` vendor
+/// read through the same ECAM window. A failure prints a stable
+/// `NVME-HW ok=0 reason=<token>`; `no-controller` also carries `probe=` so an
+/// absent controller can be told apart from an unreadable window.
 fn write_live_nvme_line<E>(
     result: Result<LiveNvme, LiveNvmeError>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     match result {
         Ok(nvme) => {
-            write_str(emit, "NVME-HW ok=1 bdf=")?;
+            write_str(emit, "NVME-HW ok=1 stage=bar0 bdf=")?;
             write_u64_dec(emit, u64::from(nvme.function.bdf.raw()))?;
             write_str(emit, " bar0=")?;
             write_u64_hex(emit, nvme.function.bar0)?;
-            write_str(emit, " cc=")?;
-            write_u64_hex(emit, u64::from(nvme.registers.cc))?;
-            write_str(emit, " csts=")?;
-            write_u64_hex(emit, u64::from(nvme.registers.csts))?;
+            write_str(emit, " probe=")?;
+            write_u64_hex(emit, u64::from(nvme.host_bridge_vendor))?;
+            write_str(emit, "\n")
+        }
+        Err(LiveNvmeError::NoController { probe }) => {
+            write_str(emit, "NVME-HW ok=0 reason=no-controller probe=")?;
+            write_u64_hex(emit, u64::from(probe))?;
             write_str(emit, "\n")
         }
         Err(err) => {
@@ -5557,17 +5569,23 @@ fn write_live_nvme_line<E>(
     }
 }
 
-/// S13 #76(c): live hardware NVMe bring-up over the MCFG ECAM window.
+/// S13 #76(c): live hardware NVMe ECAM + BAR0 bring-up over the MCFG window.
 ///
 /// Proves the ECAM window from [`live_mcfg_window`] is identity-mapped readable,
-/// locates the controller through it, proves BAR0 is identity-mapped writable,
-/// and enables the controller with the spec queue-entry sizes (`IOSQES=6`,
-/// `IOCQES=4`). It stops before admin queue programming/Identify (board #87), so
-/// a green line proves mapping + enable, not device I/O.
+/// reads the q35 host bridge (`00:00.0`) through it, locates the controller,
+/// proves BAR0 is identity-mapped writable, and reads `CAP` once to reject a
+/// controller that needs > 4 KiB host pages.
+///
+/// It deliberately **does not enable** the controller. A real controller must
+/// be brought up `disable_controller` -> allocate/zero admin frames ->
+/// `program_admin_queues` -> `enable_controller` (`bring_up_admin`), because
+/// enabling with null admin queue registers can set `CSTS.CFS` or make the
+/// device DMA physical 0 (REVIEW #1154 F1). That whole sequence plus the admin
+/// Identify is board #87, not a one-line add.
 ///
 /// Fail closed: a missing MCFG window, an unmapped ECAM/BAR0 range, an absent
-/// controller, a controller that needs > 4 KiB host pages, or a refused enable
-/// all return an error (`NVME-HW ok=0 reason=<token>`).
+/// controller, a controller that needs > 4 KiB host pages, or a refused `CAP`
+/// read all return an error (`NVME-HW ok=0 reason=<token>`).
 ///
 /// # Safety
 /// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
@@ -5590,7 +5608,22 @@ unsafe fn live_nvme_enable(info: &BootInfo) -> Result<LiveNvme, LiveNvmeError> {
         return Err(LiveNvmeError::EcamWindow);
     };
     let ecam = EcamWindowReader::new(window, IdentityReadPhys::new(ecam_window));
-    let function = find_nvme(&ecam).map_err(LiveNvmeError::Nvme)?;
+    // Disconfirmer (REVIEW #1154 F2): `find_nvme` returns `NoController` both
+    // when no NVMe exists and when the window is unreadable. Reading the q35
+    // host bridge vendor through the same window first proves the dword path
+    // actually enumerates config space, so a later `no-controller` is real.
+    let host_bridge_vendor = ecam
+        .read_u32(Bdf::new(0, 0, 0), PCI_VENDOR_OFFSET)
+        .ok_or(LiveNvmeError::EcamWindow)?;
+    let function = match find_nvme(&ecam) {
+        Ok(function) => function,
+        Err(NvmeError::NoController) => {
+            return Err(LiveNvmeError::NoController {
+                probe: host_bridge_vendor,
+            })
+        }
+        Err(err) => return Err(LiveNvmeError::Nvme(err)),
+    };
     // SAFETY: same active-root reader; BAR0 is a device MMIO window the platform
     // must map identity + writable before this backend may touch it.
     let Some(bar0) =
@@ -5598,22 +5631,17 @@ unsafe fn live_nvme_enable(info: &BootInfo) -> Result<LiveNvme, LiveNvmeError> {
     else {
         return Err(LiveNvmeError::Bar0Window);
     };
-    let Some(mut mmio) = MmioWindowReader::new(function.bar0, PAGE_SIZE, IdentityPhys::new(bar0))
+    let Some(mmio) = MmioWindowReader::new(function.bar0, PAGE_SIZE, IdentityPhys::new(bar0))
     else {
         return Err(LiveNvmeError::Bar0Window);
     };
     // One CAP read: reject a controller that needs larger host pages before any
-    // CC write (REVIEW #1088, board #80).
+    // CC write (REVIEW #1088, board #80). Read-only; the controller stays
+    // disabled until board #87 programs the admin queues.
     let _caps = read_controller_cap(&mmio).map_err(LiveNvmeError::Nvme)?;
-    let registers = enable_controller(
-        &mut mmio,
-        NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4,
-        NVME_ENABLE_POLLS,
-    )
-    .map_err(LiveNvmeError::Nvme)?;
     Ok(LiveNvme {
         function,
-        registers,
+        host_bridge_vendor,
     })
 }
 
@@ -5915,12 +5943,13 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // absent/unreadable table prints `MCFG ok=0 reason=<token>`
                 // fail-closed (see `AcpiError::reason_token`).
                 let _ = probe_acpi_mcfg::<Infallible>(&info, &mut emit);
-                // S13 #76(c): live ECAM window + BAR0 map + controller enable
-                // over the MCFG window above. Emits `NVME-HW ok=1 bdf=.. bar0=..
-                // cc=.. csts=..` only once a real controller maps and reaches
-                // `CSTS.RDY`; otherwise `NVME-HW ok=0 reason=<token>`. Not gated
-                // yet: board #87 adds `-device nvme` + the admin Identify and
-                // flips the gate to `src=hw`.
+                // S13 #76(c): live ECAM window + host-bridge probe + BAR0 map
+                // over the MCFG window above. Emits `NVME-HW ok=1 stage=bar0
+                // bdf=.. bar0=.. probe=..` once a real controller maps; a probe
+                // proves the window enumerated config space. The controller is
+                // NOT enabled here: board #87 first brings the admin queues up
+                // (disable -> zero frames -> program_admin_queues -> enable)
+                // then does the admin Identify and flips the gate to `src=hw`.
                 let _ = probe_live_nvme::<Infallible>(&info, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
@@ -9306,18 +9335,15 @@ mod tests {
 
     #[test]
     fn live_nvme_line_pins_success_shape() {
-        // S13 #76(c): the ok=1 shape a gate will pin once board #87 adds a
-        // real `-device nvme`. bdf=32 is bus 0 / device 4 / function 0.
+        // S13 #76(c): the ok=1 stage=bar0 shape a gate will pin once board #87
+        // adds `-device nvme`. bdf=32 is bus 0 / device 4 / function 0;
+        // probe=0x8086 is the q35 host bridge read through the same ECAM window.
         let result = Ok(LiveNvme {
             function: NvmeFunction {
                 bdf: baseos_kernel::nvme::Bdf::new(0, 4, 0),
                 bar0: 0xFE00_0000,
             },
-            registers: NvmeRegisters {
-                version: 0x1_0300,
-                cc: 0x0046_0001,
-                csts: 0x1,
-            },
+            host_bridge_vendor: 0x8086,
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9327,7 +9353,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             core::str::from_utf8(&out).unwrap(),
-            "NVME-HW ok=1 bdf=32 bar0=0xfe000000 cc=0x460001 csts=0x1\n"
+            "NVME-HW ok=1 stage=bar0 bdf=32 bar0=0xfe000000 probe=0x8086\n"
         );
     }
 
@@ -9353,9 +9379,15 @@ mod tests {
             collect(LiveNvmeError::Bar0Window),
             "NVME-HW ok=0 reason=bar0-window\n"
         );
+        // REVIEW #1154 F2: absent controller carries the host-bridge probe, so
+        // the line proves enumeration ran rather than claiming a dead window.
         assert_eq!(
-            collect(LiveNvmeError::Nvme(NvmeError::NoController)),
-            "NVME-HW ok=0 reason=no-controller\n"
+            collect(LiveNvmeError::NoController { probe: 0x8086 }),
+            "NVME-HW ok=0 reason=no-controller probe=0x8086\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::Nvme(NvmeError::EcamUnreadable)),
+            "NVME-HW ok=0 reason=ecam-unreadable\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::EnableTimeout)),

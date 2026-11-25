@@ -9088,3 +9088,34 @@ Format per entry (per `implementation-guide.md` §31):
   UEFI BOOT PASS.
 - **Final:** ECAM mapping is live-proven; the BAR0 map + enable path is wired and
   host-tested only, pending a real device in #87.
+
+## S13 #76(c)/#86 review fix: stop premature enable + prove enumeration (REVIEW #1154) (2026-11-24)
+
+- **Decision:** remove the direct `enable_controller(IOSQES=6|IOCQES=4)` call from
+  the live path. The live slice now stops after ECAM mint, a host-bridge probe,
+  controller discovery, the BAR0 writable witness, and one CAP read. Emit
+  `NVME-HW ok=1 stage=bar0 bdf=.. bar0=.. probe=..`. Read the q35 host bridge
+  (`00:00.0`) vendor through the same `EcamWindowReader` before `find_nvme`; carry
+  it as `probe` so `no-controller` prints `NVME-HW ok=0 reason=no-controller
+  probe=0x8086`.
+- **Why:** REV1EW #1154 F1 — enabling with null admin queue registers (`AQA/ASQ/ACQ`
+  = 0 after reset) is spec-unsafe; a real controller can set `CSTS.CFS` or DMA
+  physical 0, so the old `ok=1` branch was likely unreachable. F2 — `find_nvme`
+  returns `NoController` for both "no NVMe" and "ECAM reads all return `None`", so
+  the old line did not prove enumeration. The host-bridge probe disambiguates the
+  two: a readable `probe=0x8086` plus `no-controller` proves the window works.
+- **Alternatives:** full `bring_up_admin` now (rejected this cycle: it needs
+  post-EBS frame allocation + identity-mapped ASQ/ACQ + zeroing + Identify — that
+  is the real #87 slice, not a one-liner); keep `enable_controller` and rely on a
+  follow-up (rejected: leaves a spec-unsafe write in the live boot path).
+- **Failure model:** unchanged tokens plus `no-controller` now carrying `probe`.
+  Host-bridge read failure maps to `ecam-window`, so an unreadable window is
+  never reported as an absent controller.
+- **Expected / Measured:** q35 boot should now print
+  `NVME-HW ok=0 reason=no-controller probe=0x8086`, proving the ECAM dword path
+  enumerated config space. Host tests 76/76 (success/failure line shapes updated);
+  uefi clippy `-D warnings` clean; fmt clean. QEMU boot not re-run this slice.
+- **Next (#87, now explicitly multi-step):** `disable_controller` -> allocate/zero
+  identity-mapped ASQ/ACQ frames -> `program_admin_queues(geometry)` ->
+  `enable_controller` -> admin Identify -> add `-device nvme` + flip the gate to
+  `src=hw`. Worklog/roadmap must not frame #87 as "add device + Identify" alone.
