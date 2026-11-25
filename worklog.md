@@ -9048,13 +9048,13 @@ Format per entry (per `implementation-guide.md` §31):
   empty on failure the gate prints `summary mismatch` so the two cannot drift
   silently.
 - **Why:** REVIEW #1150 (c) showed `-Machine pc` exits 1 with only
-  `MCFG ok=1` absent, yet the tail blamed the whole guest bring-up path �
+  `MCFG ok=1` absent, yet the tail blamed the whole guest bring-up path —
   a misleading diagnostic that hides single-gate misses.
 - **Alternatives:** leave it (rejected: the failure text was the reported
   defect); hand-maintain a second if/else ladder (rejected: duplication would
   drift from the PASS conjunction); parse the `present=...` block (rejected:
   noisier and still needs the same boolean set).
-- **Failure model:** diagnosis only � no gate is added, removed, or loosened.
+- **Failure model:** diagnosis only — no gate is added, removed, or loosened.
   PASS/FAIL semantics are unchanged; the same 214 gate-control cases still pass.
 - **Expected / Measured:** `test-boot-uefi-gates.ps1` = 214/214 PASS;
   `boot-uefi.ps1` parses clean (PowerShell AST, zero errors); the
@@ -9063,3 +9063,28 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** failure output names the gate(s) that actually failed. (b) is
   intentionally deferred to #87: the `src=hw` pattern must be introduced
   together with the real QEMU NVMe line, not before.
+
+## S13 #76(c)/#86 slice: live ECAM window + BAR0/enable wiring (2026-11-23)
+
+- **Decision:** add `live_nvme_enable`/`probe_live_nvme`: mint a read-only ECAM
+  witness over exactly the first MCFG bus (1 MiB), locate the controller over it,
+  mint a writable 4 KiB BAR0 witness, take one CAP read (reject MPSMIN != 0), then
+  `enable_controller(IOSQES=6 | IOCQES=4)`. Emit `NVME-HW ok=1 bdf=.. bar0=..
+  cc=.. csts=..` or `NVME-HW ok=0 reason=<token>`.
+- **Why:** #85/#76(b) already returns the live `EcamWindow`; #86 needs it consumed
+  by the real ECAM/BAR0 readers and controller enable before #87 adds the admin
+  Identify and the `-device nvme` gate flip.
+- **Alternatives:** mint the whole 256 MiB ECAM window (rejected: a 65536-page
+  walk for no added proof); map ECAM/BAR0 explicitly now (deferred: the firmware
+  root already identity-maps ECAM on q35, proven live below).
+- **Failure model:** fail closed before any CC write on: no MCFG window (`mcfg`),
+  unmapped ECAM (`ecam-window`), no controller (`no-controller`), unmapped or
+  unwritable BAR0 (`bar0-window`), MPSMIN>0 (`page-size`), enable timeout
+  (`enable-timeout`). No new hard gate yet; #87 flips it.
+- **Expected / Measured:** q35 boot prints `MCFG ok=1 base=0xe0000000` and
+  `NVME-HW ok=0 reason=no-controller` (q35 has no NVMe device), which proves the
+  ECAM window minted and enumerated live; `NVME-HW ok=1` awaits #87's device.
+  boot-uefi host tests 76/76; uefi clippy `-D warnings` clean; fmt clean; full
+  UEFI BOOT PASS.
+- **Final:** ECAM mapping is live-proven; the BAR0 map + enable path is wired and
+  host-tested only, pending a real device in #87.
