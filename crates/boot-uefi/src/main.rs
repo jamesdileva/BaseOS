@@ -63,9 +63,9 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    byte_phys_reader, discover, find_mcfg, find_nvme, identify_fixture, read_controller_cap,
-    write_mcfg_line, write_nvme_line, AcpiError, Bdf, ConfigShim, Ecam, EcamWindow,
-    EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, RegisterShim,
+    byte_phys_reader, discover, find_mcfg, find_nvme, identify_fixture, pci_vendor_id,
+    read_controller_cap, write_mcfg_line, write_nvme_line, AcpiError, Bdf, ConfigShim, Ecam,
+    EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, RegisterShim,
     ECAM_BUS_STRIDE, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
 use baseos_kernel::nvme::{NvmeError, NvmeFunction};
@@ -5490,9 +5490,11 @@ unsafe fn probe_acpi_mcfg<E>(
 struct LiveNvme {
     function: NvmeFunction,
     /// Vendor id of the q35 host bridge (`00:00.0`) read through the same ECAM
-    /// window. Proves the window really enumerated config space, so an
-    /// accompanying `no-controller` is not just an unreadable window
-    /// (REVIEW #1154 F2).
+    /// window. The offset-0 dword packs vendor|device<<16, so this is the
+    /// masked low 16 bits (`pci_vendor_id`), not the raw `0x29c08086` dword.
+    /// Proves the window really enumerated config space, so an accompanying
+    /// `no-controller` is not just an unreadable window (REVIEW #1154 F2,
+    /// #1159 F1).
     host_bridge_vendor: u32,
 }
 
@@ -5612,9 +5614,11 @@ unsafe fn live_nvme_enable(info: &BootInfo) -> Result<LiveNvme, LiveNvmeError> {
     // when no NVMe exists and when the window is unreadable. Reading the q35
     // host bridge vendor through the same window first proves the dword path
     // actually enumerates config space, so a later `no-controller` is real.
-    let host_bridge_vendor = ecam
-        .read_u32(Bdf::new(0, 0, 0), PCI_VENDOR_OFFSET)
-        .ok_or(LiveNvmeError::EcamWindow)?;
+    // `pci_vendor_id` masks the vendor|device<<16 dword (REVIEW #1159 F1).
+    let host_bridge_vendor = pci_vendor_id(
+        ecam.read_u32(Bdf::new(0, 0, 0), PCI_VENDOR_OFFSET)
+            .ok_or(LiveNvmeError::EcamWindow)?,
+    );
     let function = match find_nvme(&ecam) {
         Ok(function) => function,
         Err(NvmeError::NoController) => {
@@ -9337,7 +9341,8 @@ mod tests {
     fn live_nvme_line_pins_success_shape() {
         // S13 #76(c): the ok=1 stage=bar0 shape a gate will pin once board #87
         // adds `-device nvme`. bdf=32 is bus 0 / device 4 / function 0;
-        // probe=0x8086 is the q35 host bridge read through the same ECAM window.
+        // probe=0x8086 is the q35 host-bridge vendor id (masked low 16 of the
+        // 0x29c08086 vendor|device dword) read through the same ECAM window.
         let result = Ok(LiveNvme {
             function: NvmeFunction {
                 bdf: baseos_kernel::nvme::Bdf::new(0, 4, 0),

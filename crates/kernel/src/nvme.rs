@@ -84,6 +84,20 @@ pub const PCI_BAR0_OFFSET: u16 = 0x10;
 
 /// A PCI config read for an absent function reports an all-ones vendor id.
 pub const PCI_NO_VENDOR: u32 = 0xFFFF;
+/// Mask that extracts the vendor id from the [`PCI_VENDOR_OFFSET`] dword.
+///
+/// That dword packs vendor id in the low 16 bits and device id in the high 16,
+/// so a raw read is `vendor | device << 16` (the q35 host bridge reads
+/// `0x29c0_8086`). Discovery and the live host-bridge probe must mask before
+/// comparing/printing a vendor id (REVIEW #1159 F1).
+pub const PCI_VENDOR_ID_MASK: u32 = 0xFFFF;
+
+/// Extract the 16-bit vendor id from a [`PCI_VENDOR_OFFSET`] dword.
+#[must_use]
+pub const fn pci_vendor_id(dword: u32) -> u32 {
+    dword & PCI_VENDOR_ID_MASK
+}
+
 /// BAR bit 0 set means I/O space (not MMIO, so not an NVMe BAR).
 pub const PCI_BAR_IO_SPACE: u64 = 0x1;
 /// Low BAR bits that are flags, not address.
@@ -1362,7 +1376,7 @@ pub fn find_nvme<E: Ecam>(ecam: &E) -> Result<NvmeFunction, NvmeError> {
                 let Some(vendor) = ecam.read_u32(bdf, PCI_VENDOR_OFFSET) else {
                     continue;
                 };
-                if vendor & 0xFFFF == PCI_NO_VENDOR {
+                if pci_vendor_id(vendor) == PCI_NO_VENDOR {
                     continue;
                 }
                 let Some(class) = ecam.read_u32(bdf, PCI_CLASS_OFFSET) else {
@@ -2159,6 +2173,16 @@ mod tests {
     fn bdf_raw_packs_bus_device_function() {
         assert_eq!(TEST_BDF.raw(), 24);
         assert_eq!(Bdf::new(0xFF, 31, 7).raw(), 0xFFFF);
+    }
+
+    #[test]
+    fn pci_vendor_id_masks_device_bits() {
+        // REVIEW #1159 F1: the offset-0 dword is vendor | device << 16, so a
+        // q35 host bridge read of 0x29c0_8086 must yield vendor 0x8086.
+        assert_eq!(pci_vendor_id(0x29C0_8086), 0x8086);
+        assert_eq!(pci_vendor_id(0x8086), 0x8086);
+        assert_eq!(pci_vendor_id(0xFFFF_FFFF), PCI_NO_VENDOR);
+        assert_eq!(pci_vendor_id(0x0000_0000), 0);
     }
 
     #[test]

@@ -9098,7 +9098,7 @@ Format per entry (per `implementation-guide.md` §31):
   (`00:00.0`) vendor through the same `EcamWindowReader` before `find_nvme`; carry
   it as `probe` so `no-controller` prints `NVME-HW ok=0 reason=no-controller
   probe=0x8086`.
-- **Why:** REV1EW #1154 F1 — enabling with null admin queue registers (`AQA/ASQ/ACQ`
+- **Why:** REVIEW #1154 F1 — enabling with null admin queue registers (`AQA/ASQ/ACQ`
   = 0 after reset) is spec-unsafe; a real controller can set `CSTS.CFS` or DMA
   physical 0, so the old `ok=1` branch was likely unreachable. F2 — `find_nvme`
   returns `NoController` for both "no NVMe" and "ECAM reads all return `None`", so
@@ -9115,7 +9115,45 @@ Format per entry (per `implementation-guide.md` §31):
   `NVME-HW ok=0 reason=no-controller probe=0x8086`, proving the ECAM dword path
   enumerated config space. Host tests 76/76 (success/failure line shapes updated);
   uefi clippy `-D warnings` clean; fmt clean. QEMU boot not re-run this slice.
+  **Correction (REVIEW #1159 F1 / #1160):** the first live boot emitted the raw
+  offset-0 dword `probe=0x29c08086` (q35 host-bridge device `0x29c0` + vendor
+  `0x8086`), not `0x8086`. #92 adds `pci_vendor_id` (`& 0xFFFF`) at the read site
+  so the emitted vendor id really is `0x8086`; the fixture and the live path now
+  agree.
 - **Next (#87, now explicitly multi-step):** `disable_controller` -> allocate/zero
   identity-mapped ASQ/ACQ frames -> `program_admin_queues(geometry)` ->
   `enable_controller` -> admin Identify -> add `-device nvme` + flip the gate to
   `src=hw`. Worklog/roadmap must not frame #87 as "add device + Identify" alone.
+
+## S13 #76(c)/#92: mask the host-bridge vendor id + gate NVME-HW (REVIEW #1159/#1160) (2026-11-27)
+
+- **Decision:** decide the live host-bridge probe semantics as a vendor id, not
+  a raw dword. Add `PCI_VENDOR_ID_MASK` + `pci_vendor_id(dword)` to the kernel
+  NVMe module and apply it at the `live_nvme_enable` read site, so the offset-0
+  `vendor | device << 16` dword (`0x29c08086` on q35) emits `probe=0x8086`.
+  Gate the resulting line in `boot-uefi.ps1` (`NVME-HW ok=0
+  reason=no-controller probe=0x8086`) and add positive/negative controls to
+  `test-boot-uefi-gates.ps1`. Correct the #86 worklog expected value.
+- **Why:** REVIEW #1159 F1 found the live probe was the whole dword while the
+  worklog/fixture claimed `0x8086` - a fixture-vs-live divergence that would
+  fail the gate once #87 pins a vendor id. Masking keeps the existing field
+  name/doc (`host_bridge_vendor`) honest and pins the stable Intel vendor id
+  rather than the q35-specific device id. REVIEW #1159 F3/#1160 F3: `NVME-HW`
+  was emitted but ungated, so a regression to `0x29c08086` or a dead window
+  would pass silently.
+- **Alternatives:** rename to `host_bridge_id` and pin `0x29c08086` (rejected:
+  couples the gate to one QEMU device id and makes the "vendor" field name
+  lie); gate only in a unit test (rejected: the live QEMU path is the proof).
+- **Expected / Measured:** q35 boot (no `-device nvme`) prints `NVME-HW ok=0
+  reason=no-controller probe=0x8086`; the gate now requires it and fails on the
+  raw dword, a missing/zero probe, a wrong reason, `ok=1` before #87, or a
+  newline split. Measured: live QEMU q35 boot PASS, serial line 31 =
+  `NVME-HW ok=0 reason=no-controller probe=0x8086` (was `0x29c08086`).
+  `test-boot-uefi-gates.ps1` 222/222 PASS (8 new `NVME-HW` cases); kernel
+  `nvme::` 112/112 incl. `pci_vendor_id_masks_device_bits`; boot-uefi host
+  76/76; kernel all-targets + uefi-target clippy `-D warnings` clean; fmt
+  clean.
+- **Next (#87):** keep using the explicit `NVME-HW` line as the live emitter
+  (do NOT flip the fixture `src=` token). Route the admin Identify result
+  through a new `NVME-HW ok=1 stage=...` shape and update this gate when a real
+  `-device nvme` line exists.
