@@ -9192,3 +9192,38 @@ Format per entry (per `implementation-guide.md` §31):
   `bring_up_admin` + `admin_identify_controller`, add `-device nvme` to
   `boot-uefi.ps1`, emit `NVME-HW ok=1 stage=identify ...`, and update
   `$nvmeHwPat` to the `ok=1` shape so a stale `ok=0` line cannot pass.
+
+## S13 #87 slice 1 hardening: pin single-shot admin Identify (REVIEW #1164) (2026-11-28)
+
+- **Decision:** mark `nvme::admin_identify_controller` explicitly **single-shot
+  per admin-queue bring-up** instead of making it reusable this slice. It always
+  targets SQ slot 0 / CQ slot 0 with a fresh consumer (head 0, phase 1) and
+  never rings the admin CQ head doorbell. The doc gains a "Single-shot" section,
+  and a new test `admin_identify_controller_is_single_shot_slot_zero` pins the
+  contract (exactly one SQ tail ring, zero CQ-head doorbell writes).
+- **Why (F1):** slice 2 needs one Identify only; a truly reusable engine must
+  persist the SQ tail *and* the CQ consumer and ring `CQ0HDBL` scaled by
+  `CAP.DSTRD`. REVIEW #1164 F1 accepts either advancing the head now or pinning
+  the single-shot limitation; pinning is the smaller end-to-end change and
+  defers the reusable-consumer rework to slice 3 (Identify Namespace), where the
+  second submission actually appears.
+- **F2 (deferred to slice 2 as required):** PRP1 is still `identify.as_ptr() as
+  u64`, trusting the identity-mapped precondition. Slice 2 **must** mint the
+  identify buffer through `IdentityWindow` and assert `window.base() ==
+  identify.as_ptr() as u64` (VA == PA) before handing it in; the doc now states
+  this contract and that PRP1 requires 4 KiB alignment. No engine behaviour
+  change here because the only caller is slice 2.
+- **F3 (process):** the live proof stays the explicit `NVME-HW` line; the
+  fixture `NVME ok=1 src=fixture` line is **not** relabelled. Board #87's title
+  ("flip gate src=hw") is stale and should be retitled to "real admin Identify +
+  QEMU -device nvme (gate -> `NVME-HW ok=1 stage=identify`, no `src=` flip)";
+  requested via mail (title edits are orchestrator-side).
+- **Alternatives:** implement the reusable SQ-tail/CQ-head consumer now
+  (rejected: larger, and its second-submission test needs a slot-indexed DMA
+  fixture that belongs with slice 3); leave the engine undocumented (rejected:
+  REVIEW #1164 F1 asks for a stated choice).
+- **Expected / Measured:** Measured: kernel `nvme::` 119/119 PASS (1 new);
+  kernel all-targets clippy `-D warnings` clean; `cargo fmt --check` clean. Live
+  QEMU not touched.
+- **Final:** single-shot documented + pinned; reusable consumer and VA==PA
+  mint are explicit slice 2/3 gates.

@@ -2008,8 +2008,25 @@ pub fn parse_identify_controller(mqes: u16, buf: &[u8]) -> Result<IdentifyContro
 ///
 /// `asq`, `acq` and `identify` must be identity-mapped physical buffers the
 /// controller can DMA to: `identify`'s address is handed to the device as
-/// `PRP1`, so it is used as a physical address. The caller owns bringing the
-/// controller up and keeping the frames alive until this returns.
+/// `PRP1`, so it is used as a physical address. Because PRP1 is a page address,
+/// `identify` must also be 4 KiB aligned. The caller owns bringing the
+/// controller up and keeping the frames alive until this returns. Slice 2 must
+/// mint the identify buffer through [`IdentityWindow`] and assert
+/// `window.base() == identify.as_ptr() as u64` (VA == PA) before calling; this
+/// engine trusts that precondition rather than re-deriving it (REVIEW #1164 F2).
+///
+/// # Single-shot
+///
+/// This engine submits exactly one command into **SQ slot 0** and consumes
+/// **CQ slot 0** through a fresh [`AdminCompletionQueue`] (head 0, phase 1). It
+/// deliberately does **not** advance the admin CQ head doorbell, and it carries
+/// no SQ-tail/CQ-head state across calls, so it is only valid for the first
+/// command after [`bring_up_admin`]. A second submission on the same live
+/// controller would stall: the controller's SQ tail is already at slot 1 while
+/// this engine rewrites slot 0, and the controller writes its completion to slot
+/// 1 while the fresh consumer still reads slot 0 (`CompletionTimeout`). Making
+/// it reusable (persist the SQ tail and CQ consumer, ring `CQ0HDBL` scaled by
+/// `CAP.DSTRD`) is slice 3 (Identify Namespace) work (REVIEW #1164 F1).
 ///
 /// Fails closed: a short payload buffer is [`NvmeError::IdentifyBufferTooSmall`],
 /// an unwritable doorbell is [`NvmeError::UnwritableRegisters`], no completion
@@ -4191,6 +4208,7 @@ mod tests {
         complete: bool,
         fail_doorbell: bool,
         doorbell_writes: u32,
+        cq_doorbell_writes: u32,
     }
 
     impl DmaController {
@@ -4207,6 +4225,7 @@ mod tests {
                 complete: true,
                 fail_doorbell: false,
                 doorbell_writes: 0,
+                cq_doorbell_writes: 0,
             }
         }
     }
@@ -4266,6 +4285,10 @@ mod tests {
                     }
                     true
                 }
+                offset if offset == NVME_SQ0_TAIL_DOORBELL + 4 => {
+                    self.cq_doorbell_writes += 1;
+                    true
+                }
                 _ => false,
             }
         }
@@ -4311,6 +4334,36 @@ mod tests {
         let mut prp1 = [0u8; 8];
         prp1.copy_from_slice(&asq[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
         assert_eq!(u64::from_le_bytes(prp1), identify_ptr);
+    }
+
+    #[test]
+    fn admin_identify_controller_is_single_shot_slot_zero() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        admin_identify_controller(
+            &mut c,
+            AdminQueueBuffers {
+                asq: &mut asq,
+                acq: &mut acq,
+                identify: &mut identify,
+            },
+            &geometry,
+            0x03FF,
+            1,
+            8,
+        )
+        .unwrap();
+        // Single-shot contract (REVIEW #1164 F1): exactly one SQ tail ring and
+        // the CQ head doorbell is never advanced. If this ever flips, the
+        // "Single-shot" docs and the slice-3 reusable-consumer work must land
+        // together.
+        assert_eq!(c.doorbell_writes, 1);
+        assert_eq!(c.cq_doorbell_writes, 0);
+        assert_eq!(asq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
     }
 
     #[test]
