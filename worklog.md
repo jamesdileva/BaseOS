@@ -9157,3 +9157,38 @@ Format per entry (per `implementation-guide.md` §31):
   (do NOT flip the fixture `src=` token). Route the admin Identify result
   through a new `NVME-HW ok=1 stage=...` shape and update this gate when a real
   `-device nvme` line exists.
+
+## S13 #87 slice 1: host-testable admin Identify command engine (2026-11-28)
+
+- **Decision:** add `nvme::admin_identify_controller` plus `AdminQueueBuffers`
+  and `NVME_IDENTIFY_LEN` to the kernel NVMe module. It performs one admin
+  Identify: zero ASQ/ACQ/identify frames, write `identify_controller_sqe` into
+  ASQ slot 0, ring the SQ tail doorbell, poll the ACQ head for a phase-matching
+  completion with the expected CID, then `parse_identify_controller`. New
+  fail-closed variants: `IdentifyBufferTooSmall`, `CompletionTimeout`,
+  `CompletionStatus`.
+- **Why:** #87's live half needs a command-submission engine, not just the
+  register bring-up `bring_up_admin` already covers. Building and testing it in
+  the kernel crate (against a scripted DMA controller) de-risks the live wiring
+  and keeps the eventual `live_nvme_enable` change small. REVIEW #1162 asked
+  that the fixture `NVME ok=1 src=fixture` line stay a fixture self-test and
+  that the live proof be `NVME-HW ok=1` only; this slice adds no live emitter
+  and does not flip `src=`.
+- **Alternatives:** inline the whole sequence in `live_nvme_enable` only
+  (rejected: untestable on host, and the kernel module is where the NVMe
+  protocol already lives); reuse `discover` (rejected: it never submits a
+  command).
+- **Failure model:** short payload -> `IdentifyBufferTooSmall` (no doorbell);
+  unwritable doorbell -> `UnwritableRegisters`; no completion within bound ->
+  `CompletionTimeout`; non-zero completion status -> `CompletionStatus`;
+  completion CID mismatch -> `CompletionMalformed`.
+- **Expected / Measured:** host tests cover submit+parse (SQE opcode/CID/PRP1),
+  short buffer, timeout, error status, CID mismatch, unwritable doorbell.
+  Measured: kernel `nvme::` 118/118 PASS (6 new); kernel all-targets clippy
+  `-D warnings` clean; `cargo check -p baseos-boot-uefi --target
+  x86_64-unknown-uefi` clean; fmt clean. Live QEMU not touched this slice.
+- **Next (#87 slice 2):** thread the boot-thread `FrameAllocator` into
+  `live_nvme_enable`, allocate/zero ASQ/ACQ/identify frames, call
+  `bring_up_admin` + `admin_identify_controller`, add `-device nvme` to
+  `boot-uefi.ps1`, emit `NVME-HW ok=1 stage=identify ...`, and update
+  `$nvmeHwPat` to the `ok=1` shape so a stale `ok=0` line cannot pass.

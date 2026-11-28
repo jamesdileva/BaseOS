@@ -250,6 +250,12 @@ pub const NVME_SQE_PRP1_OFFSET: usize = 24;
 /// SQE CDW10 (bytes 40..44); Identify carries CNS in its low byte.
 pub const NVME_SQE_CDW10_OFFSET: usize = 40;
 
+/// Size of the full Identify Controller data structure (one 4 KiB page).
+///
+/// An Identify command DMAs exactly this many bytes to `PRP1`, so the payload
+/// buffer must be a whole controller page, not just the fixed-field prefix
+/// ([`IDENTIFY_FIXED_LEN`]) that [`parse_identify_controller`] reads.
+pub const NVME_IDENTIFY_LEN: usize = 4096;
 /// Shortest Identify Controller buffer that contains every fixed field here.
 pub const IDENTIFY_FIXED_LEN: usize = 78;
 /// Identify Controller offset: VID.
@@ -1200,6 +1206,13 @@ pub enum NvmeError {
     /// The ECAM reader and the register reader disagree about provenance, so no
     /// honest `src=` token exists. Fails closed rather than pick one.
     MixedSource,
+    /// The Identify DMA target is shorter than [`NVME_IDENTIFY_LEN`]: the
+    /// controller would write a whole 4 KiB page past the buffer.
+    IdentifyBufferTooSmall,
+    /// No completion for the submitted command arrived within the poll bound.
+    CompletionTimeout,
+    /// The controller completed the command with a non-zero status field.
+    CompletionStatus,
 }
 
 /// PCI function located by [`find_nvme`].
@@ -1979,6 +1992,95 @@ pub fn parse_identify_controller(mqes: u16, buf: &[u8]) -> Result<IdentifyContro
         mqes,
         mdts: buf[IDENTIFY_MDTS_OFFSET],
     })
+}
+
+/// Submit one Identify Controller admin command and return the parsed payload.
+///
+/// This is the command half of live admin bring-up: the controller must already
+/// be enabled with `ASQ`/`ACQ` pointing at `asq`/`acq` (for example via
+/// [`bring_up_admin`]). It performs exactly one submission:
+///
+/// 1. Zero the full ASQ/ACQ frames and the [`NVME_IDENTIFY_LEN`] payload buffer.
+/// 2. Write an [`identify_controller_sqe`] for `cid`/`prp1` into slot 0 of the
+///    ASQ, then ring the SQ tail doorbell.
+/// 3. Poll the ACQ head for a phase-matching completion with command id `cid`.
+/// 4. Parse the identify payload with `mqes` from the controller's `CAP`.
+///
+/// `asq`, `acq` and `identify` must be identity-mapped physical buffers the
+/// controller can DMA to: `identify`'s address is handed to the device as
+/// `PRP1`, so it is used as a physical address. The caller owns bringing the
+/// controller up and keeping the frames alive until this returns.
+///
+/// Fails closed: a short payload buffer is [`NvmeError::IdentifyBufferTooSmall`],
+/// an unwritable doorbell is [`NvmeError::UnwritableRegisters`], no completion
+/// within `max_polls` is [`NvmeError::CompletionTimeout`], and a non-zero
+/// completion status is [`NvmeError::CompletionStatus`].
+pub fn admin_identify_controller<M>(
+    mmio: &mut M,
+    buffers: AdminQueueBuffers<'_>,
+    geometry: &AdminQueueGeometry,
+    mqes: u16,
+    cid: u16,
+    max_polls: u32,
+) -> Result<IdentifyController, NvmeError>
+where
+    M: Mmio + MmioWrite,
+{
+    let AdminQueueBuffers { asq, acq, identify } = buffers;
+    if identify.len() < NVME_IDENTIFY_LEN {
+        return Err(NvmeError::IdentifyBufferTooSmall);
+    }
+    zero_admin_queue_frames(asq, acq, geometry)?;
+    for byte in identify[..NVME_IDENTIFY_LEN].iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive `&mut u8`; volatile
+        // keeps the zeroing observable to the controller's DMA view.
+        unsafe { core::ptr::write_volatile(byte, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+    let prp1 = identify.as_ptr() as u64;
+    let sqe = identify_controller_sqe(cid, prp1);
+    for (dst, src) in asq[..NVME_SQE_LEN].iter_mut().zip(sqe.iter()) {
+        // SAFETY: `dst` is a valid, aligned, exclusive `&mut u8`; volatile so
+        // the SQE bytes are visible before the doorbell below.
+        unsafe { core::ptr::write_volatile(dst, *src) };
+    }
+    ring_admin_sq(mmio, 1, geometry.depth)?;
+
+    let mut cq = AdminCompletionQueue::new(geometry.depth)?;
+    let mut polls = 0u32;
+    loop {
+        if let Some(done) = cq.take(&acq[..NVME_CQE_LEN])? {
+            if done.command_id != cid {
+                return Err(NvmeError::CompletionMalformed);
+            }
+            if !done.succeeded() {
+                return Err(NvmeError::CompletionStatus);
+            }
+            break;
+        }
+        if polls >= max_polls {
+            return Err(NvmeError::CompletionTimeout);
+        }
+        polls = polls.saturating_add(1);
+        core::hint::spin_loop();
+    }
+    parse_identify_controller(mqes, identify)
+}
+
+/// Caller-owned DMA buffers for one admin command.
+///
+/// All three must be identity-mapped physical memory the controller can DMA
+/// to: the identify buffer's address is handed to the device as `PRP1`, so it
+/// is used as a physical address. The caller keeps the frames alive until
+/// [`admin_identify_controller`] returns.
+pub struct AdminQueueBuffers<'a> {
+    /// Admin submission-queue frame (at least `geometry.sq_bytes`).
+    pub asq: &'a mut [u8],
+    /// Admin completion-queue frame (at least `geometry.cq_bytes`).
+    pub acq: &'a mut [u8],
+    /// Identify Controller payload target (at least [`NVME_IDENTIFY_LEN`]).
+    pub identify: &'a mut [u8],
 }
 
 /// Full discovery: locate the controller, read capability geometry exactly
@@ -4073,6 +4175,273 @@ mod tests {
         assert_eq!(ring_admin_sq(&mut c, 16, 16), Err(NvmeError::BadDoorbell));
         assert_eq!(ring_admin_sq(&mut c, 0, 0), Err(NvmeError::BadDoorbell));
         assert!(c.writes.is_empty());
+    }
+
+    /// Controller that "DMAs" a canned completion + identify payload into the
+    /// caller-owned buffers when the SQ tail doorbell is rung.
+    struct DmaController {
+        cc: u32,
+        csts: u32,
+        acq: *mut u8,
+        identify: *mut u8,
+        payload: [u8; NVME_IDENTIFY_LEN],
+        status_field: u16,
+        cid_echo: u16,
+        phase: bool,
+        complete: bool,
+        fail_doorbell: bool,
+        doorbell_writes: u32,
+    }
+
+    impl DmaController {
+        fn new(acq: *mut u8, identify: *mut u8, payload: [u8; NVME_IDENTIFY_LEN]) -> Self {
+            Self {
+                cc: NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4 | NVME_CC_EN,
+                csts: NVME_CSTS_RDY,
+                acq,
+                identify,
+                payload,
+                status_field: 0,
+                cid_echo: 1,
+                phase: true,
+                complete: true,
+                fail_doorbell: false,
+                doorbell_writes: 0,
+            }
+        }
+    }
+
+    impl provider_sealed::Sealed for DmaController {}
+
+    impl Mmio for DmaController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            match offset {
+                NVME_REG_CC => Some(self.cc),
+                NVME_REG_CSTS => Some(self.csts),
+                _ => None,
+            }
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            match offset {
+                NVME_REG_CAP => Some(0x03FF),
+                _ => None,
+            }
+        }
+    }
+
+    impl MmioWrite for DmaController {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            match offset {
+                NVME_REG_CC => {
+                    self.cc = value;
+                    if value & NVME_CC_EN != 0 {
+                        self.csts |= NVME_CSTS_RDY;
+                    } else {
+                        self.csts &= !NVME_CSTS_RDY;
+                    }
+                    true
+                }
+                NVME_REG_AQA | NVME_REG_ASQ | NVME_REG_ACQ => true,
+                offset if offset == NVME_REG_ASQ + 4 || offset == NVME_REG_ACQ + 4 => true,
+                NVME_SQ0_TAIL_DOORBELL => {
+                    if self.fail_doorbell {
+                        return false;
+                    }
+                    self.doorbell_writes += 1;
+                    if self.complete {
+                        let entry = cqe(self.cid_echo, self.status_field, self.phase);
+                        // SAFETY: test-only; `acq`/`identify` were captured from
+                        // buffers that outlive this call and are not reallocated.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(entry.as_ptr(), self.acq, NVME_CQE_LEN);
+                            core::ptr::copy_nonoverlapping(
+                                self.payload.as_ptr(),
+                                self.identify,
+                                NVME_IDENTIFY_LEN,
+                            );
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    #[test]
+    fn admin_identify_controller_submits_and_parses_payload() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let identify_ptr = identify.as_ptr() as u64;
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        let found = admin_identify_controller(
+            &mut c,
+            AdminQueueBuffers {
+                asq: &mut asq,
+                acq: &mut acq,
+                identify: &mut identify,
+            },
+            &geometry,
+            0x03FF,
+            1,
+            8,
+        )
+        .unwrap();
+        assert_eq!(found.serial_str(), "BASEOFAKE12345678901");
+        assert_eq!(
+            found.model_str(),
+            "BASEO-NVME-FAKE-CONTROLLER-0123456789XYZ"
+        );
+        assert_eq!(found.vid, 0x1B36);
+        assert_eq!(found.ssvid, 0x1B36);
+        assert_eq!(found.mqes, 0x03FF);
+        assert_eq!(found.mdts, 5);
+        assert_eq!(c.doorbell_writes, 1);
+        assert_eq!(asq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
+        assert_eq!(
+            u16::from_le_bytes([asq[NVME_SQE_CID_OFFSET], asq[NVME_SQE_CID_OFFSET + 1]]),
+            1
+        );
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&asq[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), identify_ptr);
+    }
+
+    #[test]
+    fn admin_identify_controller_rejects_short_payload_buffer() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN - 1];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        assert_eq!(
+            admin_identify_controller(
+                &mut c,
+                AdminQueueBuffers {
+                    asq: &mut asq,
+                    acq: &mut acq,
+                    identify: &mut identify,
+                },
+                &geometry,
+                0x03FF,
+                1,
+                8,
+            ),
+            Err(NvmeError::IdentifyBufferTooSmall)
+        );
+        assert_eq!(c.doorbell_writes, 0);
+    }
+
+    #[test]
+    fn admin_identify_controller_fails_closed_without_completion() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.complete = false;
+        assert_eq!(
+            admin_identify_controller(
+                &mut c,
+                AdminQueueBuffers {
+                    asq: &mut asq,
+                    acq: &mut acq,
+                    identify: &mut identify,
+                },
+                &geometry,
+                0x03FF,
+                1,
+                4,
+            ),
+            Err(NvmeError::CompletionTimeout)
+        );
+        assert_eq!(c.doorbell_writes, 1);
+    }
+
+    #[test]
+    fn admin_identify_controller_fails_closed_on_error_status() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.status_field = 0x2;
+        assert_eq!(
+            admin_identify_controller(
+                &mut c,
+                AdminQueueBuffers {
+                    asq: &mut asq,
+                    acq: &mut acq,
+                    identify: &mut identify,
+                },
+                &geometry,
+                0x03FF,
+                1,
+                8,
+            ),
+            Err(NvmeError::CompletionStatus)
+        );
+    }
+
+    #[test]
+    fn admin_identify_controller_rejects_mismatched_completion_cid() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.cid_echo = 2;
+        assert_eq!(
+            admin_identify_controller(
+                &mut c,
+                AdminQueueBuffers {
+                    asq: &mut asq,
+                    acq: &mut acq,
+                    identify: &mut identify,
+                },
+                &geometry,
+                0x03FF,
+                1,
+                8,
+            ),
+            Err(NvmeError::CompletionMalformed)
+        );
+    }
+
+    #[test]
+    fn admin_identify_controller_fails_closed_when_doorbell_unwritable() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.fail_doorbell = true;
+        assert_eq!(
+            admin_identify_controller(
+                &mut c,
+                AdminQueueBuffers {
+                    asq: &mut asq,
+                    acq: &mut acq,
+                    identify: &mut identify,
+                },
+                &geometry,
+                0x03FF,
+                1,
+                8,
+            ),
+            Err(NvmeError::UnwritableRegisters)
+        );
     }
 
     #[test]
