@@ -63,12 +63,12 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    admin_identify_controller, bring_up_admin, byte_phys_reader, discover, find_mcfg, find_nvme,
-    identify_fixture, pci_vendor_id, read_controller_cap, write_mcfg_line, write_nvme_line,
-    zero_admin_queue_frames, AcpiError, AdminQueueBuffers, AdminQueueGeometry, Bdf, ConfigShim,
-    Ecam, EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader,
-    RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS,
-    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
+    admin_identify_controller, bring_up_admin, byte_phys_reader, disable_controller, discover,
+    find_mcfg, find_nvme, identify_fixture, pci_vendor_id, read_controller_cap, write_mcfg_line,
+    write_nvme_line, zero_admin_queue_frames, AcpiError, AdminQueueBuffers, AdminQueueGeometry,
+    Bdf, ConfigShim, Ecam, EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys,
+    MmioWindowReader, RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6,
+    NVME_ENABLE_POLLS, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
 use baseos_kernel::nvme::{IdentifyController, NvmeError, NvmeFunction};
 use baseos_kernel::page_table::{
@@ -5631,10 +5631,21 @@ const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
 /// engine is single-shot (see [`admin_identify_controller`]), which is exactly
 /// what this first live command needs.
 ///
+/// # Admin-frame lifetime
+///
+/// `bring_up_admin` leaves the controller enabled with `ASQ`/`ACQ` programmed
+/// to the frames allocated here. Those frames are owned only by this stack
+/// frame, so the controller must not be left enabled pointing at them after we
+/// return (REVIEW #1167 F1 / board #93). Because this slice runs exactly one
+/// admin command, every path after a successful enable [`disable_controller`]s
+/// before returning, so an enabled controller never outlives its queue frames.
+/// The reusable admin queue (persisted `ASQ`/`ACQ` bases + SQ-tail/CQ-consumer
+/// state, `CQ0HDBL` scaled by `CAP.DSTRD`) is slice 3 work.
+///
 /// Fail closed: a missing MCFG window, an unmapped ECAM/BAR0 range, an absent
 /// controller, a controller that needs > 4 KiB host pages, a refused `CAP`
-/// read, an allocation/identity-window failure, or any bring-up/Identify error
-/// returns `NVME-HW ok=0 reason=<token>`.
+/// read, an allocation/identity-window failure, or any bring-up/Identify/disable
+/// error returns `NVME-HW ok=0 reason=<token>`.
 ///
 /// # Safety
 /// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
@@ -5751,7 +5762,7 @@ unsafe fn live_nvme_enable(
     zero_admin_queue_frames(&mut *asq, &mut *acq, &geometry).map_err(LiveNvmeError::Nvme)?;
     bring_up_admin(&mut mmio, &geometry, asq_phys, acq_phys, NVME_ENABLE_POLLS)
         .map_err(LiveNvmeError::Nvme)?;
-    let identify = admin_identify_controller(
+    let identified = admin_identify_controller(
         &mut mmio,
         AdminQueueBuffers {
             asq,
@@ -5762,8 +5773,13 @@ unsafe fn live_nvme_enable(
         caps.mqes,
         1,
         NVME_IDENTIFY_POLLS,
-    )
-    .map_err(LiveNvmeError::Nvme)?;
+    );
+    // Do not leave the controller enabled with `ASQ`/`ACQ` pointing at frames
+    // owned only by this stack frame (REVIEW #1167 F1 / board #93). Disable on
+    // both the success and Identify-error paths; only one admin command runs in
+    // this slice, so there is nothing to reuse.
+    disable_controller(&mut mmio, NVME_ENABLE_POLLS).map_err(LiveNvmeError::Nvme)?;
+    let identify = identified.map_err(LiveNvmeError::Nvme)?;
 
     Ok(LiveNvme {
         function,

@@ -9260,3 +9260,30 @@ Format per entry (per `implementation-guide.md` §31):
   vid=0x1b36 ssvid=0x1af4 mqes=2047 mdts=7 sn=baseos`; `UEFI BOOT PASS`.
   Kernel 461/461, boot-uefi host 76/76, gate control 226/226, clippy + fmt clean.
 - **Final:** #76(d)/#87 live admin Identify proven; board #87 can close.
+
+## S13 #93 prereq: close the admin-frame lifetime gap by disabling the controller (2026-11-30)
+
+- **Decision:** after the single live admin Identify, `live_nvme_enable` calls
+  `disable_controller` before returning on both the success and Identify-error
+  paths. Chose disable (task #93 option b) over carrying ASQ/ACQ bases +
+  SQ-tail/CQ-consumer state out in `LiveNvme` (option a) because this slice runs
+  exactly one admin command; the reusable queue is slice 3 (Identify Namespace).
+- **Why:** `bring_up_admin` leaves `CC.EN=1` with `ASQ`/`ACQ` pointing at frames
+  owned only by the returned stack frame (REVIEW #1167 F1). An enabled
+  controller must never outlive its queue frames, so no later allocator change
+  can invalidate a live controller's DMA targets.
+- **Alternatives:** land the half-persisted `AdminQueue` consumer (rejected per
+  REVIEW #1170: still zeroes the frames and never rings `CQ0HDBL`, so it makes
+  the single-shot invariant implicit without buying reuse); implement the full
+  reusable design now (rejected: its 2-command test needs a slot-indexed CQ DMA
+  fixture that belongs with slice 3).
+- **Fail closed:** a disable error surfaces as `NVME-HW ok=0 reason=<token>`,
+  joining the existing bring-up/Identify failure reasons.
+- **Expected / Measured:** Expected `NVME-HW ok=1 stage=identify ... sn=baseos`
+  + `UEFI BOOT PASS`. Measured on QEMU q35: `NVME-HW ok=1 stage=identify
+  ... vid=0x1b36 ssvid=0x1af4 ... sn=baseos`, `UEFI BOOT PASS`. Kernel
+  `nvme::` 120/120 (1 new `live_sequence_disables_controller_...`), gate
+  226/226, kernel lib-test + boot-uefi `x86_64-unknown-uefi` clippy clean,
+  `cargo fmt --check` clean.
+- **Final:** #93 closed; the controller is no longer left enabled over
+  ephemeral admin frames.

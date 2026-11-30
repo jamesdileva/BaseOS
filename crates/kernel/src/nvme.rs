@@ -4250,6 +4250,7 @@ mod tests {
 
         fn read_u32(&self, offset: u32) -> Option<u32> {
             match offset {
+                NVME_REG_VS => Some(0x0001_0300),
                 NVME_REG_CC => Some(self.cc),
                 NVME_REG_CSTS => Some(self.csts),
                 _ => None,
@@ -4377,6 +4378,41 @@ mod tests {
         assert_eq!(c.doorbell_writes, 1);
         assert_eq!(c.cq_doorbell_writes, 0);
         assert_eq!(asq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
+    }
+
+    #[test]
+    fn live_sequence_disables_controller_before_admin_frames_go_out_of_scope() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+
+        let after_enable = bring_up_admin(&mut c, &geometry, 0x1000, 0x2000, 8).unwrap();
+        assert_ne!(after_enable.cc & NVME_CC_EN, 0, "bring-up must enable");
+        admin_identify_controller(
+            &mut c,
+            AdminQueueBuffers {
+                asq: &mut asq,
+                acq: &mut acq,
+                identify: &mut identify,
+            },
+            &geometry,
+            0x03FF,
+            1,
+            8,
+        )
+        .unwrap();
+        let after_disable = disable_controller(&mut c, 8).unwrap();
+
+        // Board #93 invariant: after the single admin command, the controller
+        // is disabled, so no enabled controller's `ASQ`/`ACQ` can point at
+        // frames whose only owner was the (now returned) stack frame. If this
+        // ever flips to "leave enabled", the reusable queue (persisted bases +
+        // SQ-tail/CQ-consumer + CQ0HDBL) must land in the same change.
+        assert_eq!(after_disable.cc & NVME_CC_EN, 0);
+        assert_eq!(after_disable.csts & NVME_CSTS_RDY, 0);
     }
 
     #[test]
