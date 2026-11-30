@@ -3,18 +3,25 @@
 Review before each work segment. Keep <=20 lines, compact.
 
 - Goal: perf-first x86-64 UEFI desktop OS, Rust-first; docs in repo root.
-- Now: S13. Host nvme path + live RSDP->MCFG done (#84/#88/#89/#90). q35 is
-  the default boot machine; live gate `MCFG ok=1 base=0xe0000000`; `pc` fails
-  only on MCFG (nomcfg). Gate control 214/214.
-- #76(b) F2 RESOLVED (REVIEW #1150): `IdentityReadWindow` + `IdentityReadPhys`
-  (identity+present+kernel-only, no WRITABLE) drive the live ACPI walker.
-  F3 fixed: boot gate now prints `Missing gates: <tags>`, not the generic tail.
-  Next: plumb EcamWindow into BootInfo (bump version); #86 ECAM+BAR0 map +
-  controller enable; #87 real admin Identify + `-device nvme` + build a separate
-  `src=hw` gate pattern then flip (keep fixture bdf=24 pinned until then).
+- Now: S13. #87 slice 2 DONE: live admin Identify over `-device nvme,serial=baseos`
+  on q35. `live_nvme_enable(info,&mut alloc)` mints 2-page BAR0 (doorbells at
+  0x1000), allocs/zeroes ASQ/ACQ/identify, IdentityWindow VA==PA assert,
+  bring_up_admin + admin_identify_controller. Emits `NVME-HW ok=1 stage=identify
+  bdf=24 bar0=0xc000000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=2047
+  mdts=7 sn=baseos`. QEMU UEFI BOOT PASS. #87 can close.
+- Bug found+fixed: NVME_CAP_MPSMIN_SHIFT was 16 (CQR/AMS bits) -> QEMU read as
+  MPSMIN=1 -> `reason=page-size`. Spec value is 48; literal-bit tests pin it.
+- Checks: kernel 461/461, boot-uefi host 76/76, gate control 226/226, clippy
+  (kernel all-targets + boot-uefi uefi target) clean, fmt clean.
+- Keep: fixture `NVME ok=1 src=fixture` line untouched; do NOT flip src=hw.
+  Fixture bdf=24 pinned. Live proof is `NVME-HW` only.
+- Next: #91 gate-list parity (boot summary vs test cases); S13 slice 3 Identify
+  Namespace needs a reusable admin SQ-tail/CQ-head consumer (CQ0HDBL, DSTRD).
 - Conventions: STRUCTURAL_FAIL = usize::MAX; ASCII .ps1; raw EFI;
   ST+96/BS+56/64/232/320 efiapi; 16KiB map+slack 4096; no comments unless asked.
-- Env: Win11, PowerShell 5.1 (no rg); use `cargo fmt --all -- --check`,
-  `cargo test -p baseos-kernel --lib`,
+- Env: Win11, PowerShell 5.1 (no rg); QEMU+OVMF at C:\Users\j\msys64\ucrt64.
+  `cargo fmt --all -- --check`, `cargo test -p baseos-kernel --lib`,
+  `cargo test -p baseos-boot-uefi`,
   `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings`,
-  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`.
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`,
+  `tools/qemu/test-boot-uefi-gates.ps1`, `tools/qemu/boot-uefi.ps1 -Machine q35`.

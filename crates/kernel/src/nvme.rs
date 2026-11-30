@@ -220,7 +220,12 @@ pub const NVME_CAP_DSTRD_SHIFT: u32 = 32;
 /// `CAP.DSTRD` mask.
 pub const NVME_CAP_DSTRD_MASK: u64 = 0xF << NVME_CAP_DSTRD_SHIFT;
 /// `CAP.MPSMIN` shift: the minimum host memory page is `4 KiB << MPSMIN`.
-pub const NVME_CAP_MPSMIN_SHIFT: u32 = 16;
+///
+/// NVMe base spec: `CAP.MPSMIN` is bits 51:48 (bits 47:46 are reserved, 45 is
+/// `BPS`, 44:37 is `CSS`). An earlier value of 16 landed the mask on
+/// `CQR`/`AMS`, so a real controller that sets `CQR` was misread as requiring
+/// 8 KiB pages and live bring-up failed closed with `page-size` (#87).
+pub const NVME_CAP_MPSMIN_SHIFT: u32 = 48;
 /// `CAP.MPSMIN` mask.
 pub const NVME_CAP_MPSMIN_MASK: u64 = 0xF << NVME_CAP_MPSMIN_SHIFT;
 /// Queue base addresses the controller DMAs to must be 4 KiB aligned.
@@ -4105,12 +4110,20 @@ mod tests {
 
     #[test]
     fn read_controller_cap_decodes_mpsmin() {
-        let cap = 0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT);
+        // NVMe spec: MPSMIN is CAP bits 51:48. Use the literal bit so a wrong
+        // shift constant cannot hide behind the decoder (#87 live regression).
+        assert_eq!(NVME_CAP_MPSMIN_SHIFT, 48);
+        let cap = 0x03FF | (1u64 << 48);
         assert_eq!(ControllerCapabilities::from_cap(cap).mpsmin, 1);
         assert_eq!(
             ControllerCapabilities::from_cap(0x03FF).mpsmin,
             0,
             "MPSMIN=0 is the only supported minimum page size"
+        );
+        assert_eq!(
+            ControllerCapabilities::from_cap(0x03FF | (1u64 << 16)).mpsmin,
+            0,
+            "CQR (bit 16) must not be misread as MPSMIN"
         );
     }
 
@@ -4118,7 +4131,7 @@ mod tests {
     fn read_controller_cap_rejects_nonzero_mpsmin() {
         // MPSMIN=1 means the controller's minimum host page is 8 KiB, so the
         // driver's 4 KiB queue alignment/paging would be wrong. Fail closed.
-        let mmio = CapCounter::new(0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT));
+        let mmio = CapCounter::new(0x03FF | (1u64 << 48));
         assert_eq!(
             read_controller_cap(&mmio),
             Err(NvmeError::UnsupportedPageSize)
@@ -4130,7 +4143,7 @@ mod tests {
     fn discover_fails_closed_on_nonzero_mpsmin() {
         // The single-CAP decode/discover path must reject MPSMIN>0 rather than
         // return geometry built on a 4 KiB-only assumption.
-        let mmio = CountingController::new(0x03FF | (1u64 << NVME_CAP_MPSMIN_SHIFT));
+        let mmio = CountingController::new(0x03FF | (1u64 << 48));
         assert_eq!(
             discover(&good_ecam(), &mmio, &good_identify()),
             Err(NvmeError::UnsupportedPageSize)

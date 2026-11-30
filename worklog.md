@@ -9227,3 +9227,36 @@ Format per entry (per `implementation-guide.md` §31):
   QEMU not touched.
 - **Final:** single-shot documented + pinned; reusable consumer and VA==PA
   mint are explicit slice 2/3 gates.
+
+## S13 #87 slice 2: live admin Identify over `-device nvme` (2026-11-28)
+
+- **Decision:** finish the live half of #87. `live_nvme_enable` now takes the
+  threaded `FrameAllocator`, proves a 2-page BAR0 window (the admin doorbells at
+  `0x1000` do not fit one page), allocates/zeroes ASQ+ACQ+Identify frames, mints
+  an `IdentityWindow` for each (asserting VA == PA for the Identify PRP1),
+  runs `bring_up_admin` (disable -> program -> enable), then one
+  `admin_identify_controller`. `boot-uefi.ps1` adds `-device nvme,serial=baseos`
+  and the gate hard-requires `NVME-HW ok=1 stage=identify ... vid=0x1b36
+  ssvid=0x1af4 ... sn=baseos`. The fixture `NVME ok=1 src=fixture` line is
+  untouched; no `src=hw` flip.
+- **Why:** #87's remaining gap was a real controller command. Reusing the
+  single-shot engine for one Identify is the smallest end-to-end proof; a
+  reusable SQ-tail/CQ-head consumer is slice 3 (Identify Namespace) work.
+- **Blocker found on live hardware:** `NVME_CAP_MPSMIN_SHIFT` was `16` (the
+  `CQR`/`AMS` bits), so QEMU's CAP was misread as `MPSMIN=1` and bring-up
+  failed closed with `NVME-HW ok=0 reason=page-size`. Fixed to the spec value
+  `48`, with literal-bit tests pinning `MPSMIN` and asserting the old bit-16
+  misread fails.
+- **Alternatives:** keep the controller disabled and only claim BAR0 (rejected:
+  that was #76(c)); hard-code a fixture identify payload (rejected: the gate
+  would not prove device DMA).
+- **Fail closed:** new reasons `admin-alloc` / `admin-frames`, plus per-step
+  `NvmeError` tokens (`bad-queue-address`, `completion-timeout`,
+  `completion-status`, `identify-malformed`, ...). Any missing controller still
+  prints `no-controller probe=<masked vendor>`.
+- **Expected / Measured:** Expected `NVME-HW ok=1 stage=identify bdf=<..>
+  vid=0x1b36 ssvid=0x1af4 mqes=<..> mdts=<..> sn=baseos`. Measured on QEMU q35:
+  `NVME-HW ok=1 stage=identify bdf=24 bar0=0xc000000000 probe=0x8086
+  vid=0x1b36 ssvid=0x1af4 mqes=2047 mdts=7 sn=baseos`; `UEFI BOOT PASS`.
+  Kernel 461/461, boot-uefi host 76/76, gate control 226/226, clippy + fmt clean.
+- **Final:** #76(d)/#87 live admin Identify proven; board #87 can close.

@@ -62,9 +62,10 @@
   passes; ok=0 / zero base / nonzero seg / missing bus / ok=10 /
   newline-split fail (fail-closed value gate; on pc/i440fx the walker
   emits `MCFG ok=0 reason=nomcfg`, so the gate must fail there).
-  NVME-HW (S13 #76(c)/#92 q35 live ECAM witness): ok=0 reason=no-controller
-  probe=0x8086 passes; the raw 0x29c08086 vendor|device dword / zero probe /
-  missing probe / wrong reason / ok=1 (until #87) / probe=0x80860 /
+  NVME-HW (S13 #87 q35 live admin Identify): ok=1 stage=identify with
+  probe=0x8086 / vid=0x1b36 / ssvid=0x1af4 / sn=baseos passes; ok=0, the
+  unfinished bar0 stage, the raw 0x29c08086 vendor|device dword, zero/missing
+  probe, wrong identify vid/ssvid/serial, missing serial, ok=10, and
   newline-split fail (fail-closed value gate).
   Exits 0 on PASS, 1 on FAIL.
 #>
@@ -312,13 +313,14 @@ if ((-not $nv.Contains('src=fixture')) -or (-not $nv.Contains('bdf=24[ \t]vs=0x1
   Write-Output "GATE TEST FAIL (NVME pattern must bind src=fixture to fixture identity and omit src=hw until #76: $nv)"
   exit 1
 }
-# S13 #76(c)/#92 (REVIEW #1160 F1/F3): until #87 adds `-device nvme` the live
-# ECAM window must be gated on its own witness line, not left ungated. The
-# pattern must pin the masked host-bridge vendor (`probe=0x8086`), keep the
-# no-controller reason and ok=0, and terminate with `(\s|$)` so a raw
-# `0x29c08086` vendor|device dword (REVIEW #1159 F1) or a missing probe fails.
-if ((-not $nh.Contains('NVME-HW ok=0 reason=no-controller probe=0x8086')) -or (-not $nh.Contains('probe=0x8086(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=0/no-controller/probe=0x8086 tightening: $nh)"
+# S13 #87 (REVIEW #1160 F1/F3, #1164): with `-device nvme,serial=baseos` the
+# live boot must reach admin Identify and gate on its fully-parsed witness.
+# The pattern must pin the completed stage, the masked host-bridge vendor
+# (`probe=0x8086`), the Identify payload fields (vid/ssvid/sn) and terminate
+# with `(\s|$)` so a raw `0x29c08086` vendor|device dword (REVIEW #1159 F1), a
+# bare ok=1, or a fixture relabel fails.
+if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('probe=0x8086')) -or (-not $nh.Contains('vid=0x1b36')) -or (-not $nh.Contains('sn=baseos(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=1/stage=identify/vid/sn tightening: $nh)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -541,14 +543,18 @@ $cases = @(
   @("MC-nobus", $mc, "MCFG ok=1 base=0xe0000000 seg=0`n", $false, "missing bus range fails"),
   @("MC-ten", $mc, "MCFG ok=10 base=0xe0000000 seg=0 bus=0-255`n", $false, "ok=10 fails"),
   @("MC-split", $mc, "MCFG ok=1 base=0xe0000000`n seg=0 bus=0-255`n", $false, "newline-split fails"),
-  @("NH-good", $nh, "NVME-HW ok=0 reason=no-controller probe=0x8086`n", $true, "masked host-bridge vendor + no-controller passes"),
-  @("NH-rawdword", $nh, "NVME-HW ok=0 reason=no-controller probe=0x29c08086`n", $false, "raw vendor|device dword fails (must mask)"),
-  @("NH-probe0", $nh, "NVME-HW ok=0 reason=no-controller probe=0x0`n", $false, "zero probe fails"),
-  @("NH-noprobe", $nh, "NVME-HW ok=0 reason=no-controller`n", $false, "missing probe fails"),
-  @("NH-wrongreason", $nh, "NVME-HW ok=0 reason=mcfg probe=0x8086`n", $false, "wrong reason fails"),
-  @("NH-ok1", $nh, "NVME-HW ok=1 stage=bar0 bdf=32 bar0=0xfe000000 probe=0x8086`n", $false, "ok=1 fails until #87 wires a device"),
-  @("NH-ten", $nh, "NVME-HW ok=0 reason=no-controller probe=0x80860`n", $false, "probe=0x80860 fails (boundary)"),
-  @("NH-split", $nh, "NVME-HW ok=0 reason=no-controller`n probe=0x8086`n", $false, "newline-split fails"),
+  @("NH-good", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $true, "live identify witness passes"),
+  @("NH-ok0", $nh, "NVME-HW ok=0 reason=no-controller probe=0x8086`n", $false, "ok=0 fails fail-closed"),
+  @("NH-stage-bar0", $nh, "NVME-HW ok=1 stage=bar0 bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "unfinished bar0 stage fails"),
+  @("NH-rawdword", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x29c08086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "raw vendor|device dword fails (must mask)"),
+  @("NH-probe0", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x0 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "zero probe fails"),
+  @("NH-noprobe", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "missing probe fails"),
+  @("NH-vid", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b37 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "wrong Identify vendor fails"),
+  @("NH-ssvid", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 sn=baseos`n", $false, "wrong Identify subsystem vendor fails"),
+  @("NH-sn", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=qemu`n", $false, "wrong Identify serial fails"),
+  @("NH-nosn", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5`n", $false, "missing serial fails"),
+  @("NH-ten", $nh, "NVME-HW ok=10 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "ok=10 fails"),
+  @("NH-split", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086`n vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

@@ -63,12 +63,14 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    byte_phys_reader, discover, find_mcfg, find_nvme, identify_fixture, pci_vendor_id,
-    read_controller_cap, write_mcfg_line, write_nvme_line, AcpiError, Bdf, ConfigShim, Ecam,
-    EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, RegisterShim,
-    ECAM_BUS_STRIDE, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
+    admin_identify_controller, bring_up_admin, byte_phys_reader, discover, find_mcfg, find_nvme,
+    identify_fixture, pci_vendor_id, read_controller_cap, write_mcfg_line, write_nvme_line,
+    zero_admin_queue_frames, AcpiError, AdminQueueBuffers, AdminQueueGeometry, Bdf, ConfigShim,
+    Ecam, EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader,
+    RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS,
+    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
-use baseos_kernel::nvme::{NvmeError, NvmeFunction};
+use baseos_kernel::nvme::{IdentifyController, NvmeError, NvmeFunction};
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5485,7 +5487,7 @@ unsafe fn probe_acpi_mcfg<E>(
     write_mcfg_line(result, emit)
 }
 
-/// Outcome of the live ECAM/BAR0/enable slice (S13 #76(c)).
+/// Outcome of the live ECAM/BAR0/admin-Identify slice (S13 #76(c)/#87).
 #[derive(Debug, Clone, Copy)]
 struct LiveNvme {
     function: NvmeFunction,
@@ -5496,6 +5498,11 @@ struct LiveNvme {
     /// `no-controller` is not just an unreadable window (REVIEW #1154 F2,
     /// #1159 F1).
     host_bridge_vendor: u32,
+    /// Parsed Identify Controller payload read back from the live controller's
+    /// DMA write to the caller-allocated page (#87). Carrying it here proves the
+    /// emitted `NVME-HW ok=1 stage=identify` fields came from the device, not
+    /// from a compile-time fixture.
+    identify: IdentifyController,
 }
 
 /// Fail-closed reason for a live NVMe bring-up attempt.
@@ -5507,6 +5514,12 @@ enum LiveNvmeError {
     EcamWindow,
     /// BAR0 is not identity-mapped/present/writable.
     Bar0Window,
+    /// The admin ASQ/ACQ/Identify frames could not be allocated from the
+    /// threaded boot allocator.
+    AdminAlloc,
+    /// One of the admin DMA frames is not identity-mapped/writable, so VA != PA
+    /// and the controller's DMA target would be wrong.
+    AdminFrames,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5521,6 +5534,8 @@ impl LiveNvmeError {
             Self::Mcfg => "mcfg",
             Self::EcamWindow => "ecam-window",
             Self::Bar0Window => "bar0-window",
+            Self::AdminAlloc => "admin-alloc",
+            Self::AdminFrames => "admin-frames",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5532,7 +5547,17 @@ impl LiveNvmeError {
                 NvmeError::QueueNotConfigured => "queue-not-configured",
                 NvmeError::UnsupportedPageSize => "page-size",
                 NvmeError::EnableTimeout => "enable-timeout",
-                _ => "nvme",
+                NvmeError::BadQueueDepth => "bad-queue-depth",
+                NvmeError::ControllerEnabled => "controller-enabled",
+                NvmeError::BadQueueAddress => "bad-queue-address",
+                NvmeError::QueueFrameTooSmall => "queue-frame",
+                NvmeError::BadDoorbell => "bad-doorbell",
+                NvmeError::CompletionMalformed => "completion-malformed",
+                NvmeError::CompletionTimeout => "completion-timeout",
+                NvmeError::CompletionStatus => "completion-status",
+                NvmeError::IdentifyBufferTooSmall => "identify-buffer",
+                NvmeError::IdentifyTooShort | NvmeError::IdentifyMalformed => "identify-malformed",
+                NvmeError::MixedSource => "mixed-source",
             },
         }
     }
@@ -5550,12 +5575,22 @@ fn write_live_nvme_line<E>(
 ) -> Result<(), E> {
     match result {
         Ok(nvme) => {
-            write_str(emit, "NVME-HW ok=1 stage=bar0 bdf=")?;
+            write_str(emit, "NVME-HW ok=1 stage=identify bdf=")?;
             write_u64_dec(emit, u64::from(nvme.function.bdf.raw()))?;
             write_str(emit, " bar0=")?;
             write_u64_hex(emit, nvme.function.bar0)?;
             write_str(emit, " probe=")?;
             write_u64_hex(emit, u64::from(nvme.host_bridge_vendor))?;
+            write_str(emit, " vid=")?;
+            write_u64_hex(emit, u64::from(nvme.identify.vid))?;
+            write_str(emit, " ssvid=")?;
+            write_u64_hex(emit, u64::from(nvme.identify.ssvid))?;
+            write_str(emit, " mqes=")?;
+            write_u64_dec(emit, u64::from(nvme.identify.mqes))?;
+            write_str(emit, " mdts=")?;
+            write_u64_dec(emit, u64::from(nvme.identify.mdts))?;
+            write_str(emit, " sn=")?;
+            write_str(emit, nvme.identify.serial_str())?;
             write_str(emit, "\n")
         }
         Err(LiveNvmeError::NoController { probe }) => {
@@ -5571,23 +5606,35 @@ fn write_live_nvme_line<E>(
     }
 }
 
-/// S13 #76(c): live hardware NVMe ECAM + BAR0 bring-up over the MCFG window.
+/// Register window proven for BAR0. The admin doorbells live at offset
+/// `0x1000`, so a single page would put `SQ0TDBL` outside the proof; two pages
+/// cover `CAP`/`CC`/`CSTS` plus `SQ0TDBL`/`CQ0HDBL`.
+#[cfg(not(test))]
+const NVME_BAR0_WINDOW: u64 = 2 * PAGE_SIZE;
+
+/// Poll bound for a single admin Identify completion.
+#[cfg(not(test))]
+const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
+
+/// S13 #76(c)/#87: live hardware NVMe ECAM + BAR0 + admin Identify.
 ///
 /// Proves the ECAM window from [`live_mcfg_window`] is identity-mapped readable,
 /// reads the q35 host bridge (`00:00.0`) through it, locates the controller,
-/// proves BAR0 is identity-mapped writable, and reads `CAP` once to reject a
-/// controller that needs > 4 KiB host pages.
+/// proves BAR0 is identity-mapped writable, reads `CAP` once to reject a
+/// controller that needs > 4 KiB host pages, then performs the real bring-up:
+/// allocate/zero the admin ASQ/ACQ + Identify frames, `bring_up_admin`
+/// (disable -> program queues -> enable), and one `admin_identify_controller`.
 ///
-/// It deliberately **does not enable** the controller. A real controller must
-/// be brought up `disable_controller` -> allocate/zero admin frames ->
-/// `program_admin_queues` -> `enable_controller` (`bring_up_admin`), because
-/// enabling with null admin queue registers can set `CSTS.CFS` or make the
-/// device DMA physical 0 (REVIEW #1154 F1). That whole sequence plus the admin
-/// Identify is board #87, not a one-line add.
+/// The DMA frames come from the threaded boot [`FrameAllocator`], and each is
+/// proven identity-mapped ([`IdentityWindow`]) before its address is handed to
+/// the controller, so VA == PA for the queue/Identify pages. The Identify
+/// engine is single-shot (see [`admin_identify_controller`]), which is exactly
+/// what this first live command needs.
 ///
 /// Fail closed: a missing MCFG window, an unmapped ECAM/BAR0 range, an absent
-/// controller, a controller that needs > 4 KiB host pages, or a refused `CAP`
-/// read all return an error (`NVME-HW ok=0 reason=<token>`).
+/// controller, a controller that needs > 4 KiB host pages, a refused `CAP`
+/// read, an allocation/identity-window failure, or any bring-up/Identify error
+/// returns `NVME-HW ok=0 reason=<token>`.
 ///
 /// # Safety
 /// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
@@ -5595,7 +5642,10 @@ fn write_live_nvme_line<E>(
 /// [`live_mcfg_window`]). The windows are rebuilt from the current root, so the
 /// caller must not switch address spaces before the returned borrows are used.
 #[cfg(not(test))]
-unsafe fn live_nvme_enable(info: &BootInfo) -> Result<LiveNvme, LiveNvmeError> {
+unsafe fn live_nvme_enable(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+) -> Result<LiveNvme, LiveNvmeError> {
     let window = unsafe { live_mcfg_window(info) }.map_err(|_| LiveNvmeError::Mcfg)?;
     let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
     let lookup = |base| phys_to_table_ptr(info, base);
@@ -5630,35 +5680,109 @@ unsafe fn live_nvme_enable(info: &BootInfo) -> Result<LiveNvme, LiveNvmeError> {
     };
     // SAFETY: same active-root reader; BAR0 is a device MMIO window the platform
     // must map identity + writable before this backend may touch it.
-    let Some(bar0) =
-        (unsafe { IdentityWindow::from_kernel_root(&root, function.bar0, PAGE_SIZE, lookup) })
-    else {
+    let Some(bar0) = (unsafe {
+        IdentityWindow::from_kernel_root(&root, function.bar0, NVME_BAR0_WINDOW, lookup)
+    }) else {
         return Err(LiveNvmeError::Bar0Window);
     };
-    let Some(mmio) = MmioWindowReader::new(function.bar0, PAGE_SIZE, IdentityPhys::new(bar0))
+    let Some(mut mmio) =
+        MmioWindowReader::new(function.bar0, NVME_BAR0_WINDOW, IdentityPhys::new(bar0))
     else {
         return Err(LiveNvmeError::Bar0Window);
     };
     // One CAP read: reject a controller that needs larger host pages before any
-    // CC write (REVIEW #1088, board #80). Read-only; the controller stays
-    // disabled until board #87 programs the admin queues.
-    let _caps = read_controller_cap(&mmio).map_err(LiveNvmeError::Nvme)?;
+    // CC write (REVIEW #1088, board #80).
+    let caps = read_controller_cap(&mmio).map_err(LiveNvmeError::Nvme)?;
+
+    // Smallest viable admin depth: two entries when the controller allows it,
+    // so both queues fit the single 4 KiB frame each is allocated below.
+    let depth: u16 = if caps.mqes >= 1 { 2 } else { 1 };
+    let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+    let geometry = AdminQueueGeometry::new(depth, cc, caps.mqes).map_err(LiveNvmeError::Nvme)?;
+
+    let Some(asq_phys) = alloc.alloc(geometry.sq_pages()) else {
+        return Err(LiveNvmeError::AdminAlloc);
+    };
+    let Some(acq_phys) = alloc.alloc(geometry.cq_pages()) else {
+        return Err(LiveNvmeError::AdminAlloc);
+    };
+    let Some(identify_phys) = alloc.alloc(1) else {
+        return Err(LiveNvmeError::AdminAlloc);
+    };
+
+    // SAFETY: `lookup`/`root` are the real active-root reader, exactly as the
+    // BAR0 proof above requires. Each frame is proven identity + writable so the
+    // physical base used for DMA is also a valid VA of the same bytes.
+    let Some(asq_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, asq_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::AdminFrames);
+    };
+    let Some(acq_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, acq_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::AdminFrames);
+    };
+    let Some(identify_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, identify_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::AdminFrames);
+    };
+
+    // SAFETY: each window proved the whole page is identity-mapped writable RAM
+    // that the allocator just handed to this thread exclusively, so building a
+    // page-length mutable slice at VA == PA cannot alias or fault.
+    let asq =
+        unsafe { core::slice::from_raw_parts_mut(asq_win.base() as *mut u8, PAGE_SIZE as usize) };
+    // SAFETY: as above for the completion-queue frame.
+    let acq =
+        unsafe { core::slice::from_raw_parts_mut(acq_win.base() as *mut u8, PAGE_SIZE as usize) };
+    // SAFETY: as above for the Identify payload frame.
+    let identify_buf = unsafe {
+        core::slice::from_raw_parts_mut(identify_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // REVIEW #1164 F2: the Identify engine uses PRP1 = `identify.as_ptr()`, so
+    // assert the window's physical base is that same address (VA == PA) rather
+    // than trusting the mint.
+    if identify_buf.as_ptr() as u64 != identify_win.base() {
+        return Err(LiveNvmeError::AdminFrames);
+    }
+
+    zero_admin_queue_frames(&mut *asq, &mut *acq, &geometry).map_err(LiveNvmeError::Nvme)?;
+    bring_up_admin(&mut mmio, &geometry, asq_phys, acq_phys, NVME_ENABLE_POLLS)
+        .map_err(LiveNvmeError::Nvme)?;
+    let identify = admin_identify_controller(
+        &mut mmio,
+        AdminQueueBuffers {
+            asq,
+            acq,
+            identify: identify_buf,
+        },
+        &geometry,
+        caps.mqes,
+        1,
+        NVME_IDENTIFY_POLLS,
+    )
+    .map_err(LiveNvmeError::Nvme)?;
+
     Ok(LiveNvme {
         function,
         host_bridge_vendor,
+        identify,
     })
 }
 
-/// Emit the S13 #76(c) live NVMe witness (see [`live_nvme_enable`]).
+/// Emit the S13 #76(c)/#87 live NVMe witness (see [`live_nvme_enable`]).
 ///
 /// # Safety
 /// Post-EBS only, on the boot thread (see [`live_nvme_enable`]).
 #[cfg(not(test))]
 unsafe fn probe_live_nvme<E>(
     info: &BootInfo,
+    alloc: &mut FrameAllocator,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
-    let result = unsafe { live_nvme_enable(info) };
+    let result = unsafe { live_nvme_enable(info, alloc) };
     write_live_nvme_line(result, emit)
 }
 
@@ -5947,14 +6071,14 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // absent/unreadable table prints `MCFG ok=0 reason=<token>`
                 // fail-closed (see `AcpiError::reason_token`).
                 let _ = probe_acpi_mcfg::<Infallible>(&info, &mut emit);
-                // S13 #76(c): live ECAM window + host-bridge probe + BAR0 map
-                // over the MCFG window above. Emits `NVME-HW ok=1 stage=bar0
-                // bdf=.. bar0=.. probe=..` once a real controller maps; a probe
-                // proves the window enumerated config space. The controller is
-                // NOT enabled here: board #87 first brings the admin queues up
-                // (disable -> zero frames -> program_admin_queues -> enable)
-                // then does the admin Identify and flips the gate to `src=hw`.
-                let _ = probe_live_nvme::<Infallible>(&info, &mut emit);
+                // S13 #76(c)/#87: live ECAM window + host-bridge probe + BAR0
+                // map over the MCFG window above, then the real admin bring-up:
+                // allocate/zero ASQ+ACQ+Identify frames from the threaded
+                // allocator, disable -> program queues -> enable, and one
+                // Identify Controller command. Emits `NVME-HW ok=1
+                // stage=identify bdf=.. vid=.. mqes=.. sn=..` only when the
+                // device DMA'd a parsed payload; every refusal names its class.
+                let _ = probe_live_nvme::<Infallible>(&info, &mut alloc, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
@@ -9339,16 +9463,29 @@ mod tests {
 
     #[test]
     fn live_nvme_line_pins_success_shape() {
-        // S13 #76(c): the ok=1 stage=bar0 shape a gate will pin once board #87
-        // adds `-device nvme`. bdf=32 is bus 0 / device 4 / function 0;
-        // probe=0x8086 is the q35 host-bridge vendor id (masked low 16 of the
-        // 0x29c08086 vendor|device dword) read through the same ECAM window.
+        // S13 #76(c)/#87: the ok=1 stage=identify shape the q35 `-device nvme`
+        // gate pins. bdf=32 is bus 0 / device 4 / function 0; probe=0x8086 is
+        // the q35 host-bridge vendor id (masked low 16 of the 0x29c08086
+        // vendor|device dword) read through the same ECAM window. vid/ssvid/
+        // mqes/mdts/sn all come from the parsed Identify payload.
         let result = Ok(LiveNvme {
             function: NvmeFunction {
                 bdf: baseos_kernel::nvme::Bdf::new(0, 4, 0),
                 bar0: 0xFE00_0000,
             },
             host_bridge_vendor: 0x8086,
+            identify: IdentifyController {
+                vid: 0x1B36,
+                ssvid: 0x1B36,
+                serial: {
+                    let mut sn = [0u8; 20];
+                    sn[..6].copy_from_slice(b"baseos");
+                    sn
+                },
+                model: [0u8; 40],
+                mqes: 63,
+                mdts: 5,
+            },
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9358,7 +9495,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             core::str::from_utf8(&out).unwrap(),
-            "NVME-HW ok=1 stage=bar0 bdf=32 bar0=0xfe000000 probe=0x8086\n"
+            "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 \
+             vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 sn=baseos\n"
         );
     }
 
@@ -9384,6 +9522,14 @@ mod tests {
             collect(LiveNvmeError::Bar0Window),
             "NVME-HW ok=0 reason=bar0-window\n"
         );
+        assert_eq!(
+            collect(LiveNvmeError::AdminAlloc),
+            "NVME-HW ok=0 reason=admin-alloc\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::AdminFrames),
+            "NVME-HW ok=0 reason=admin-frames\n"
+        );
         // REVIEW #1154 F2: absent controller carries the host-bridge probe, so
         // the line proves enumeration ran rather than claiming a dead window.
         assert_eq!(
@@ -9397,6 +9543,22 @@ mod tests {
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::EnableTimeout)),
             "NVME-HW ok=0 reason=enable-timeout\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::Nvme(NvmeError::BadQueueAddress)),
+            "NVME-HW ok=0 reason=bad-queue-address\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::Nvme(NvmeError::CompletionTimeout)),
+            "NVME-HW ok=0 reason=completion-timeout\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::Nvme(NvmeError::CompletionStatus)),
+            "NVME-HW ok=0 reason=completion-status\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::Nvme(NvmeError::IdentifyMalformed)),
+            "NVME-HW ok=0 reason=identify-malformed\n"
         );
     }
 }
