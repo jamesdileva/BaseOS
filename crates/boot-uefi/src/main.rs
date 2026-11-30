@@ -9577,4 +9577,43 @@ mod tests {
             "NVME-HW ok=0 reason=identify-malformed\n"
         );
     }
+
+    #[test]
+    fn live_nvme_enable_disables_controller_after_admin_identify() {
+        // S13 #93 (REVIEW #1172): the kernel-crate sequence test only proves the
+        // `bring_up_admin -> admin_identify_controller -> disable_controller`
+        // primitive on a mock; it never reaches the cfg(not(test)) live path, so
+        // deleting the live `disable_controller` call would leave every kernel
+        // and boot-uefi test green. Pin the live sequence source-side: inside
+        // `live_nvme_enable`, the disable must run after the admin bring-up and
+        // before the function returns `Ok(LiveNvme { .. })`, so an enabled
+        // controller can never outlive the stack-owned ASQ/ACQ frames.
+        // NOTE: needles via concat so this test's own source cannot self-match
+        // them through `include_str!`.
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nvme_enable("))
+            .expect("live_nvme_enable must exist");
+        let bring_up = SRC
+            .find(concat!("bring_up_admin(", "&mut mmio"))
+            .expect("the live path must bring up the admin queue through the controller");
+        let disable = SRC
+            .find(concat!("disable_", "controller(&mut mmio"))
+            .expect("the live path must disable the controller before returning");
+        let ok = SRC
+            .find(concat!("Ok(", "LiveNvme {"))
+            .expect("live_nvme_enable must return the witness struct");
+        assert!(
+            func < bring_up,
+            "admin bring-up must follow the live_nvme_enable signature"
+        );
+        assert!(
+            bring_up < disable,
+            "the controller must be disabled after the admin bring-up"
+        );
+        assert!(
+            disable < ok,
+            "the controller must be disabled before the live path returns Ok"
+        );
+    }
 }

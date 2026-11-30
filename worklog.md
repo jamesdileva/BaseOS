@@ -9287,3 +9287,24 @@ Format per entry (per `implementation-guide.md` §31):
   `cargo fmt --check` clean.
 - **Final:** #93 closed; the controller is no longer left enabled over
   ephemeral admin frames.
+
+## S13 #93 follow-up: pin the live disable call source-side (REVIEW #1172) (2026-11-30)
+
+- **Decision:** add a boot-uefi source-scan test
+  `live_nvme_enable_disables_controller_after_admin_identify` that asserts
+  `disable_controller` sits inside `live_nvme_enable` after `bring_up_admin` and
+  before the `Ok(LiveNvme { .. })` return, using the existing
+  `include_str!("main.rs")` harness.
+- **Why:** the kernel-crate sequence test (`nvme.rs:4384`) only exercises the
+  `bring_up_admin -> identify -> disable` primitive on a mock and never reaches
+  the `cfg(not(test))` live path, so deleting the live call at
+  boot-uefi/src/main.rs:5781 left all 120 kernel + 77 boot-uefi tests green.
+  The new test turns that regression into a loud failure (each needle occurs
+  exactly once in the live path; removing/reordering it fails `find`/ordering).
+- **Alternatives:** rename the kernel test + soften worklog only (rejected:
+  documents the gap but does not pin it); factor `live_nvme_enable` into a
+  host-testable generic (rejected for now: larger than the finding needs).
+- **Expected / Measured:** boot-uefi host 77/77 (1 new), clippy
+  `--tests` + `x86_64-unknown-uefi` `-D warnings` clean, `cargo fmt --check`
+  clean. Guest binary unchanged (test code is `#[cfg(test)]`), so no QEMU re-run.
+- **Final:** the live disable call is now pinned; #93's test-strength gap closed.
