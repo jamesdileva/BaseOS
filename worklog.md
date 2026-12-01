@@ -9308,3 +9308,29 @@ Format per entry (per `implementation-guide.md` §31):
   `--tests` + `x86_64-unknown-uefi` `-D warnings` clean, `cargo fmt --check`
   clean. Guest binary unchanged (test code is `#[cfg(test)]`), so no QEMU re-run.
 - **Final:** the live disable call is now pinned; #93's test-strength gap closed.
+
+## S13 #91: derive the boot gate list so PASS and the failure summary cannot drift (REVIEW #1150 nit a) (2026-12-01)
+
+- **Decision:** make `$gateChecks` the single source of truth for the UEFI boot
+  gate. PASS is now derived (`$missingGates = @($gateChecks | Where-Object { -not $_[1] } ...)`
+  -> pass iff empty); the hand-maintained `if ($hasBootinfo -and ... )`
+  conjunction is deleted. A duplicate-tag guard rejects copy/paste rows that
+  would shadow another gate.
+- **Why:** the F3 fix (9deb4fc) added `$gateChecks` to name failing gates but
+  left a second parallel list (the PASS conjunction). Adding a gate to one list
+  but not the other silently changed PASS without changing the diagnostic (or
+  vice versa), degrading to the runtime "summary mismatch" branch. Nit a asked
+  to derive/parity-assert so that class is impossible.
+- **Alternatives:** runtime parity assertion that evaluates both lists (rejected:
+  still requires the duplicate conjunction it is meant to police); keep both +
+  a comment (rejected: the drift is the defect, not the documentation).
+- **Failure model:** diagnosis/derivation only. PASS/FAIL semantics are
+  unchanged: the derived list has exactly the 74 operands the old conjunction
+  had, so the same boots pass/fail. A duplicate tag now fails loud before any
+  serial read.
+- **Expected / Measured:** `tools/qemu/test-boot-uefi-gates.ps1` = 226/226 PASS
+  (new source-scan control pins `$gateChecks` + derived `$missingGates` and
+  forbids the legacy `if ($hasBootinfo -and ...)` conjunction); boot-uefi.ps1
+  PowerShell AST = 0 errors. No Rust changed, so no cargo rebuild/QEMU rerun.
+- **Final:** the boot gate list and its failure summary are one derived list;
+  #91 closed.

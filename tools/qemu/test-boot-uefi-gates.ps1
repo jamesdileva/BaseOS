@@ -75,6 +75,19 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $gate = Join-Path $here "boot-uefi.ps1"
 $text = Get-Content -LiteralPath $gate -Raw
 
+# REVIEW #1150 nit a (board #91): the boot gate list must be DERIVED, not
+# mirrored by a second hand-maintained PASS conjunction. Pin that boot-uefi.ps1
+# builds `$gateChecks`, derives PASS/failure from `$missingGates`, and that the
+# legacy `if ($hasBootinfo -and ...)` conjunction is gone. A regression that
+# reintroduces a parallel list fails here, where it used to only surface as a
+# runtime "summary mismatch".
+if ((-not $text.Contains('$gateChecks = @(')) -or
+    (-not $text.Contains('$missingGates = @($gateChecks')) -or
+    ($text.Contains('if ($hasBootinfo -and $hasMemmap'))) {
+  Write-Output "GATE TEST FAIL (boot gate list not derived from `$gateChecks)"
+  exit 1
+}
+
 function Get-Pat([string]$name) {
   $m = [regex]::Match($text, '\$' + $name + '\s*=\s*"([^"]+)"')
   if (-not $m.Success) {
