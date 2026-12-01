@@ -246,10 +246,14 @@ pub const NVME_CQE_STATUS_MASK: u16 = 0x7FFF;
 pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
 /// Identify CNS value: Identify Controller (the admin identify this slice runs).
 pub const NVME_ADMIN_IDENTIFY_CNS_CONTROLLER: u8 = 0x01;
+/// Identify CNS value: Identify Namespace (CNS=0, S13 slice 3).
+pub const NVME_ADMIN_IDENTIFY_CNS_NAMESPACE: u8 = 0x00;
 /// SQE dword 0: command opcode (byte 0).
 pub const NVME_SQE_OPC_OFFSET: usize = 0;
 /// SQE dword 0: command id (bits 31:16).
 pub const NVME_SQE_CID_OFFSET: usize = 2;
+/// SQE dword 1: namespace id (bytes 4..8).
+pub const NVME_SQE_NSID_OFFSET: usize = 4;
 /// SQE PRP1 entry (bytes 24..32).
 pub const NVME_SQE_PRP1_OFFSET: usize = 24;
 /// SQE CDW10 (bytes 40..44); Identify carries CNS in its low byte.
@@ -277,6 +281,15 @@ pub const IDENTIFY_MN_OFFSET: usize = 24;
 pub const IDENTIFY_MN_LEN: usize = 40;
 /// Identify Controller offset: MDTS (max data transfer size exponent).
 pub const IDENTIFY_MDTS_OFFSET: usize = 77;
+
+/// Identify Namespace offset: NSZE (namespace size in logical blocks).
+pub const IDENTIFY_NS_NSZE_OFFSET: usize = 0;
+/// Identify Namespace offset: NCAP (namespace capacity in logical blocks).
+pub const IDENTIFY_NS_NCAP_OFFSET: usize = 8;
+/// Identify Namespace offset: NLBAF (number of LBA formats, zero-based).
+pub const IDENTIFY_NS_NLBAF_OFFSET: usize = 25;
+/// Shortest Identify Namespace buffer that contains every fixed field here.
+pub const IDENTIFY_NS_FIXED_LEN: usize = IDENTIFY_NS_NLBAF_OFFSET + 1;
 
 /// PCI bus/device/function address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1588,6 +1601,22 @@ pub fn identify_controller_sqe(cid: u16, prp1: u64) -> [u8; NVME_SQE_LEN] {
     sqe
 }
 
+/// Build a 64-byte Identify Namespace command SQE for `cid`/`prp1`/`nsid`.
+///
+/// The returned buffer is exactly [`NVME_SQE_LEN`] bytes; reserved bytes stay
+/// zero so the SQE is a well-formed admin command (opcode, CID, NSID in dword 1,
+/// payload PRP1, and CDW10 CNS = namespace).
+#[must_use]
+pub fn identify_namespace_sqe(cid: u16, prp1: u64, nsid: u32) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_IDENTIFY;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    sqe[NVME_SQE_CDW10_OFFSET] = NVME_ADMIN_IDENTIFY_CNS_NAMESPACE;
+    sqe
+}
+
 /// Enable the controller: write `cc | CC.EN` and wait for `CSTS.RDY`.
 ///
 /// `cc` is the controller configuration the caller has already prepared. The
@@ -1856,6 +1885,30 @@ pub fn ring_admin_sq<W: MmioWrite>(mmio: &mut W, tail: u16, depth: u16) -> Resul
     Ok(())
 }
 
+/// Ring the admin completion-queue head doorbell with `head`.
+///
+/// `doorbell` is the `CQ0HDBL` offset, which is `SQ0TDBL + (4 << CAP.DSTRD)`
+/// (see [`ControllerCapabilities::admin_cq_head_doorbell`]); it is a parameter
+/// rather than a constant so a non-zero `CAP.DSTRD` is honoured instead of
+/// silently writing `SQ0TDBL + 4`. Refuses a `head` outside `0..depth`. A
+/// seq-cst compiler fence precedes the store so the completion entry can never
+/// be recycled by the controller before the caller's read of it is ordered.
+pub fn ring_admin_cq_head<W: MmioWrite>(
+    mmio: &mut W,
+    head: u16,
+    depth: u16,
+    doorbell: u32,
+) -> Result<(), NvmeError> {
+    if depth == 0 || head >= depth {
+        return Err(NvmeError::BadDoorbell);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    if !mmio.write_u32(doorbell, u32::from(head)) {
+        return Err(NvmeError::UnwritableRegisters);
+    }
+    Ok(())
+}
+
 /// Raw 16-bit status word from a 16-byte completion queue entry.
 #[must_use]
 pub fn cqe_status_word(cqe: &[u8]) -> Option<u16> {
@@ -1999,6 +2052,37 @@ pub fn parse_identify_controller(mqes: u16, buf: &[u8]) -> Result<IdentifyContro
     })
 }
 
+/// Identify Namespace fixed fields used by the S13 slice 3 live proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentifyNamespace {
+    /// Namespace size in logical blocks (NSZE).
+    pub nsze: u64,
+    /// Namespace capacity in logical blocks (NCAP).
+    pub ncap: u64,
+    /// Number of LBA formats, zero-based (NLBAF).
+    pub nlbaf: u8,
+}
+
+/// Parse the Identify Namespace fixed fields from `buf`.
+///
+/// A buffer shorter than [`IDENTIFY_NS_FIXED_LEN`] is
+/// [`NvmeError::IdentifyTooShort`]. Unlike Identify Controller there is no
+/// printable-ASCII field to validate, so any fixed-length payload parses.
+pub fn parse_identify_namespace(buf: &[u8]) -> Result<IdentifyNamespace, NvmeError> {
+    if buf.len() < IDENTIFY_NS_FIXED_LEN {
+        return Err(NvmeError::IdentifyTooShort);
+    }
+    let mut nsze = [0u8; 8];
+    nsze.copy_from_slice(&buf[IDENTIFY_NS_NSZE_OFFSET..IDENTIFY_NS_NSZE_OFFSET + 8]);
+    let mut ncap = [0u8; 8];
+    ncap.copy_from_slice(&buf[IDENTIFY_NS_NCAP_OFFSET..IDENTIFY_NS_NCAP_OFFSET + 8]);
+    Ok(IdentifyNamespace {
+        nsze: u64::from_le_bytes(nsze),
+        ncap: u64::from_le_bytes(ncap),
+        nlbaf: buf[IDENTIFY_NS_NLBAF_OFFSET],
+    })
+}
+
 /// Submit one Identify Controller admin command and return the parsed payload.
 ///
 /// This is the command half of live admin bring-up: the controller must already
@@ -2103,6 +2187,142 @@ pub struct AdminQueueBuffers<'a> {
     pub acq: &'a mut [u8],
     /// Identify Controller payload target (at least [`NVME_IDENTIFY_LEN`]).
     pub identify: &'a mut [u8],
+}
+
+/// Reusable admin submission/completion queue (S13 slice 3).
+///
+/// Unlike [`admin_identify_controller`], which is deliberately single-shot and
+/// rewrites slot 0, this type persists the queue frames **and** the moving state
+/// a live controller needs across commands:
+///
+/// * the next admin submission slot (`SQ tail`), advanced one entry per command;
+/// * the completion consumer (`head` + expected `phase`), advanced one entry per
+///   consumed completion;
+/// * the `CQ0HDBL` offset derived from `CAP.DSTRD`, rung with the new head after
+///   every completion so the controller may reuse that slot.
+///
+/// The ASQ/ACQ frames are borrowed for the queue's lifetime, so they cannot be
+/// freed while the controller still has their physical addresses programmed as
+/// `ASQ`/`ACQ`. The caller creates the queue only after [`bring_up_admin`]
+/// succeeded and must keep it alive until the controller is disabled.
+pub struct AdminQueue<'a> {
+    asq: &'a mut [u8],
+    acq: &'a mut [u8],
+    depth: u16,
+    sq_entry_len: usize,
+    cq_entry_len: usize,
+    sq_tail: u16,
+    cq: AdminCompletionQueue,
+    cq_head_doorbell: u32,
+}
+
+impl<'a> AdminQueue<'a> {
+    /// Bind a queue to its identity-mapped frames and controller geometry.
+    ///
+    /// `caps` supplies [`ControllerCapabilities::admin_cq_head_doorbell`] so the
+    /// completion head doorbell is scaled by the controller's real `CAP.DSTRD`.
+    /// A frame shorter than the geometry is [`NvmeError::QueueFrameTooSmall`];
+    /// a zero depth is [`NvmeError::BadQueueDepth`].
+    pub fn new(
+        asq: &'a mut [u8],
+        acq: &'a mut [u8],
+        geometry: &AdminQueueGeometry,
+        caps: &ControllerCapabilities,
+    ) -> Result<Self, NvmeError> {
+        if asq.len() < geometry.sq_bytes || acq.len() < geometry.cq_bytes {
+            return Err(NvmeError::QueueFrameTooSmall);
+        }
+        Ok(Self {
+            asq,
+            acq,
+            depth: geometry.depth,
+            sq_entry_len: geometry.sq_entry_len,
+            cq_entry_len: geometry.cq_entry_len,
+            sq_tail: 0,
+            cq: AdminCompletionQueue::new(geometry.depth)?,
+            cq_head_doorbell: caps.admin_cq_head_doorbell(),
+        })
+    }
+
+    /// Next admin submission slot that [`Self::submit`] will write.
+    #[must_use]
+    pub const fn next_slot(&self) -> u16 {
+        self.sq_tail
+    }
+
+    /// Current completion consumer head.
+    #[must_use]
+    pub const fn completion_head(&self) -> u16 {
+        self.cq.head()
+    }
+
+    /// Submit one admin command and wait for its completion.
+    ///
+    /// `sqe` is a full 64-byte submission entry (for example from
+    /// [`identify_controller_sqe`] or [`identify_namespace_sqe`]) and `cid` is
+    /// the command id the completion must echo. The SQE is written to the
+    /// current SQ tail slot, the tail doorbell is rung with the advanced tail,
+    /// and the completion consumer polls its current head until the expected
+    /// phase arrives. Every consumed completion advances `CQ0HDBL` (scaled by
+    /// `CAP.DSTRD`); the controller may then reuse the slot for the next
+    /// command.
+    ///
+    /// Fails closed: a short frame is [`NvmeError::QueueFrameTooSmall`], an
+    /// unwritable doorbell is [`NvmeError::UnwritableRegisters`], no matching
+    /// completion within `max_polls` is [`NvmeError::CompletionTimeout`], a
+    /// completion with a different command id is
+    /// [`NvmeError::CompletionMalformed`], and a non-zero completion status is
+    /// [`NvmeError::CompletionStatus`]. The local tail only advances after the
+    /// tail doorbell is accepted, so a failed ring leaves the queue reusable at
+    /// the same slot.
+    pub fn submit<M>(
+        &mut self,
+        mmio: &mut M,
+        sqe: &[u8; NVME_SQE_LEN],
+        cid: u16,
+        max_polls: u32,
+    ) -> Result<AdminCompletion, NvmeError>
+    where
+        M: Mmio + MmioWrite,
+    {
+        let slot = usize::from(self.sq_tail) * self.sq_entry_len;
+        let end = slot + NVME_SQE_LEN;
+        if end > self.asq.len() {
+            return Err(NvmeError::QueueFrameTooSmall);
+        }
+        for (dst, src) in self.asq[slot..end].iter_mut().zip(sqe.iter()) {
+            // SAFETY: `dst` is a valid, aligned, exclusive `&mut u8`; volatile so
+            // the SQE bytes are visible before the tail doorbell below.
+            unsafe { core::ptr::write_volatile(dst, *src) };
+        }
+        let next_tail = (self.sq_tail + 1) % self.depth;
+        ring_admin_sq(mmio, next_tail, self.depth)?;
+        self.sq_tail = next_tail;
+
+        let mut polls = 0u32;
+        loop {
+            let head = usize::from(self.cq.head()) * self.cq_entry_len;
+            let end = head + NVME_CQE_LEN;
+            if end > self.acq.len() {
+                return Err(NvmeError::QueueFrameTooSmall);
+            }
+            if let Some(done) = self.cq.take(&self.acq[head..end])? {
+                ring_admin_cq_head(mmio, self.cq.head(), self.depth, self.cq_head_doorbell)?;
+                if done.command_id != cid {
+                    return Err(NvmeError::CompletionMalformed);
+                }
+                if !done.succeeded() {
+                    return Err(NvmeError::CompletionStatus);
+                }
+                return Ok(done);
+            }
+            if polls >= max_polls {
+                return Err(NvmeError::CompletionTimeout);
+            }
+            polls = polls.saturating_add(1);
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Full discovery: locate the controller, read capability geometry exactly
@@ -4212,16 +4432,21 @@ mod tests {
     struct DmaController {
         cc: u32,
         csts: u32,
+        cap: u64,
         acq: *mut u8,
         identify: *mut u8,
         payload: [u8; NVME_IDENTIFY_LEN],
         status_field: u16,
         cid_echo: u16,
         phase: bool,
+        depth: u16,
+        cq_slot: u16,
         complete: bool,
         fail_doorbell: bool,
         doorbell_writes: u32,
         cq_doorbell_writes: u32,
+        sq_tail_values: std::vec::Vec<u16>,
+        cq_head_values: std::vec::Vec<u16>,
     }
 
     impl DmaController {
@@ -4229,17 +4454,27 @@ mod tests {
             Self {
                 cc: NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4 | NVME_CC_EN,
                 csts: NVME_CSTS_RDY,
+                cap: 0x03FF,
                 acq,
                 identify,
                 payload,
                 status_field: 0,
                 cid_echo: 1,
                 phase: true,
+                depth: 16,
+                cq_slot: 0,
                 complete: true,
                 fail_doorbell: false,
                 doorbell_writes: 0,
                 cq_doorbell_writes: 0,
+                sq_tail_values: std::vec::Vec::new(),
+                cq_head_values: std::vec::Vec::new(),
             }
+        }
+
+        fn cq_head_doorbell(&self) -> u32 {
+            NVME_SQ0_TAIL_DOORBELL
+                + (4u32 << ((self.cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT))
         }
     }
 
@@ -4259,7 +4494,7 @@ mod tests {
 
         fn read_u64(&self, offset: u32) -> Option<u64> {
             match offset {
-                NVME_REG_CAP => Some(0x03FF),
+                NVME_REG_CAP => Some(self.cap),
                 _ => None,
             }
         }
@@ -4284,23 +4519,32 @@ mod tests {
                         return false;
                     }
                     self.doorbell_writes += 1;
+                    self.sq_tail_values.push(value as u16);
                     if self.complete {
                         let entry = cqe(self.cid_echo, self.status_field, self.phase);
+                        // Slot-indexed completion, as a real controller posts to
+                        // its own advancing CQ write pointer (S13 slice 3).
+                        let dst = unsafe { self.acq.add(usize::from(self.cq_slot) * NVME_CQE_LEN) };
                         // SAFETY: test-only; `acq`/`identify` were captured from
                         // buffers that outlive this call and are not reallocated.
                         unsafe {
-                            core::ptr::copy_nonoverlapping(entry.as_ptr(), self.acq, NVME_CQE_LEN);
+                            core::ptr::copy_nonoverlapping(entry.as_ptr(), dst, NVME_CQE_LEN);
                             core::ptr::copy_nonoverlapping(
                                 self.payload.as_ptr(),
                                 self.identify,
                                 NVME_IDENTIFY_LEN,
                             );
                         }
+                        self.cq_slot = (self.cq_slot + 1) % self.depth;
+                        if self.cq_slot == 0 {
+                            self.phase = !self.phase;
+                        }
                     }
                     true
                 }
-                offset if offset == NVME_SQ0_TAIL_DOORBELL + 4 => {
+                offset if offset == self.cq_head_doorbell() => {
                     self.cq_doorbell_writes += 1;
+                    self.cq_head_values.push(value as u16);
                     true
                 }
                 _ => false,
@@ -4556,6 +4800,128 @@ mod tests {
             ControllerCapabilities::from_cap(2u64 << NVME_CAP_DSTRD_SHIFT).admin_cq_head_doorbell(),
             NVME_SQ0_TAIL_DOORBELL + (4 << 2)
         );
+    }
+
+    fn namespace_fixture(nsze: u64, ncap: u64, nlbaf: u8) -> [u8; NVME_IDENTIFY_LEN] {
+        let mut buf = [0u8; NVME_IDENTIFY_LEN];
+        buf[IDENTIFY_NS_NSZE_OFFSET..IDENTIFY_NS_NSZE_OFFSET + 8]
+            .copy_from_slice(&nsze.to_le_bytes());
+        buf[IDENTIFY_NS_NCAP_OFFSET..IDENTIFY_NS_NCAP_OFFSET + 8]
+            .copy_from_slice(&ncap.to_le_bytes());
+        buf[IDENTIFY_NS_NLBAF_OFFSET] = nlbaf;
+        buf
+    }
+
+    #[test]
+    fn identify_namespace_sqe_carries_cns_nsid_and_prp1() {
+        let sqe = identify_namespace_sqe(0x0042, 0xDEAD_BEEF_0000_2000, 1);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x0042
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                sqe[NVME_SQE_NSID_OFFSET],
+                sqe[NVME_SQE_NSID_OFFSET + 1],
+                sqe[NVME_SQE_NSID_OFFSET + 2],
+                sqe[NVME_SQE_NSID_OFFSET + 3],
+            ]),
+            1
+        );
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0xDEAD_BEEF_0000_2000);
+        assert_eq!(
+            sqe[NVME_SQE_CDW10_OFFSET],
+            NVME_ADMIN_IDENTIFY_CNS_NAMESPACE
+        );
+    }
+
+    #[test]
+    fn parse_identify_namespace_reads_fixed_fields() {
+        let buf = namespace_fixture(0x0020_0000, 0x0010_0000, 4);
+        let ns = parse_identify_namespace(&buf).unwrap();
+        assert_eq!(ns.nsze, 0x0020_0000);
+        assert_eq!(ns.ncap, 0x0010_0000);
+        assert_eq!(ns.nlbaf, 4);
+        assert_eq!(
+            parse_identify_namespace(&buf[..IDENTIFY_NS_FIXED_LEN - 1]),
+            Err(NvmeError::IdentifyTooShort)
+        );
+    }
+
+    #[test]
+    fn admin_queue_reuses_slots_across_two_commands() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let caps = ControllerCapabilities::from_cap(0x03FF);
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let identify_ptr = identify.as_ptr() as u64;
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+
+        let mut queue =
+            AdminQueue::new(&mut asq, &mut acq, &geometry, &caps).expect("queue binds frames");
+        assert_eq!(queue.next_slot(), 0);
+        assert_eq!(queue.completion_head(), 0);
+
+        // First command: Identify Controller into SQ slot 0 / CQ slot 0.
+        let sqe1 = identify_controller_sqe(1, identify_ptr);
+        c.cid_echo = 1;
+        queue.submit(&mut c, &sqe1, 1, 8).unwrap();
+        let ctl = parse_identify_controller(0x03FF, &identify).unwrap();
+        assert_eq!(ctl.serial_str(), "BASEOFAKE12345678901");
+        assert_eq!(queue.next_slot(), 1);
+        assert_eq!(queue.completion_head(), 1);
+
+        // Second command: Identify Namespace reuses the *next* slots (1/1).
+        c.payload = namespace_fixture(0x0020_0000, 0x0010_0000, 4);
+        c.cid_echo = 2;
+        let sqe2 = identify_namespace_sqe(2, identify_ptr, 1);
+        queue.submit(&mut c, &sqe2, 2, 8).unwrap();
+        let ns = parse_identify_namespace(&identify).unwrap();
+        assert_eq!(ns.nsze, 0x0020_0000);
+        assert_eq!(queue.next_slot(), 2);
+        assert_eq!(queue.completion_head(), 2);
+
+        // The second SQE really landed in slot 1, not slot 0.
+        let cid_at = |slot: usize| {
+            u16::from_le_bytes([
+                asq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET],
+                asq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET + 1],
+            ])
+        };
+        assert_eq!(cid_at(0), 1);
+        assert_eq!(cid_at(1), 2);
+        // Tail advanced 1 -> 2 and the CQ head was acknowledged 1 -> 2.
+        assert_eq!(c.sq_tail_values, std::vec![1, 2]);
+        assert_eq!(c.cq_head_values, std::vec![1, 2]);
+    }
+
+    #[test]
+    fn admin_queue_cq_head_doorbell_scales_with_dstrd() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        // CAP.DSTRD = 2 -> doorbell stride 16 bytes -> CQ0HDBL = 0x1010.
+        let cap = 0x03FF | (2u64 << NVME_CAP_DSTRD_SHIFT);
+        let caps = ControllerCapabilities::from_cap(cap);
+        assert_eq!(caps.admin_cq_head_doorbell(), 0x1010);
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let identify_ptr = identify.as_ptr() as u64;
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.cap = cap;
+
+        let mut queue =
+            AdminQueue::new(&mut asq, &mut acq, &geometry, &caps).expect("queue binds frames");
+        let sqe = identify_controller_sqe(1, identify_ptr);
+        queue.submit(&mut c, &sqe, 1, 8).unwrap();
+        // The head doorbell landed at the *scaled* offset, not SQ0TDBL+4.
+        assert_eq!(c.cq_doorbell_writes, 1);
+        assert_eq!(c.cq_head_values, std::vec![1]);
     }
 
     /// Page-aligned scratch "physical memory" for the identity backend tests.
