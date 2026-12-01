@@ -9600,6 +9600,9 @@ mod tests {
         let disable = SRC
             .find(concat!("disable_", "controller(&mut mmio"))
             .expect("the live path must disable the controller before returning");
+        let err_unwrap = SRC
+            .find(concat!("identified", ".map_err"))
+            .expect("the live path must propagate the Identify result through map_err");
         let ok = SRC
             .find(concat!("Ok(", "LiveNvme {"))
             .expect("live_nvme_enable must return the witness struct");
@@ -9610,6 +9613,15 @@ mod tests {
         assert!(
             bring_up < disable,
             "the controller must be disabled after the admin bring-up"
+        );
+        // REVIEW #1175: pin the Identify-ERROR path, not just the success return.
+        // If a refactor moves `disable_controller` below the `identified.map_err`
+        // unwrap, the error path would return with the controller still enabled
+        // over dead stack ASQ/ACQ frames (the #93 bug) while `Ok(LiveNvme {` stays
+        // after the disable, so the success-path assert alone would stay green.
+        assert!(
+            disable < err_unwrap,
+            "the controller must be disabled before the Identify-error path returns"
         );
         assert!(
             disable < ok,

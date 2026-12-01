@@ -9334,3 +9334,24 @@ Format per entry (per `implementation-guide.md` §31):
   PowerShell AST = 0 errors. No Rust changed, so no cargo rebuild/QEMU rerun.
 - **Final:** the boot gate list and its failure summary are one derived list;
   #91 closed.
+
+## S13 #93 follow-up: pin the Identify-ERROR path, not just the success return (REVIEW #1175) (2026-12-01)
+
+- **Decision:** extend the `live_nvme_enable_disables_controller_after_admin_identify`
+  source-scan test with `err_unwrap = SRC.find("identified.map_err")` and assert
+  `disable < err_unwrap`, in addition to the existing `disable < Ok(LiveNvme {`
+  check.
+- **Why:** fc14b96's test only pinned the success path. If a refactor moved
+  `disable_controller` below the `identified.map_err(...)?` unwrap (main.rs:5782),
+  the Identify-error path would return `Err` with the controller still enabled
+  over dead stack ASQ/ACQ frames (the exact #93 bug), while `Ok(LiveNvme {` stayed
+  after the disable, so the success-path assert alone stayed green.
+- **Verification:** mutation-tested — moving `disable_controller` below the
+  `identified.map_err` unwrap makes the new assert fail with "the controller must
+  be disabled before the Identify-error path returns"; reverted. Boot-uefi host
+  77/77 PASS, `cargo fmt --check` clean. Test-only change (`#[cfg(test)]`), guest
+  binary unchanged, no QEMU re-run.
+- **Nit acknowledged:** `Ok(LiveNvme {` occurs 3x (live 5784, fixture 9487, test
+  comment 9589); `.find` returns the live one first, so ordering is correct today.
+- **Final:** both the success and Identify-error disable paths are pinned; #93's
+  remaining test-strength gap closed.
