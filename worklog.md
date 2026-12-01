@@ -9382,6 +9382,6 @@ Format per entry (per `implementation-guide.md` §31):
   --lib --all-targets -D warnings` and `fmt --check` clean. Host-only unit
   tests; guest binary and QEMU path unchanged this slice.
 - **Final:** a timed-out/mismatched admin command now fails closed with
-  `QueuePoisoned` instead of silently corrupting the reusable queue; unfoldowed
+  `QueuePoisoned` instead of silently corrupting the reusable queue; unaddressed
   nit (truncated in #1180: `identify_namespace_sqe` accepts …) to re-request.
 
