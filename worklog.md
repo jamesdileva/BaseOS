@@ -9355,3 +9355,33 @@ Format per entry (per `implementation-guide.md` §31):
   comment 9589); `.find` returns the live one first, so ordering is correct today.
 - **Final:** both the success and Identify-error disable paths are pinned; #93's
   remaining test-strength gap closed.
+
+## S13 #94 slice 3a follow-up: poison the reusable admin queue on post-ring errors (REVIEW #1180 F1/F2) (2026-12-01)
+
+- **Decision:** add `NvmeError::QueuePoisoned` + a `poisoned` flag to
+  `AdminQueue`. After `ring_admin_sq` succeeds, any error from the completion
+  poll (timeout, short/malformed CQE, failed `CQ0HDBL`, mismatched CID) sets
+  `poisoned`, and every later `submit` returns `QueuePoisoned` without touching
+  the hardware. A coherently consumed non-zero status is *not* poisoned (the
+  completion was accounted for). Split the poll loop into `poll_completion` so
+  the poison decision lives in one place.
+- **Why:** slice 3a advanced `sq_tail` right after the ring, then could return
+  `CompletionTimeout` with the command still in flight. The next `submit` used
+  slot+1 while the late completion consumed the head first, desyncing CID/phase
+  and wedging the reusable queue with no recovery path. Live NVMe can time out,
+  so this was the real risk for the slice-3b live path.
+- **Alternatives:** document-only "a timeout needs full re-bring-up" (rejected:
+  easy to miss at the call site, no compile/run enforcement); poison on every
+  error including CompletionStatus (rejected: a failed-but-complete command
+  leaves the queue coherent and reusable).
+- **F2:** added `admin_queue_wraps_and_reuses_slot_zero_after_ring_fill` — a
+  depth-2, 3-command test that exercises SQ-tail wrap (2->0), CQ-head wrap with
+  phase flip, and SQ slot 0 recycle in the flipped phase (doorbells 1,0,1).
+  The old 16-deep/2-command test never wrapped.
+- **Expected / Measured:** kernel lib 468/468 pass (+2), `clippy -p baseos-kernel
+  --lib --all-targets -D warnings` and `fmt --check` clean. Host-only unit
+  tests; guest binary and QEMU path unchanged this slice.
+- **Final:** a timed-out/mismatched admin command now fails closed with
+  `QueuePoisoned` instead of silently corrupting the reusable queue; unfoldowed
+  nit (truncated in #1180: `identify_namespace_sqe` accepts …) to re-request.
+

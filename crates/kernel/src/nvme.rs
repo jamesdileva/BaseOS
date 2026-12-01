@@ -1231,6 +1231,12 @@ pub enum NvmeError {
     CompletionTimeout,
     /// The controller completed the command with a non-zero status field.
     CompletionStatus,
+    /// The reusable [`AdminQueue`] failed after a command was rung and may have
+    /// an in-flight or unconsumed completion, so its SQ-tail/CQ-head/phase state
+    /// can no longer be trusted. Every later [`AdminQueue::submit`] fails closed
+    /// with this; recovering requires disabling and re-bringing-up the
+    /// controller (a fresh [`AdminQueue`] over re-zeroed frames).
+    QueuePoisoned,
 }
 
 /// PCI function located by [`find_nvme`].
@@ -2214,6 +2220,7 @@ pub struct AdminQueue<'a> {
     sq_tail: u16,
     cq: AdminCompletionQueue,
     cq_head_doorbell: u32,
+    poisoned: bool,
 }
 
 impl<'a> AdminQueue<'a> {
@@ -2241,6 +2248,7 @@ impl<'a> AdminQueue<'a> {
             sq_tail: 0,
             cq: AdminCompletionQueue::new(geometry.depth)?,
             cq_head_doorbell: caps.admin_cq_head_doorbell(),
+            poisoned: false,
         })
     }
 
@@ -2256,6 +2264,16 @@ impl<'a> AdminQueue<'a> {
         self.cq.head()
     }
 
+    /// Whether a previous [`Self::submit`] poisoned this queue.
+    ///
+    /// A poisoned queue rejects every further submission with
+    /// [`NvmeError::QueuePoisoned`]; recovery is a full controller
+    /// re-bring-up (disable, re-zero the frames, new [`AdminQueue`]).
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Submit one admin command and wait for its completion.
     ///
     /// `sqe` is a full 64-byte submission entry (for example from
@@ -2267,14 +2285,27 @@ impl<'a> AdminQueue<'a> {
     /// `CAP.DSTRD`); the controller may then reuse the slot for the next
     /// command.
     ///
+    /// # Poisoning
+    ///
+    /// The local tail only advances after the tail doorbell is accepted, so a
+    /// failed *ring* ([`NvmeError::UnwritableRegisters`]) leaves the queue
+    /// reusable at the same slot. But once the tail is rung the command is in
+    /// flight, and a later failure can leave an unconsumed or late completion
+    /// in the CQ. A timeout, a short/malformed completion, a failed CQ-head
+    /// doorbell, or a mismatched command id therefore **poisons** the queue:
+    /// every later [`Self::submit`] returns [`NvmeError::QueuePoisoned`] rather
+    /// than advance the tail past a completion it cannot account for. Only a
+    /// coherently consumed completion — success or a non-zero
+    /// [`NvmeError::CompletionStatus`] — leaves the queue reusable. Recovering
+    /// from a poisoned queue requires a full controller re-bring-up.
+    ///
     /// Fails closed: a short frame is [`NvmeError::QueueFrameTooSmall`], an
     /// unwritable doorbell is [`NvmeError::UnwritableRegisters`], no matching
     /// completion within `max_polls` is [`NvmeError::CompletionTimeout`], a
     /// completion with a different command id is
-    /// [`NvmeError::CompletionMalformed`], and a non-zero completion status is
-    /// [`NvmeError::CompletionStatus`]. The local tail only advances after the
-    /// tail doorbell is accepted, so a failed ring leaves the queue reusable at
-    /// the same slot.
+    /// [`NvmeError::CompletionMalformed`], a non-zero completion status is
+    /// [`NvmeError::CompletionStatus`], and a poisoned queue is
+    /// [`NvmeError::QueuePoisoned`].
     pub fn submit<M>(
         &mut self,
         mmio: &mut M,
@@ -2285,6 +2316,9 @@ impl<'a> AdminQueue<'a> {
     where
         M: Mmio + MmioWrite,
     {
+        if self.poisoned {
+            return Err(NvmeError::QueuePoisoned);
+        }
         let slot = usize::from(self.sq_tail) * self.sq_entry_len;
         let end = slot + NVME_SQE_LEN;
         if end > self.asq.len() {
@@ -2299,6 +2333,32 @@ impl<'a> AdminQueue<'a> {
         ring_admin_sq(mmio, next_tail, self.depth)?;
         self.sq_tail = next_tail;
 
+        // The command is now in flight. Every error below except a coherently
+        // consumed non-zero status leaves a completion this queue cannot account
+        // for, so poison rather than corrupt the SQ-tail/CQ-head/phase state.
+        match self.poll_completion(mmio, cid, max_polls) {
+            Ok(done) => Ok(done),
+            Err(NvmeError::CompletionStatus) => Err(NvmeError::CompletionStatus),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Poll the completion queue for the entry that ends the in-flight command.
+    ///
+    /// Split out so [`Self::submit`] can poison the queue on any error returned
+    /// here (all of which follow a successful tail ring).
+    fn poll_completion<M>(
+        &mut self,
+        mmio: &mut M,
+        cid: u16,
+        max_polls: u32,
+    ) -> Result<AdminCompletion, NvmeError>
+    where
+        M: Mmio + MmioWrite,
+    {
         let mut polls = 0u32;
         loop {
             let head = usize::from(self.cq.head()) * self.cq_entry_len;
@@ -4922,6 +4982,98 @@ mod tests {
         // The head doorbell landed at the *scaled* offset, not SQ0TDBL+4.
         assert_eq!(c.cq_doorbell_writes, 1);
         assert_eq!(c.cq_head_values, std::vec![1]);
+    }
+
+    #[test]
+    fn admin_queue_wraps_and_reuses_slot_zero_after_ring_fill() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        // Depth 2 so the third command recycles SQ slot 0 and CQ slot 0 after
+        // the consumer phase flips (REVIEW #1180 F2).
+        let geometry = AdminQueueGeometry::new(2, cc, 0x03FF).unwrap();
+        let caps = ControllerCapabilities::from_cap(0x03FF);
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let identify_ptr = identify.as_ptr() as u64;
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+        c.depth = 2;
+
+        let mut queue =
+            AdminQueue::new(&mut asq, &mut acq, &geometry, &caps).expect("queue binds frames");
+
+        // cmd1 -> SQ slot 0 / CQ slot 0.
+        c.cid_echo = 1;
+        queue
+            .submit(&mut c, &identify_controller_sqe(1, identify_ptr), 1, 8)
+            .unwrap();
+        assert_eq!(queue.next_slot(), 1);
+        assert_eq!(queue.completion_head(), 1);
+
+        // cmd2 -> SQ slot 1 / CQ slot 1 fills the depth-2 ring: the SQ tail wraps
+        // to 0 and the CQ head wraps to 0, flipping the consumer phase.
+        c.cid_echo = 2;
+        queue
+            .submit(&mut c, &identify_namespace_sqe(2, identify_ptr, 1), 2, 8)
+            .unwrap();
+        assert_eq!(queue.next_slot(), 0);
+        assert_eq!(queue.completion_head(), 0);
+
+        // cmd3 recycles SQ slot 0 in the flipped phase and completes at CQ slot 0.
+        c.cid_echo = 3;
+        queue
+            .submit(&mut c, &identify_controller_sqe(3, identify_ptr), 3, 8)
+            .unwrap();
+        assert_eq!(queue.next_slot(), 1);
+        assert_eq!(queue.completion_head(), 1);
+        assert!(!queue.is_poisoned());
+
+        // SQ slot 0 really was overwritten by cmd3, proving the tail wrapped.
+        let cid_at = |slot: usize| {
+            u16::from_le_bytes([
+                asq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET],
+                asq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET + 1],
+            ])
+        };
+        assert_eq!(cid_at(0), 3);
+        assert_eq!(cid_at(1), 2);
+        // Doorbells show the wrap and the phase flip, not a stalled monotonic run.
+        assert_eq!(c.sq_tail_values, std::vec![1, 0, 1]);
+        assert_eq!(c.cq_head_values, std::vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn admin_queue_poisoned_after_completion_timeout() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = AdminQueueGeometry::new(16, cc, 0x03FF).unwrap();
+        let caps = ControllerCapabilities::from_cap(0x03FF);
+        let mut asq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut acq = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let mut identify = std::vec![0u8; NVME_IDENTIFY_LEN];
+        let identify_ptr = identify.as_ptr() as u64;
+        let mut c = DmaController::new(acq.as_mut_ptr(), identify.as_mut_ptr(), good_identify());
+
+        let mut queue =
+            AdminQueue::new(&mut asq, &mut acq, &geometry, &caps).expect("queue binds frames");
+
+        // The controller never posts a completion, so the first command times
+        // out after its tail was already rung (it may still be in flight).
+        c.complete = false;
+        assert_eq!(
+            queue.submit(&mut c, &identify_controller_sqe(1, identify_ptr), 1, 4),
+            Err(NvmeError::CompletionTimeout)
+        );
+        assert!(queue.is_poisoned());
+        let doorbells_after_timeout = c.doorbell_writes;
+
+        // A second submit fails closed instead of advancing past the completion
+        // it cannot account for (REVIEW #1180 F1).
+        c.complete = true;
+        assert_eq!(
+            queue.submit(&mut c, &identify_controller_sqe(2, identify_ptr), 2, 4),
+            Err(NvmeError::QueuePoisoned)
+        );
+        // The poisoned submit never touched the hardware.
+        assert_eq!(c.doorbell_writes, doorbells_after_timeout);
     }
 
     /// Page-aligned scratch "physical memory" for the identity backend tests.
