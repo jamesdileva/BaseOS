@@ -8360,7 +8360,7 @@ Format per entry (per `implementation-guide.md` §31):
   `Hardware`.
 - **Why:** REVIEW #1092 residual: a free `NvmeSource` argument was decoupled
   from the data, so a future dev could feed the fake ECAM/register/identify
-  shims, pass `Hardware`, and just bump the gate pin � reproducing the exact
+  shims, pass `Hardware`, and just bump the gate pin — reproducing the exact
   "green gate proves nothing" failure #76 is about. Binding the token to the
   provider type means an accidental flip is now a change to a shim's
   `SOURCE` (reviewable), not a one-word call-site edit. Mixing a real ECAM
@@ -9404,7 +9404,7 @@ Format per entry (per `implementation-guide.md` §31):
   twice (rejected: rewrites slot 0 and does not prove the reusable queue);
   overload the Identify Controller frame for the namespace (rejected: the second
   DMA would clobber the first parsed payload); send raw `u32` NSID (rejected:
-  #1182 � 0/broadcast are representable and only fail after a roundtrip).
+  #1182 — 0/broadcast are representable and only fail after a roundtrip).
 - **Fail-closed (REVIEW #1182 carry-overs):** the two submits + both parses are
   chained with `and_then`, so the first error stops the namespace Identify
   instead of ringing a poisoned queue (a). The `AdminQueue` borrows the ASQ/ACQ
