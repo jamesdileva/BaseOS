@@ -496,9 +496,11 @@ if ($serialText -and $serialText.Contains($marker)) {
   # `vid=0x1b36 ssvid=0x1af4` and `sn=baseos` come from the DMA'd Identify
   # Controller payload (so a fixture cannot satisfy it), and `nsze`/`ncap` come
   # from the second Identify Namespace command on the same reusable queue
-  # (S13 #94 slice 3b), so a single-command engine cannot satisfy them either.
-  # `(\s|$)` terminates the line.
-  $nvmeHwPat = "NVME-HW ok=1 stage=identify bdf=\d+ bar0=0x[0-9a-f]+ probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=\d+ mdts=\d+ nsze=\d+ ncap=\d+ sn=baseos(\s|$)"
+  # (S13 #94 slice 3b). They are pinned to the exact geometry of the fixed
+  # 1 MiB / 512 B backing file (NSZE = NCAP = 2048): a single command, a
+  # never-filled (all-zero) frame, or a fixture cannot satisfy them
+  # (REVIEW #1184 F1). `(\s|$)` terminates the line.
+  $nvmeHwPat = "NVME-HW ok=1 stage=identify bdf=\d+ bar0=0x[0-9a-f]+ probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=\d+ mdts=\d+ nsze=2048 ncap=2048 sn=baseos(\s|$)"
   $syscallSendPat = "SYSCALL ok=1 n=3[ \t]ret=5(\s|$)"
   $syscallRecvPat = "SYSCALL ok=1 n=4[ \t]ret=5(\s|$)"
   # S09 slice2l (REVIEW #648 risk 1 load-bearing gate gap: TR liveness was

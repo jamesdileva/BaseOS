@@ -9404,7 +9404,7 @@ Format per entry (per `implementation-guide.md` §31):
   twice (rejected: rewrites slot 0 and does not prove the reusable queue);
   overload the Identify Controller frame for the namespace (rejected: the second
   DMA would clobber the first parsed payload); send raw `u32` NSID (rejected:
-  #1182 � 0/broadcast are representable and only fail after a roundtrip).
+  #1182 � 0/broadcast are representable and only fail after a roundtrip).
 - **Fail-closed (REVIEW #1182 carry-overs):** the two submits + both parses are
   chained with `and_then`, so the first error stops the namespace Identify
   instead of ringing a poisoned queue (a). The `AdminQueue` borrows the ASQ/ACQ
@@ -9413,10 +9413,13 @@ Format per entry (per `implementation-guide.md` §31):
   (b + #1175). A new `queue-poisoned` reason token is emitted for
   `NvmeError::QueuePoisoned`.
 - **Witness/gate:** `live_nvme_line` now appends ` nsze=<dec> ncap=<dec>` before
-  `sn`; `tools/qemu/boot-uefi.ps1` gates them (`nsze=\d+ ncap=\d+`) and attaches
+  `sn`; `tools/qemu/boot-uefi.ps1` gates them at the exact backing geometry
+  (`nsze=2048 ncap=2048`, REVIEW #1184 F1) and attaches
   a fixed 1 MiB raw namespace (`-drive if=none + -device nvme,drive=`) so NSID 1
   really exists. `test-boot-uefi-gates.ps1` gained `NH-nonsze`/`NH-noncap`/
-  `NH-split-ns` negatives and requires the new pins. The `#93` source-scan test
+  `NH-split-ns` negatives plus `NH-nsze0`/`NH-ncap0`/`NH-nsze-wrong` (REVIEW
+  #1184 F1: a zeroed/unfilled frame or wrong geometry must fail) and requires
+  the pinned `nsze=2048 ncap=2048`. The `#93` source-scan test
   now pins `bring_up < AdminQueue::new < controller CID 1 < namespace CID 2 <
   disable < outcome.map_err < Ok(LiveNvme {`.
 - **Expected / Measured:** kernel lib 469/469 (new `namespace_id_rejects_zero_and_broadcast`),

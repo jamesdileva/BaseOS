@@ -329,11 +329,12 @@ if ((-not $nv.Contains('src=fixture')) -or (-not $nv.Contains('bdf=24[ \t]vs=0x1
 # S13 #87 (REVIEW #1160 F1/F3, #1164): with `-device nvme,serial=baseos` the
 # live boot must reach admin Identify and gate on its fully-parsed witness.
 # The pattern must pin the completed stage, the masked host-bridge vendor
-# (`probe=0x8086`), the Identify payload fields (vid/ssvid/sn) and terminate
+# (`probe=0x8086`), the Identify payload fields (vid/ssvid/sn), the exact
+# namespace geometry (`nsze=2048 ncap=2048`, REVIEW #1184 F1) and terminate
 # with `(\s|$)` so a raw `0x29c08086` vendor|device dword (REVIEW #1159 F1), a
-# bare ok=1, or a fixture relabel fails.
-if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('probe=0x8086')) -or (-not $nh.Contains('vid=0x1b36')) -or (-not $nh.Contains('nsze=\d+')) -or (-not $nh.Contains('ncap=\d+')) -or (-not $nh.Contains('sn=baseos(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=1/stage=identify/vid/nsze/ncap/sn tightening: $nh)"
+# bare ok=1, an all-zero namespace frame, or a fixture relabel fails.
+if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('probe=0x8086')) -or (-not $nh.Contains('vid=0x1b36')) -or (-not $nh.Contains('nsze=2048 ncap=2048')) -or (-not $nh.Contains('sn=baseos(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=1/stage=identify/vid/nsze=2048/ncap=2048/sn tightening: $nh)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -559,6 +560,9 @@ $cases = @(
   @("NH-good", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 nsze=2048 ncap=2048 sn=baseos`n", $true, "live identify witness passes"),
   @("NH-nonsze", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 ncap=2048 sn=baseos`n", $false, "missing namespace NSZE fails"),
   @("NH-noncap", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 nsze=2048 sn=baseos`n", $false, "missing namespace NCAP fails"),
+  @("NH-nsze0", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 nsze=0 ncap=2048 sn=baseos`n", $false, "zero NSZE (unfilled frame) fails"),
+  @("NH-ncap0", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 nsze=2048 ncap=0 sn=baseos`n", $false, "zero NCAP (unfilled frame) fails"),
+  @("NH-nsze-wrong", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 nsze=1024 ncap=2048 sn=baseos`n", $false, "wrong NSZE geometry fails"),
   @("NH-split-ns", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5`n nsze=2048 ncap=2048 sn=baseos`n", $false, "newline-split namespace fields fail"),
   @("NH-ok0", $nh, "NVME-HW ok=0 reason=no-controller probe=0x8086`n", $false, "ok=0 fails fail-closed"),
   @("NH-stage-bar0", $nh, "NVME-HW ok=1 stage=bar0 bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "unfinished bar0 stage fails"),
