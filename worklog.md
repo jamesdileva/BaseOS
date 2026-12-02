@@ -9459,3 +9459,26 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #76 is done; S13 slice2 chain (ECAM window + controller enable +
   admin Identify) is complete. Next S13 work is queue/command expansion and
   the throughput/IOPS verification from the roadmap.
+
+## S13 slice4: Create I/O queue command encoding (2026-12-01)
+
+- **Decision:** start S13 queue/command expansion with the two admin commands
+  that create I/O queues: Create I/O Submission Queue (`0x01`) and Create I/O
+  Completion Queue (`0x05`), as pure, host-verifiable SQE encoders.
+- **Why:** the driver can bring up the admin queue and identify the controller
+  and namespace, but has no way to stand up an I/O queue, so no Read/Write is
+  possible. The encoders are the smallest end-to-end slice toward real I/O and
+  are testable without hardware; Read/Write + doorbells come next.
+- **What landed:** `IoQueueId` (rejects admin QID `0` and reserved `0xFFFF`, like
+  `NamespaceId`), `create_io_cq_sqe`, `create_io_sq_sqe`, and CDW11 flag
+  constants (`PC` bit 0, `IEN` bit 1, `IV` bits 31:16 for CQ; `QPRIO` bits 2:1,
+  `CQID` bits 31:16 for SQ). `PC` is always set because queue frames are whole
+  contiguous identity-mapped pages.
+- **Alternatives:** add Read/Write opcodes first (rejected: a command with no
+  I/O queue to submit it to); encode queues inline at the call site (rejected:
+  no host proof of the wire layout).
+- **Expected / Measured:** `cargo test -p baseos-kernel --lib nvme` 130/130 pass
+  (+3: ID validation, CQ layout, SQ layout incl. qprio masking), `fmt --check`
+  and `clippy` clean.
+- **Final:** I/O queue creation can now be encoded and asserted on the wire;
+  next slice is the Create-I/O-queue bring-up over `AdminQueue` + a live Read.

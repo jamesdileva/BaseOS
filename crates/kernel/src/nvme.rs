@@ -244,6 +244,10 @@ pub const NVME_CQE_STATUS_MASK: u16 = 0x7FFF;
 
 /// Admin command opcode: Identify.
 pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
+/// Admin command opcode: Create I/O Submission Queue.
+pub const NVME_ADMIN_OPC_CREATE_IO_SQ: u8 = 0x01;
+/// Admin command opcode: Create I/O Completion Queue.
+pub const NVME_ADMIN_OPC_CREATE_IO_CQ: u8 = 0x05;
 /// Identify CNS value: Identify Controller (the admin identify this slice runs).
 pub const NVME_ADMIN_IDENTIFY_CNS_CONTROLLER: u8 = 0x01;
 /// Identify CNS value: Identify Namespace (CNS=0, S13 slice 3).
@@ -258,6 +262,24 @@ pub const NVME_SQE_NSID_OFFSET: usize = 4;
 pub const NVME_SQE_PRP1_OFFSET: usize = 24;
 /// SQE CDW10 (bytes 40..44); Identify carries CNS in its low byte.
 pub const NVME_SQE_CDW10_OFFSET: usize = 40;
+/// SQE CDW11 (bytes 44..48); Create I/O queue commands carry flags/peer id here.
+pub const NVME_SQE_CDW11_OFFSET: usize = 44;
+
+/// Create I/O CQ/SQ CDW11 bit 0: the queue memory is physically contiguous.
+///
+/// This driver allocates queue frames from the identity-mapped arena as whole
+/// pages, so the two encoders here always set `PC`.
+pub const NVME_CREATE_QUEUE_PC: u32 = 1 << 0;
+/// Create I/O CQ CDW11 bit 1: enable interrupts for the completion queue.
+pub const NVME_CREATE_CQ_IEN: u32 = 1 << 1;
+/// Create I/O CQ CDW11 bits 31:16: interrupt vector.
+pub const NVME_CREATE_CQ_IV_SHIFT: u32 = 16;
+/// Create I/O SQ CDW11 bits 2:1: queue priority (two bits).
+pub const NVME_CREATE_SQ_QPRIO_SHIFT: u32 = 1;
+/// Create I/O SQ CDW11 bits 2:1 mask.
+pub const NVME_CREATE_SQ_QPRIO_MASK: u32 = 0x3 << NVME_CREATE_SQ_QPRIO_SHIFT;
+/// Create I/O SQ CDW11 bits 31:16: associated completion queue id.
+pub const NVME_CREATE_SQ_CQID_SHIFT: u32 = 16;
 
 /// Size of the full Identify Controller data structure (one 4 KiB page).
 ///
@@ -1656,6 +1678,102 @@ pub fn identify_namespace_sqe(cid: u16, prp1: u64, nsid: NamespaceId) -> [u8; NV
     sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.get().to_le_bytes());
     sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
     sqe[NVME_SQE_CDW10_OFFSET] = NVME_ADMIN_IDENTIFY_CNS_NAMESPACE;
+    sqe
+}
+
+/// An I/O queue identifier valid for a Create I/O SQ/CQ command.
+///
+/// QID `0` names the admin queues, which already exist and cannot be created
+/// again, and QID `0xFFFF` is reserved, so [`Self::new`] rejects both. Carrying
+/// the validated value stops the two encoders below from emitting a
+/// spec-invalid queue-creation command for a queue that only fails later as a
+/// `CompletionStatus` after a roundtrip (the same defence as [`NamespaceId`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IoQueueId(u16);
+
+impl IoQueueId {
+    /// QID `1`, the first I/O queue a freshly enabled controller can create.
+    pub const FIRST: Self = Self(1);
+
+    /// Reserved QID value (`0xFFFF`): "no queue" for several commands, never a
+    /// valid Create I/O SQ/CQ target.
+    pub const RESERVED: u16 = 0xFFFF;
+
+    /// Validate `qid`, rejecting the admin QID `0` and [`Self::RESERVED`].
+    #[must_use]
+    pub const fn new(qid: u16) -> Option<Self> {
+        if qid == 0 || qid == Self::RESERVED {
+            None
+        } else {
+            Some(Self(qid))
+        }
+    }
+
+    /// The validated raw QID value.
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// Build a 64-byte Create I/O Completion Queue command SQE.
+///
+/// `qsize_zero_based` is the `QSIZE` field as the spec defines it (queue depth
+/// minus one), `prp1` is the physical address of the contiguous completion
+/// queue frame, `iv` selects the interrupt vector, and `ien` sets interrupt
+/// enable. `CDW10` carries `QID` (bits 31:16) and `QSIZE` (bits 15:0); `CDW11`
+/// carries `IV` (bits 31:16), `IEN` (bit 1) and the always-set `PC` (bit 0).
+/// Reserved bytes stay zero so the SQE is a well-formed admin command.
+#[must_use]
+pub fn create_io_cq_sqe(
+    cid: u16,
+    prp1: u64,
+    qid: IoQueueId,
+    qsize_zero_based: u16,
+    iv: u16,
+    ien: bool,
+) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_CREATE_IO_CQ;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(qsize_zero_based);
+    sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&cdw10.to_le_bytes());
+    let mut cdw11 = NVME_CREATE_QUEUE_PC | (u32::from(iv) << NVME_CREATE_CQ_IV_SHIFT);
+    if ien {
+        cdw11 |= NVME_CREATE_CQ_IEN;
+    }
+    sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4].copy_from_slice(&cdw11.to_le_bytes());
+    sqe
+}
+
+/// Build a 64-byte Create I/O Submission Queue command SQE.
+///
+/// `qsize_zero_based` is the `QSIZE` field (depth minus one), `prp1` is the
+/// physical address of the contiguous submission queue frame, `cqid` is the
+/// completion queue this SQ completes into, and `qprio` is the 2-bit priority
+/// (urgent/high/medium/low). `CDW10` carries `QID` (bits 31:16) and `QSIZE`
+/// (bits 15:0); `CDW11` carries `CQID` (bits 31:16), `QPRIO` (bits 2:1, masked
+/// to two bits) and the always-set `PC` (bit 0). Reserved bytes stay zero.
+#[must_use]
+pub fn create_io_sq_sqe(
+    cid: u16,
+    prp1: u64,
+    qid: IoQueueId,
+    qsize_zero_based: u16,
+    cqid: IoQueueId,
+    qprio: u8,
+) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_CREATE_IO_SQ;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(qsize_zero_based);
+    sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&cdw10.to_le_bytes());
+    let cdw11 = NVME_CREATE_QUEUE_PC
+        | ((u32::from(qprio) << NVME_CREATE_SQ_QPRIO_SHIFT) & NVME_CREATE_SQ_QPRIO_MASK)
+        | (u32::from(cqid.get()) << NVME_CREATE_SQ_CQID_SHIFT);
+    sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4].copy_from_slice(&cdw11.to_le_bytes());
     sqe
 }
 
@@ -3928,6 +4046,111 @@ mod tests {
             .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 24..=31 | 40))
             .count();
         assert_eq!(reserved, 0);
+    }
+
+    #[test]
+    fn io_queue_id_rejects_admin_and_reserved_values() {
+        assert_eq!(IoQueueId::new(0), None);
+        assert_eq!(IoQueueId::new(IoQueueId::RESERVED), None);
+        assert_eq!(IoQueueId::new(1).map(IoQueueId::get), Some(1));
+        assert_eq!(IoQueueId::new(0xFFFE).map(IoQueueId::get), Some(0xFFFE));
+    }
+
+    #[test]
+    fn create_io_cq_sqe_encodes_qid_qsize_iv_ien_and_pc() {
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        let sqe = create_io_cq_sqe(0x0021, 0x0000_0000_1234_5000, qid, 63, 0x0007, true);
+        assert_eq!(sqe.len(), NVME_SQE_LEN);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_CQ);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x0021
+        );
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0x0000_0000_1234_5000);
+        let cdw10 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw10, (1 << 16) | 63);
+        let cdw11 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            cdw11,
+            NVME_CREATE_QUEUE_PC | (0x0007 << NVME_CREATE_CQ_IV_SHIFT) | NVME_CREATE_CQ_IEN
+        );
+        let reserved: usize = sqe
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 24..=31 | 40..=47))
+            .count();
+        assert_eq!(reserved, 0);
+
+        let no_int = create_io_cq_sqe(0, 0, qid, 0, 0, false);
+        assert_eq!(
+            u32::from_le_bytes(
+                no_int[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVME_CREATE_QUEUE_PC
+        );
+    }
+
+    #[test]
+    fn create_io_sq_sqe_encodes_qid_qsize_cqid_qprio_and_pc() {
+        let qid = IoQueueId::new(2).expect("qid 2 valid");
+        let cqid = IoQueueId::new(1).expect("cqid 1 valid");
+        let sqe = create_io_sq_sqe(0x0031, 0x0000_0000_ABCD_E000, qid, 127, cqid, 0x3);
+        assert_eq!(sqe.len(), NVME_SQE_LEN);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_SQ);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x0031
+        );
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0x0000_0000_ABCD_E000);
+        let cdw10 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw10, (2 << 16) | 127);
+        let cdw11 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            cdw11,
+            NVME_CREATE_QUEUE_PC
+                | (0x3 << NVME_CREATE_SQ_QPRIO_SHIFT)
+                | (1 << NVME_CREATE_SQ_CQID_SHIFT)
+        );
+        let reserved: usize = sqe
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 24..=31 | 40..=47))
+            .count();
+        assert_eq!(reserved, 0);
+
+        let clamped = create_io_sq_sqe(0, 0, qid, 0, cqid, 0xFF);
+        let cdw11 = u32::from_le_bytes(
+            clamped[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            cdw11 & NVME_CREATE_SQ_QPRIO_MASK,
+            NVME_CREATE_SQ_QPRIO_MASK,
+            "qprio is masked to two bits"
+        );
     }
 
     struct QueueController {
