@@ -9385,3 +9385,49 @@ Format per entry (per `implementation-guide.md` §31):
   `QueuePoisoned` instead of silently corrupting the reusable queue; unaddressed
   nit (truncated in #1180: `identify_namespace_sqe` accepts …) to re-request.
 
+
+## S13 #94 slice 3b: wire the live path onto the reusable admin queue + Identify Namespace (2026-12-01)
+
+- **Decision:** make the live `live_nvme_enable` use one persisted `AdminQueue`
+  for two commands: Identify Controller (CID 1) into `identify_phys`, then
+  Identify Namespace (CID 2, NSID 1) into a **separate** 4 KiB frame
+  `namespace_phys`. Emit `nsze`/`ncap` from the parsed Namespace payload on the
+  `NVME-HW ok=1 stage=identify` line. Also close the #1182 nit by adding a
+  `NamespaceId` newtype (`new` rejects `0` and `0xFFFF_FFFF`) so
+  `identify_namespace_sqe` cannot emit a spec-invalid namespace.
+- **Why:** slice 3a could only prove one command; a real driver reuses the queue.
+  A second command exercises the persisted SQ-tail/CQ-head/phase state and the
+  `CAP.DSTRD`-scaled `CQ0HDBL` end-to-end on hardware. The namespace is the first
+  non-Identify-Controller data the driver reads, so `nsze`/`ncap` are a genuine
+  device witness, not a relabelled fixture.
+- **Alternatives:** keep the single-shot `admin_identify_controller` and call it
+  twice (rejected: rewrites slot 0 and does not prove the reusable queue);
+  overload the Identify Controller frame for the namespace (rejected: the second
+  DMA would clobber the first parsed payload); send raw `u32` NSID (rejected:
+  #1182 � 0/broadcast are representable and only fail after a roundtrip).
+- **Fail-closed (REVIEW #1182 carry-overs):** the two submits + both parses are
+  chained with `and_then`, so the first error stops the namespace Identify
+  instead of ringing a poisoned queue (a). The `AdminQueue` borrows the ASQ/ACQ
+  frames until the disable; `disable_controller` runs **before** the combined
+  result is unwrapped, so every success and error path tears the controller down
+  (b + #1175). A new `queue-poisoned` reason token is emitted for
+  `NvmeError::QueuePoisoned`.
+- **Witness/gate:** `live_nvme_line` now appends ` nsze=<dec> ncap=<dec>` before
+  `sn`; `tools/qemu/boot-uefi.ps1` gates them (`nsze=\d+ ncap=\d+`) and attaches
+  a fixed 1 MiB raw namespace (`-drive if=none + -device nvme,drive=`) so NSID 1
+  really exists. `test-boot-uefi-gates.ps1` gained `NH-nonsze`/`NH-noncap`/
+  `NH-split-ns` negatives and requires the new pins. The `#93` source-scan test
+  now pins `bring_up < AdminQueue::new < controller CID 1 < namespace CID 2 <
+  disable < outcome.map_err < Ok(LiveNvme {`.
+- **Expected / Measured:** kernel lib 469/469 (new `namespace_id_rejects_zero_and_broadcast`),
+  boot-uefi host 77/77, gate test 229/229, `clippy` (kernel lib/all-targets and
+  boot-uefi uefi target + tests) and `fmt --check` clean. QEMU q35
+  `-device nvme,serial=baseos,drive=nvmedisk` -> `UEFI BOOT PASS`; live line:
+  `NVME-HW ok=1 stage=identify bdf=24 bar0=0xc000000000 probe=0x8086 vid=0x1b36
+  ssvid=0x1af4 mqes=2047 mdts=7 nsze=2048 ncap=2048 sn=baseos` (bdf moved 32->24
+  because the extra block backend attaches before the controller; the gate pins
+  `bdf=\d+`, and NSZE=NCAP=2048 = 1 MiB / 512 B).
+- **Final:** the live driver now runs two commands over one reusable queue, reads
+  real namespace geometry, and never leaves an enabled controller behind a
+  poisoned queue. #94 still needs the `NamespaceId`-typed call sites reviewed and
+  the board closed once agent-b re-checks.

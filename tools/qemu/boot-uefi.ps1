@@ -100,6 +100,17 @@ if (Test-Path -LiteralPath $varsFd) { Remove-Item -LiteralPath $varsFd -Force }
 [System.IO.File]::WriteAllBytes($varsFd, [byte[]]::new(540672))
 Write-Output "OVMF vars: $varsFd"
 
+# S13 #94 slice 3b: the second admin command is Identify Namespace on NSID 1,
+# which only succeeds when the controller actually exposes namespace 1. Attach a
+# fixed-size raw backing file (1 MiB / 512 B LBA => NSZE = NCAP = 2048) so the
+# live witness has real non-zero NSZE/NCAP to read back.
+$nvmeDisk = Join-Path $logAbs "nvme-ns.raw"
+if ((-not (Test-Path -LiteralPath $nvmeDisk)) -or ((Get-Item -LiteralPath $nvmeDisk).Length -ne 1048576)) {
+  [System.IO.File]::WriteAllBytes($nvmeDisk, [byte[]]::new(1048576))
+}
+$nvmeDiskQemu = $nvmeDisk -replace "\\", "/"
+Write-Output "NVMe namespace backing: $nvmeDisk"
+
 # QEMU virtual-FAT drive: the ESP directory is exposed as a disk, so no
 # FAT-image tooling (mtools) is needed on the Windows host. OVMF boots via
 # pflash (its standard path: code readonly + vars writable) — `-bios` cannot
@@ -118,11 +129,13 @@ $qemuArgs = @(
   "-drive", ("if=pflash,format=raw,unit=0,file=" + $ovmfQemu + ",readonly=on"),
   "-drive", ("if=pflash,format=raw,unit=1,file=" + $varsQemu),
   "-drive", ("file=fat:rw:" + $espFat + ",format=raw"),
-  # S13 #87: a real NVMe controller on the PCIe root complex. `serial=baseos`
-  # pins the Identify Controller serial so the live witness proves the payload
-  # came from the emulated device (not a fixture). No namespace/drive needed:
-  # admin Identify Controller does not require one.
-  "-device", "nvme,serial=baseos",
+  # S13 #87/#94: a real NVMe controller on the PCIe root complex with one
+  # namespace backed by the raw file created above. `serial=baseos` pins the
+  # Identify Controller serial so the live witness proves the payload came from
+  # the emulated device (not a fixture); the namespace makes Identify Namespace
+  # on NSID 1 succeed with real NSZE/NCAP.
+  "-drive", ("if=none,id=nvmedisk,format=raw,file=" + $nvmeDiskQemu),
+  "-device", "nvme,serial=baseos,drive=nvmedisk",
   "-serial", ("file:" + $serialQemu),
   "-no-reboot"
 )
@@ -481,8 +494,11 @@ if ($serialText -and $serialText.Contains($marker)) {
   # false-passing, `stage=identify` pins the completed bring-up, `probe=0x8086`
   # is the masked q35 host-bridge vendor read through the same ECAM window,
   # `vid=0x1b36 ssvid=0x1af4` and `sn=baseos` come from the DMA'd Identify
-  # payload (so a fixture cannot satisfy it), and `(\s|$)` terminates the line.
-  $nvmeHwPat = "NVME-HW ok=1 stage=identify bdf=\d+ bar0=0x[0-9a-f]+ probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=\d+ mdts=\d+ sn=baseos(\s|$)"
+  # Controller payload (so a fixture cannot satisfy it), and `nsze`/`ncap` come
+  # from the second Identify Namespace command on the same reusable queue
+  # (S13 #94 slice 3b), so a single-command engine cannot satisfy them either.
+  # `(\s|$)` terminates the line.
+  $nvmeHwPat = "NVME-HW ok=1 stage=identify bdf=\d+ bar0=0x[0-9a-f]+ probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=\d+ mdts=\d+ nsze=\d+ ncap=\d+ sn=baseos(\s|$)"
   $syscallSendPat = "SYSCALL ok=1 n=3[ \t]ret=5(\s|$)"
   $syscallRecvPat = "SYSCALL ok=1 n=4[ \t]ret=5(\s|$)"
   # S09 slice2l (REVIEW #648 risk 1 load-bearing gate gap: TR liveness was

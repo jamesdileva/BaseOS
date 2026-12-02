@@ -1607,17 +1607,53 @@ pub fn identify_controller_sqe(cid: u16, prp1: u64) -> [u8; NVME_SQE_LEN] {
     sqe
 }
 
+/// A namespace identifier valid for Identify Namespace (CNS = namespace).
+///
+/// NSID `0` (`Unallocated`) and `0xFFFF_FFFF` (`Broadcast`, all namespaces) do
+/// not name a single namespace, so [`Self::new`] rejects both. Carrying the
+/// validated value keeps [`identify_namespace_sqe`] from emitting a
+/// spec-invalid request for a namespace that only fails later as a
+/// `CompletionStatus` after a roundtrip (REVIEW #1182 nit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamespaceId(u32);
+
+impl NamespaceId {
+    /// NSID `1`, the namespace a freshly formatted controller exposes first.
+    pub const FIRST: Self = Self(1);
+
+    /// Raw `Broadcast` NSID value (`0xFFFF_FFFF`), which selects every namespace
+    /// and is therefore not a valid Identify Namespace target.
+    pub const BROADCAST: u32 = 0xFFFF_FFFF;
+
+    /// Validate `nsid`, rejecting `0` and [`Self::BROADCAST`].
+    #[must_use]
+    pub const fn new(nsid: u32) -> Option<Self> {
+        if nsid == 0 || nsid == Self::BROADCAST {
+            None
+        } else {
+            Some(Self(nsid))
+        }
+    }
+
+    /// The validated raw NSID value.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// Build a 64-byte Identify Namespace command SQE for `cid`/`prp1`/`nsid`.
 ///
-/// The returned buffer is exactly [`NVME_SQE_LEN`] bytes; reserved bytes stay
-/// zero so the SQE is a well-formed admin command (opcode, CID, NSID in dword 1,
-/// payload PRP1, and CDW10 CNS = namespace).
+/// `nsid` is a [`NamespaceId`], so a `0`/broadcast namespace can never reach the
+/// wire. The returned buffer is exactly [`NVME_SQE_LEN`] bytes; reserved bytes
+/// stay zero so the SQE is a well-formed admin command (opcode, CID, NSID in
+/// dword 1, payload PRP1, and CDW10 CNS = namespace).
 #[must_use]
-pub fn identify_namespace_sqe(cid: u16, prp1: u64, nsid: u32) -> [u8; NVME_SQE_LEN] {
+pub fn identify_namespace_sqe(cid: u16, prp1: u64, nsid: NamespaceId) -> [u8; NVME_SQE_LEN] {
     let mut sqe = [0u8; NVME_SQE_LEN];
     sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_IDENTIFY;
     sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
-    sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.to_le_bytes());
+    sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.get().to_le_bytes());
     sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
     sqe[NVME_SQE_CDW10_OFFSET] = NVME_ADMIN_IDENTIFY_CNS_NAMESPACE;
     sqe
@@ -4874,7 +4910,7 @@ mod tests {
 
     #[test]
     fn identify_namespace_sqe_carries_cns_nsid_and_prp1() {
-        let sqe = identify_namespace_sqe(0x0042, 0xDEAD_BEEF_0000_2000, 1);
+        let sqe = identify_namespace_sqe(0x0042, 0xDEAD_BEEF_0000_2000, NamespaceId::FIRST);
         assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_IDENTIFY);
         assert_eq!(
             u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
@@ -4895,6 +4931,19 @@ mod tests {
         assert_eq!(
             sqe[NVME_SQE_CDW10_OFFSET],
             NVME_ADMIN_IDENTIFY_CNS_NAMESPACE
+        );
+    }
+
+    #[test]
+    fn namespace_id_rejects_zero_and_broadcast() {
+        // REVIEW #1182 nit: NSID 0 and 0xFFFF_FFFF cannot name one namespace,
+        // so they cannot be represented as a `NamespaceId`.
+        assert_eq!(NamespaceId::new(0), None);
+        assert_eq!(NamespaceId::new(NamespaceId::BROADCAST), None);
+        assert_eq!(NamespaceId::new(1), Some(NamespaceId::FIRST));
+        assert_eq!(
+            NamespaceId::new(0xFFFF_FFFE).map(NamespaceId::get),
+            Some(0xFFFF_FFFE)
         );
     }
 
@@ -4939,7 +4988,7 @@ mod tests {
         // Second command: Identify Namespace reuses the *next* slots (1/1).
         c.payload = namespace_fixture(0x0020_0000, 0x0010_0000, 4);
         c.cid_echo = 2;
-        let sqe2 = identify_namespace_sqe(2, identify_ptr, 1);
+        let sqe2 = identify_namespace_sqe(2, identify_ptr, NamespaceId::FIRST);
         queue.submit(&mut c, &sqe2, 2, 8).unwrap();
         let ns = parse_identify_namespace(&identify).unwrap();
         assert_eq!(ns.nsze, 0x0020_0000);
@@ -5013,7 +5062,12 @@ mod tests {
         // to 0 and the CQ head wraps to 0, flipping the consumer phase.
         c.cid_echo = 2;
         queue
-            .submit(&mut c, &identify_namespace_sqe(2, identify_ptr, 1), 2, 8)
+            .submit(
+                &mut c,
+                &identify_namespace_sqe(2, identify_ptr, NamespaceId::FIRST),
+                2,
+                8,
+            )
             .unwrap();
         assert_eq!(queue.next_slot(), 0);
         assert_eq!(queue.completion_head(), 0);

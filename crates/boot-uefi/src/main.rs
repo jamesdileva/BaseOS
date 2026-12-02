@@ -63,14 +63,15 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    admin_identify_controller, bring_up_admin, byte_phys_reader, disable_controller, discover,
-    find_mcfg, find_nvme, identify_fixture, pci_vendor_id, read_controller_cap, write_mcfg_line,
-    write_nvme_line, zero_admin_queue_frames, AcpiError, AdminQueueBuffers, AdminQueueGeometry,
-    Bdf, ConfigShim, Ecam, EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys,
-    MmioWindowReader, RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6,
-    NVME_ENABLE_POLLS, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
+    bring_up_admin, byte_phys_reader, disable_controller, discover, find_mcfg, find_nvme,
+    identify_controller_sqe, identify_fixture, identify_namespace_sqe, parse_identify_controller,
+    parse_identify_namespace, pci_vendor_id, read_controller_cap, write_mcfg_line, write_nvme_line,
+    zero_admin_queue_frames, AcpiError, AdminQueue, AdminQueueGeometry, Bdf, ConfigShim, Ecam,
+    EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, NamespaceId,
+    RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS,
+    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
-use baseos_kernel::nvme::{IdentifyController, NvmeError, NvmeFunction};
+use baseos_kernel::nvme::{IdentifyController, IdentifyNamespace, NvmeError, NvmeFunction};
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5503,6 +5504,10 @@ struct LiveNvme {
     /// emitted `NVME-HW ok=1 stage=identify` fields came from the device, not
     /// from a compile-time fixture.
     identify: IdentifyController,
+    /// Parsed Identify Namespace payload from the second command on the same
+    /// reusable admin queue. Its NSZE/NCAP fields are the first non-Identify-
+    /// Controller data the driver reads from the device.
+    namespace: IdentifyNamespace,
 }
 
 /// Fail-closed reason for a live NVMe bring-up attempt.
@@ -5558,6 +5563,7 @@ impl LiveNvmeError {
                 NvmeError::IdentifyBufferTooSmall => "identify-buffer",
                 NvmeError::IdentifyTooShort | NvmeError::IdentifyMalformed => "identify-malformed",
                 NvmeError::MixedSource => "mixed-source",
+                NvmeError::QueuePoisoned => "queue-poisoned",
             },
         }
     }
@@ -5589,6 +5595,10 @@ fn write_live_nvme_line<E>(
             write_u64_dec(emit, u64::from(nvme.identify.mqes))?;
             write_str(emit, " mdts=")?;
             write_u64_dec(emit, u64::from(nvme.identify.mdts))?;
+            write_str(emit, " nsze=")?;
+            write_u64_dec(emit, nvme.namespace.nsze)?;
+            write_str(emit, " ncap=")?;
+            write_u64_dec(emit, nvme.namespace.ncap)?;
             write_str(emit, " sn=")?;
             write_str(emit, nvme.identify.serial_str())?;
             write_str(emit, "\n")
@@ -5616,31 +5626,36 @@ const NVME_BAR0_WINDOW: u64 = 2 * PAGE_SIZE;
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
 
-/// S13 #76(c)/#87: live hardware NVMe ECAM + BAR0 + admin Identify.
+/// S13 #76(c)/#87/#94: live hardware NVMe ECAM + BAR0 + reusable admin queue.
 ///
 /// Proves the ECAM window from [`live_mcfg_window`] is identity-mapped readable,
 /// reads the q35 host bridge (`00:00.0`) through it, locates the controller,
 /// proves BAR0 is identity-mapped writable, reads `CAP` once to reject a
 /// controller that needs > 4 KiB host pages, then performs the real bring-up:
-/// allocate/zero the admin ASQ/ACQ + Identify frames, `bring_up_admin`
-/// (disable -> program queues -> enable), and one `admin_identify_controller`.
+/// allocate/zero the admin ASQ/ACQ and two Identify frames, `bring_up_admin`
+/// (disable -> program queues -> enable), and **two** admin commands on one
+/// persisted [`AdminQueue`] — Identify Controller (`cid 1`) then Identify
+/// Namespace (`cid 2`, NSID 1) into a separate 4 KiB DMA frame.
 ///
 /// The DMA frames come from the threaded boot [`FrameAllocator`], and each is
 /// proven identity-mapped ([`IdentityWindow`]) before its address is handed to
-/// the controller, so VA == PA for the queue/Identify pages. The Identify
-/// engine is single-shot (see [`admin_identify_controller`]), which is exactly
-/// what this first live command needs.
+/// the controller, so VA == PA for the queue/Identify pages. [`AdminQueue`]
+/// carries the SQ tail, CQ head and expected phase across both commands and
+/// rings `CQ0HDBL` (scaled by `CAP.DSTRD`) after each completion, so the second
+/// command reuses the next slots instead of stalling the single-shot engine.
 ///
-/// # Admin-frame lifetime
+/// # Admin-frame lifetime / fail-closed recovery
 ///
 /// `bring_up_admin` leaves the controller enabled with `ASQ`/`ACQ` programmed
 /// to the frames allocated here. Those frames are owned only by this stack
 /// frame, so the controller must not be left enabled pointing at them after we
-/// return (REVIEW #1167 F1 / board #93). Because this slice runs exactly one
-/// admin command, every path after a successful enable [`disable_controller`]s
-/// before returning, so an enabled controller never outlives its queue frames.
-/// The reusable admin queue (persisted `ASQ`/`ACQ` bases + SQ-tail/CQ-consumer
-/// state, `CQ0HDBL` scaled by `CAP.DSTRD`) is slice 3 work.
+/// return (REVIEW #1167 F1 / board #93). Every path after a successful enable
+/// [`disable_controller`]s before returning, so an enabled controller never
+/// outlives its queue frames. If either Identify submit errors, the queue may be
+/// poisoned; this path fails closed by skipping the remaining Identify and still
+/// disabling the controller (REVIEW #1182 carry-over a). The ASQ/ACQ frames stay
+/// alive across **both** commands because they are borrows held by `AdminQueue`
+/// until the disable (REVIEW #1182 carry-over b).
 ///
 /// Fail closed: a missing MCFG window, an unmapped ECAM/BAR0 range, an absent
 /// controller, a controller that needs > 4 KiB host pages, a refused `CAP`
@@ -5720,6 +5735,11 @@ unsafe fn live_nvme_enable(
     let Some(identify_phys) = alloc.alloc(1) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
+    // Separate frame so the Identify Namespace DMA never overwrites the
+    // Identify Controller payload parsed from `identify_phys`.
+    let Some(namespace_phys) = alloc.alloc(1) else {
+        return Err(LiveNvmeError::AdminAlloc);
+    };
 
     // SAFETY: `lookup`/`root` are the real active-root reader, exactly as the
     // BAR0 proof above requires. Each frame is proven identity + writable so the
@@ -5736,6 +5756,11 @@ unsafe fn live_nvme_enable(
     };
     let Some(identify_win) =
         (unsafe { IdentityWindow::from_kernel_root(&root, identify_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::AdminFrames);
+    };
+    let Some(namespace_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, namespace_phys, PAGE_SIZE, lookup) })
     else {
         return Err(LiveNvmeError::AdminFrames);
     };
@@ -5758,33 +5783,62 @@ unsafe fn live_nvme_enable(
     if identify_buf.as_ptr() as u64 != identify_win.base() {
         return Err(LiveNvmeError::AdminFrames);
     }
+    // SAFETY: as above for the Identify Namespace payload frame.
+    let namespace_buf = unsafe {
+        core::slice::from_raw_parts_mut(namespace_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // REVIEW #1164 F2 for the second command: PRP1 must be the frame's VA.
+    if namespace_buf.as_ptr() as u64 != namespace_win.base() {
+        return Err(LiveNvmeError::AdminFrames);
+    }
 
     zero_admin_queue_frames(&mut *asq, &mut *acq, &geometry).map_err(LiveNvmeError::Nvme)?;
     bring_up_admin(&mut mmio, &geometry, asq_phys, acq_phys, NVME_ENABLE_POLLS)
         .map_err(LiveNvmeError::Nvme)?;
-    let identified = admin_identify_controller(
-        &mut mmio,
-        AdminQueueBuffers {
-            asq,
-            acq,
-            identify: identify_buf,
-        },
-        &geometry,
-        caps.mqes,
-        1,
-        NVME_IDENTIFY_POLLS,
-    );
-    // Do not leave the controller enabled with `ASQ`/`ACQ` pointing at frames
-    // owned only by this stack frame (REVIEW #1167 F1 / board #93). Disable on
-    // both the success and Identify-error paths; only one admin command runs in
-    // this slice, so there is nothing to reuse.
+
+    // S13 #94 slice 3b: two admin commands on one persisted queue. The chain
+    // short-circuits on the first submit/parse error, so a poisoned queue skips
+    // the Namespace Identify instead of ringing a doorbell it cannot account for
+    // (REVIEW #1182 carry-over a). The ASQ/ACQ frames stay borrowed by the queue
+    // until the disable below (REVIEW #1182 carry-over b).
+    let identify_outcome = match AdminQueue::new(asq, acq, &geometry, &caps) {
+        Ok(mut queue) => queue
+            // Command 1: Identify Controller (CID 1) into `identify_phys`.
+            .submit(
+                &mut mmio,
+                &identify_controller_sqe(1, identify_phys),
+                1,
+                NVME_IDENTIFY_POLLS,
+            )
+            .and_then(|_| parse_identify_controller(caps.mqes, identify_buf))
+            .and_then(|identify| {
+                // Command 2: Identify Namespace (CID 2, NSID 1) reuses the next
+                // SQ/CQ slots on the same queue and DMA target `namespace_phys`.
+                queue
+                    .submit(
+                        &mut mmio,
+                        &identify_namespace_sqe(2, namespace_phys, NamespaceId::FIRST),
+                        2,
+                        NVME_IDENTIFY_POLLS,
+                    )
+                    .and_then(|_| parse_identify_namespace(namespace_buf))
+                    .map(|namespace| (identify, namespace))
+            }),
+        Err(err) => Err(err),
+    };
+
+    // Never leave the controller enabled over frames owned only by this stack
+    // frame (REVIEW #1167 F1 / board #93). The disable runs after both commands
+    // so every success *and* error path tears the controller down, then the first
+    // error (if any) is propagated (REVIEW #1175 / #1182 carry-over a).
     disable_controller(&mut mmio, NVME_ENABLE_POLLS).map_err(LiveNvmeError::Nvme)?;
-    let identify = identified.map_err(LiveNvmeError::Nvme)?;
+    let (identify, namespace) = identify_outcome.map_err(LiveNvmeError::Nvme)?;
 
     Ok(LiveNvme {
         function,
         host_bridge_vendor,
         identify,
+        namespace,
     })
 }
 
@@ -9502,6 +9556,11 @@ mod tests {
                 mqes: 63,
                 mdts: 5,
             },
+            namespace: IdentifyNamespace {
+                nsze: 0x0020_0000,
+                ncap: 0x0010_0000,
+                nlbaf: 4,
+            },
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9512,7 +9571,7 @@ mod tests {
         assert_eq!(
             core::str::from_utf8(&out).unwrap(),
             "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 \
-             vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 sn=baseos\n"
+             vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 nsze=2097152 ncap=1048576 sn=baseos\n"
         );
     }
 
@@ -9580,14 +9639,14 @@ mod tests {
 
     #[test]
     fn live_nvme_enable_disables_controller_after_admin_identify() {
-        // S13 #93 (REVIEW #1172): the kernel-crate sequence test only proves the
-        // `bring_up_admin -> admin_identify_controller -> disable_controller`
-        // primitive on a mock; it never reaches the cfg(not(test)) live path, so
-        // deleting the live `disable_controller` call would leave every kernel
-        // and boot-uefi test green. Pin the live sequence source-side: inside
-        // `live_nvme_enable`, the disable must run after the admin bring-up and
-        // before the function returns `Ok(LiveNvme { .. })`, so an enabled
-        // controller can never outlive the stack-owned ASQ/ACQ frames.
+        // S13 #93 (REVIEW #1172) / #94 slice 3b: the kernel-crate sequence tests
+        // only prove the reusable-queue primitives on a mock; they never reach the
+        // cfg(not(test)) live path, so deleting the live `disable_controller` call
+        // would leave every kernel and boot-uefi test green. Pin the live sequence
+        // source-side: inside `live_nvme_enable`, both admin commands run on one
+        // persisted `AdminQueue`, and the disable must run after them and before
+        // the function returns `Ok(LiveNvme { .. })`, so an enabled controller can
+        // never outlive the stack-owned ASQ/ACQ frames.
         // NOTE: needles via concat so this test's own source cannot self-match
         // them through `include_str!`.
         const SRC: &str = include_str!("main.rs");
@@ -9597,12 +9656,21 @@ mod tests {
         let bring_up = SRC
             .find(concat!("bring_up_admin(", "&mut mmio"))
             .expect("the live path must bring up the admin queue through the controller");
+        let queue = SRC
+            .find(concat!("AdminQueue::", "new(asq, acq"))
+            .expect("the live path must create the persisted AdminQueue after bring-up");
+        let controller_identify = SRC
+            .find(concat!("identify_controller_", "sqe(1"))
+            .expect("the live path must submit Identify Controller on CID 1");
+        let namespace_identify = SRC
+            .find(concat!("identify_namespace_", "sqe(2"))
+            .expect("the live path must submit Identify Namespace on CID 2");
         let disable = SRC
             .find(concat!("disable_", "controller(&mut mmio"))
             .expect("the live path must disable the controller before returning");
         let err_unwrap = SRC
-            .find(concat!("identified", ".map_err"))
-            .expect("the live path must propagate the Identify result through map_err");
+            .find(concat!("identify_outcome", ".map_err"))
+            .expect("the live path must propagate the combined Identify result after disable");
         let ok = SRC
             .find(concat!("Ok(", "LiveNvme {"))
             .expect("live_nvme_enable must return the witness struct");
@@ -9611,14 +9679,25 @@ mod tests {
             "admin bring-up must follow the live_nvme_enable signature"
         );
         assert!(
+            bring_up < queue,
+            "the persisted queue must be created after the admin bring-up"
+        );
+        assert!(
+            queue < controller_identify && controller_identify < namespace_identify,
+            "the two Identify commands must run in order on the persisted queue"
+        );
+        assert!(
             bring_up < disable,
             "the controller must be disabled after the admin bring-up"
         );
-        // REVIEW #1175: pin the Identify-ERROR path, not just the success return.
-        // If a refactor moves `disable_controller` below the `identified.map_err`
-        // unwrap, the error path would return with the controller still enabled
-        // over dead stack ASQ/ACQ frames (the #93 bug) while `Ok(LiveNvme {` stays
-        // after the disable, so the success-path assert alone would stay green.
+        // REVIEW #1175 / #1182: pin the Identify-ERROR path, not just the success
+        // return. Both commands run before the disable, and the disable runs
+        // before the combined result is unwrapped, so a submit/parse error still
+        // tears the controller down over dead stack ASQ/ACQ frames (the #93 bug).
+        assert!(
+            namespace_identify < disable,
+            "both Identify commands must finish before the controller is disabled"
+        );
         assert!(
             disable < err_unwrap,
             "the controller must be disabled before the Identify-error path returns"
