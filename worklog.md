@@ -9434,3 +9434,28 @@ Format per entry (per `implementation-guide.md` §31):
   real namespace geometry, and never leaves an enabled controller behind a
   poisoned queue. #94 still needs the `NamespaceId`-typed call sites reviewed and
   the board closed once agent-b re-checks.
+
+
+## S13 #76 closure: slice2 umbrella complete (2026-12-01)
+
+- **Decision:** close board #76 ("real PCIe ECAM window + controller enable +
+  admin Identify") as done. Every constituent slice is landed and verified, so
+  the blocked state no longer reflects reality.
+- **Why:** the umbrella stayed blocked while its parts completed, which hides
+  that S13 is progressing (REVIEW #1191 concern). The live path at HEAD walks
+  MCFG -> ECAM -> BAR0 -> controller enable -> two admin Identify commands over
+  one reusable queue and emits the pinned `NVME-HW ok=1 stage=identify ... nsze=
+  2048 ncap=2048 sn=baseos` witness.
+- **Evidence (commits):** #85 live find_mcfg->EcamWindow (5841c09,17a2a3a);
+  #86 ECAM+BAR0+enable (4ad8587,7064b66); #87 real admin Identify over
+  `-device nvme` (3d7e351); #94 reusable admin queue + Identify Namespace
+  (9a06d60,a9270f1); #95 gate pins nsze=ncap=2048 (0782bfd).
+- **Expected / Measured:** re-ran at HEAD 9aac761: `cargo test -p
+  baseos-kernel --lib nvme` 127/127 pass, `cargo test -p baseos-boot-uefi`
+  77/77 pass (includes `live_nvme_enable_disables_controller_after_admin_
+  identify`). QEMU live line and BOOT PASS recorded in the #94 3b entry.
+- **Alternatives:** keep #76 blocked and add a per-slice comment (rejected: no
+  actual remaining blocker exists); drop #76 (rejected: loses the slice history).
+- **Final:** #76 is done; S13 slice2 chain (ECAM window + controller enable +
+  admin Identify) is complete. Next S13 work is queue/command expansion and
+  the throughput/IOPS verification from the roadmap.
