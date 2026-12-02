@@ -244,6 +244,8 @@ pub const NVME_CQE_STATUS_MASK: u16 = 0x7FFF;
 
 /// Admin command opcode: Identify.
 pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
+/// I/O command opcode: Read (NVM command set).
+pub const NVME_IO_OPC_READ: u8 = 0x02;
 /// Admin command opcode: Create I/O Submission Queue.
 pub const NVME_ADMIN_OPC_CREATE_IO_SQ: u8 = 0x01;
 /// Admin command opcode: Create I/O Completion Queue.
@@ -264,6 +266,11 @@ pub const NVME_SQE_PRP1_OFFSET: usize = 24;
 pub const NVME_SQE_CDW10_OFFSET: usize = 40;
 /// SQE CDW11 (bytes 44..48); Create I/O queue commands carry flags/peer id here.
 pub const NVME_SQE_CDW11_OFFSET: usize = 44;
+/// SQE CDW12 (bytes 48..52); Read carries the zero-based NLB here.
+pub const NVME_SQE_CDW12_OFFSET: usize = 48;
+
+/// Read CDW12 bits 15:0: zero-based number of logical blocks (0 means one).
+pub const NVME_READ_NLB_MASK: u32 = 0xFFFF;
 
 /// Create I/O CQ/SQ CDW11 bit 0: the queue memory is physically contiguous.
 ///
@@ -1327,6 +1334,23 @@ impl ControllerCapabilities {
     pub const fn admin_cq_head_doorbell(&self) -> u32 {
         NVME_SQ0_TAIL_DOORBELL + self.doorbell_stride
     }
+
+    /// Offset of I/O submission queue `qid`'s tail doorbell.
+    ///
+    /// Doorbells are `(2*qid)` for a submission queue and `(2*qid + 1)` for the
+    /// matching completion queue, each scaled by the controller's `CAP.DSTRD`
+    /// stride. `qid` is the validated raw value from [`IoQueueId`], so callers
+    /// never compute the offset from an unvalidated id.
+    #[must_use]
+    pub const fn io_sq_tail_doorbell(&self, qid: IoQueueId) -> u32 {
+        NVME_SQ0_TAIL_DOORBELL + self.doorbell_stride * (2 * qid.get() as u32)
+    }
+
+    /// Offset of I/O completion queue `qid`'s head doorbell.
+    #[must_use]
+    pub const fn io_cq_head_doorbell(&self, qid: IoQueueId) -> u32 {
+        NVME_SQ0_TAIL_DOORBELL + self.doorbell_stride * (2 * qid.get() as u32 + 1)
+    }
 }
 
 /// Read `CAP` exactly once and decode the admin bring-up fields.
@@ -1614,8 +1638,91 @@ impl AdminQueueGeometry {
     }
 }
 
-/// Build a 64-byte Identify Controller command SQE for `cid`/`prp1`.
+/// Validated I/O queue geometry for one controller configuration.
 ///
+/// The I/O path needs the same guarantees as [`AdminQueueGeometry`]: the entry
+/// strides come from `CC.IOSQES`/`CC.IOCQES`, the depth is bounded by the
+/// controller's `CAP.MQES + 1`, and `sq_bytes`/`cq_bytes` are derived from that
+/// same depth so the value programmed into `QSIZE` can never disagree with the
+/// backing allocation (REVIEW #1196). Unlike the admin queues, the I/O queue
+/// size is encoded in the Create I/O SQ/CQ commands (`QSIZE`, 16 bits), not in
+/// `AQA`, so a depth up to [`u16::MAX`] entries is expressible and the 4096-entry
+/// `AQA` cap does not apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoQueueGeometry {
+    /// Entries per queue (1-based).
+    pub depth: u16,
+    /// Submission-queue entry stride in bytes (`1 << IOSQES`).
+    pub sq_entry_len: usize,
+    /// Completion-queue entry stride in bytes (`1 << IOCQES`).
+    pub cq_entry_len: usize,
+    /// Bytes to allocate for the I/O submission queue.
+    pub sq_bytes: usize,
+    /// Bytes to allocate for the I/O completion queue.
+    pub cq_bytes: usize,
+    /// `QSIZE` value (depth minus one) for both Create I/O commands.
+    pub qsize_zero_based: u16,
+}
+
+impl IoQueueGeometry {
+    /// Derive the geometry from a prepared `CC` and a 1-based `depth`.
+    ///
+    /// `cap_mqes` is `CAP.MQES` (zero-based), so the controller's maximum depth
+    /// is `cap_mqes + 1`; a deeper request is [`NvmeError::BadQueueDepth`]. Both
+    /// entry sizes must be the standard encodings
+    /// ([`NVME_CC_IOSQES_6`]/[`NVME_CC_IOCQES_4`]), and `CC.MPS` must be zero
+    /// (4 KiB host pages), so the allocated frames match the strides the
+    /// controller will use. This is the I/O counterpart of
+    /// [`AdminQueueGeometry::new`], closing the "raw qsize" gap called out in
+    /// REVIEW #1196 before any Create I/O command is rung.
+    pub fn new(depth: u16, cc: u32, cap_mqes: u16) -> Result<Self, NvmeError> {
+        if cc & NVME_CC_IOSQES_MASK != NVME_CC_IOSQES_6
+            || cc & NVME_CC_IOCQES_MASK != NVME_CC_IOCQES_4
+        {
+            return Err(NvmeError::QueueNotConfigured);
+        }
+        check_host_page_size(cc)?;
+        if depth == 0 || depth > cap_mqes.saturating_add(1) {
+            return Err(NvmeError::BadQueueDepth);
+        }
+        let sq_entry_len = 1usize << ((cc & NVME_CC_IOSQES_MASK) >> NVME_CC_IOSQES_SHIFT);
+        let cq_entry_len = 1usize << ((cc & NVME_CC_IOCQES_MASK) >> NVME_CC_IOCQES_SHIFT);
+        Ok(Self {
+            depth,
+            sq_entry_len,
+            cq_entry_len,
+            sq_bytes: usize::from(depth) * sq_entry_len,
+            cq_bytes: usize::from(depth) * cq_entry_len,
+            qsize_zero_based: depth - 1,
+        })
+    }
+
+    /// Whole controller pages needed for the I/O submission queue.
+    #[must_use]
+    pub fn sq_pages(&self) -> u64 {
+        let page = NVME_QUEUE_ALIGN as usize;
+        self.sq_bytes.div_ceil(page) as u64
+    }
+
+    /// Whole controller pages needed for the I/O completion queue.
+    #[must_use]
+    pub fn cq_pages(&self) -> u64 {
+        let page = NVME_QUEUE_ALIGN as usize;
+        self.cq_bytes.div_ceil(page) as u64
+    }
+
+    /// Whether `sq`/`cq` (the actual backing slices) are at least as large as
+    /// the geometry requires.
+    ///
+    /// A caller must assert this before encoding a Create I/O command with
+    /// `PC=1`: otherwise the controller DMAs past the frame (REVIEW #1196).
+    #[must_use]
+    pub fn fits(&self, sq: &[u8], cq: &[u8]) -> bool {
+        sq.len() >= self.sq_bytes && cq.len() >= self.cq_bytes
+    }
+}
+
+/// Build a 64-byte Identify Controller command SQE for `cid`/`prp1`.///
 /// The returned buffer is exactly [`NVME_SQE_LEN`] bytes; reserved bytes stay
 /// zero so the SQE is a well-formed admin command (opcode, CID, payload PRP1,
 /// and CDW10 CNS = controller).
@@ -1774,6 +1881,36 @@ pub fn create_io_sq_sqe(
         | ((u32::from(qprio) << NVME_CREATE_SQ_QPRIO_SHIFT) & NVME_CREATE_SQ_QPRIO_MASK)
         | (u32::from(cqid.get()) << NVME_CREATE_SQ_CQID_SHIFT);
     sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4].copy_from_slice(&cdw11.to_le_bytes());
+    sqe
+}
+
+/// Build a 64-byte NVM Read command SQE.
+///
+/// `slba` is the starting logical block address, `nlb_zero_based` the number of
+/// logical blocks minus one (`0` reads one block), `prp1` the physical address
+/// of the data buffer, and `nsid` the validated namespace. `CDW10`/`CDW11`
+/// carry the 64-bit SLBA, `CDW12[15:0]` carries the zero-based NLB. Reserved
+/// bytes and the flag/PRP-list fields stay zero so the SQE is a well-formed
+/// Read with `PRP1` as the only data pointer.
+#[must_use]
+pub fn read_sqe(
+    cid: u16,
+    nsid: NamespaceId,
+    slba: u64,
+    nlb_zero_based: u16,
+    prp1: u64,
+) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_IO_OPC_READ;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.get().to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    let slba_low = (slba & 0xFFFF_FFFF) as u32;
+    let slba_high = (slba >> 32) as u32;
+    sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&slba_low.to_le_bytes());
+    sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4].copy_from_slice(&slba_high.to_le_bytes());
+    let cdw12 = u32::from(nlb_zero_based) & NVME_READ_NLB_MASK;
+    sqe[NVME_SQE_CDW12_OFFSET..NVME_SQE_CDW12_OFFSET + 4].copy_from_slice(&cdw12.to_le_bytes());
     sqe
 }
 
@@ -2035,25 +2172,41 @@ pub fn zero_admin_queue_frames(
 /// doorbell store so the caller's SQE bytes cannot be reordered after the
 /// notification (REVIEW #1071); the caller still owns the volatile SQE write.
 pub fn ring_admin_sq<W: MmioWrite>(mmio: &mut W, tail: u16, depth: u16) -> Result<(), NvmeError> {
+    ring_sq_tail(mmio, tail, depth, NVME_SQ0_TAIL_DOORBELL)
+}
+
+/// Ring an arbitrary submission-queue tail doorbell with `tail`.
+///
+/// `doorbell` is the queue's tail-doorbell offset (admin `SQ0TDBL` or an I/O
+/// queue offset from [`ControllerCapabilities::io_sq_tail_doorbell`]). Refuses
+/// a `tail` outside `0..depth` and fences the caller's SQE writes before the
+/// notification. This is the shared implementation [`ring_admin_sq`] uses.
+pub fn ring_sq_tail<W: MmioWrite>(
+    mmio: &mut W,
+    tail: u16,
+    depth: u16,
+    doorbell: u32,
+) -> Result<(), NvmeError> {
     if depth == 0 || tail >= depth {
         return Err(NvmeError::BadDoorbell);
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    if !mmio.write_u32(NVME_SQ0_TAIL_DOORBELL, u32::from(tail)) {
+    if !mmio.write_u32(doorbell, u32::from(tail)) {
         return Err(NvmeError::UnwritableRegisters);
     }
     Ok(())
 }
 
-/// Ring the admin completion-queue head doorbell with `head`.
+/// Ring an arbitrary completion-queue head doorbell with `head`.
 ///
-/// `doorbell` is the `CQ0HDBL` offset, which is `SQ0TDBL + (4 << CAP.DSTRD)`
-/// (see [`ControllerCapabilities::admin_cq_head_doorbell`]); it is a parameter
-/// rather than a constant so a non-zero `CAP.DSTRD` is honoured instead of
-/// silently writing `SQ0TDBL + 4`. Refuses a `head` outside `0..depth`. A
-/// seq-cst compiler fence precedes the store so the completion entry can never
-/// be recycled by the controller before the caller's read of it is ordered.
-pub fn ring_admin_cq_head<W: MmioWrite>(
+/// `doorbell` is the `CQxHDBL` offset: `SQ0TDBL + (4 << CAP.DSTRD)` for the
+/// admin queue or [`ControllerCapabilities::io_cq_head_doorbell`] for an I/O
+/// queue. It is a parameter rather than a constant so a non-zero `CAP.DSTRD` is
+/// honoured instead of silently writing `SQ0TDBL + 4`. Refuses a `head` outside
+/// `0..depth`. A seq-cst compiler fence precedes the store so the completion
+/// entry can never be recycled by the controller before the caller's read of it
+/// is ordered.
+pub fn ring_cq_head<W: MmioWrite>(
     mmio: &mut W,
     head: u16,
     depth: u16,
@@ -2521,7 +2674,157 @@ impl<'a> AdminQueue<'a> {
                 return Err(NvmeError::QueueFrameTooSmall);
             }
             if let Some(done) = self.cq.take(&self.acq[head..end])? {
-                ring_admin_cq_head(mmio, self.cq.head(), self.depth, self.cq_head_doorbell)?;
+                ring_cq_head(mmio, self.cq.head(), self.depth, self.cq_head_doorbell)?;
+                if done.command_id != cid {
+                    return Err(NvmeError::CompletionMalformed);
+                }
+                if !done.succeeded() {
+                    return Err(NvmeError::CompletionStatus);
+                }
+                return Ok(done);
+            }
+            if polls >= max_polls {
+                return Err(NvmeError::CompletionTimeout);
+            }
+            polls = polls.saturating_add(1);
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Reusable I/O submission/completion queue (S13 slice 5).
+///
+/// The I/O counterpart of [`AdminQueue`]: it binds the identity-mapped SQ/CQ
+/// frames of an already-created I/O queue (Create I/O CQ/SQ are admin commands
+/// submitted on [`AdminQueue`]) and persists the moving tail/head/phase state
+/// across commands. [`Self::new`] refuses frames shorter than the validated
+/// [`IoQueueGeometry`], so a `PC=1` Create I/O command can never point the
+/// controller at a frame it would DMA past (REVIEW #1196). The frames are
+/// borrowed for the queue's lifetime and must outlive the controller's use of
+/// them.
+pub struct IoQueue<'a> {
+    sq: &'a mut [u8],
+    cq: &'a mut [u8],
+    geometry: IoQueueGeometry,
+    qid: IoQueueId,
+    sq_tail: u16,
+    completion: AdminCompletionQueue,
+    sq_doorbell: u32,
+    cq_doorbell: u32,
+    poisoned: bool,
+}
+
+impl<'a> IoQueue<'a> {
+    /// Bind an I/O queue to its identity-mapped frames and controller geometry.
+    ///
+    /// `caps` supplies the real `CAP.DSTRD`-scaled doorbell offsets for `qid`.
+    /// Frames shorter than `geometry` are [`NvmeError::QueueFrameTooSmall`].
+    pub fn new(
+        sq: &'a mut [u8],
+        cq: &'a mut [u8],
+        geometry: IoQueueGeometry,
+        caps: &ControllerCapabilities,
+        qid: IoQueueId,
+    ) -> Result<Self, NvmeError> {
+        if !geometry.fits(sq, cq) {
+            return Err(NvmeError::QueueFrameTooSmall);
+        }
+        Ok(Self {
+            sq_tail: 0,
+            completion: AdminCompletionQueue::new(geometry.depth)?,
+            sq_doorbell: caps.io_sq_tail_doorbell(qid),
+            cq_doorbell: caps.io_cq_head_doorbell(qid),
+            geometry,
+            qid,
+            sq,
+            cq,
+            poisoned: false,
+        })
+    }
+
+    /// The queue id this queue was bound to.
+    #[must_use]
+    pub const fn qid(&self) -> IoQueueId {
+        self.qid
+    }
+
+    /// Submit one I/O command and wait for its completion.
+    ///
+    /// The SQE is written to the current SQ tail slot, the tail doorbell is
+    /// rung, and the CQ head is polled until the entry with `cid` and the
+    /// expected phase arrives. On a coherent completion (success or a non-zero
+    /// status) the CQ head doorbell is rung and the completion returned. Any
+    /// other error after the tail ring leaves an unaccounted completion, so the
+    /// queue is marked unusable and every later submit returns
+    /// [`NvmeError::QueuePoisoned`] — the same recovery contract as
+    /// [`AdminQueue::submit`].
+    pub fn submit<M>(
+        &mut self,
+        mmio: &mut M,
+        sqe: &[u8; NVME_SQE_LEN],
+        cid: u16,
+        max_polls: u32,
+    ) -> Result<AdminCompletion, NvmeError>
+    where
+        M: Mmio + MmioWrite,
+    {
+        if self.geometry.depth == 0 {
+            return Err(NvmeError::BadQueueDepth);
+        }
+        if self.poisoned {
+            return Err(NvmeError::QueuePoisoned);
+        }
+        let slot = usize::from(self.sq_tail) * self.geometry.sq_entry_len;
+        let end = slot + NVME_SQE_LEN;
+        if end > self.sq.len() {
+            return Err(NvmeError::QueueFrameTooSmall);
+        }
+        for (dst, src) in self.sq[slot..end].iter_mut().zip(sqe.iter()) {
+            // SAFETY: `dst` is a valid, aligned, exclusive `&mut u8`; volatile so
+            // the SQE bytes are visible before the tail doorbell below.
+            unsafe { core::ptr::write_volatile(dst, *src) };
+        }
+        let next_tail = (self.sq_tail + 1) % self.geometry.depth;
+        ring_sq_tail(mmio, next_tail, self.geometry.depth, self.sq_doorbell)?;
+        self.sq_tail = next_tail;
+
+        // The command is now in flight. Every error below except a coherently
+        // consumed non-zero status leaves a completion this queue cannot account
+        // for, so poison rather than corrupt the SQ-tail/CQ-head/phase state.
+        match self.poll_completion(mmio, cid, max_polls) {
+            Ok(done) => Ok(done),
+            Err(NvmeError::CompletionStatus) => Err(NvmeError::CompletionStatus),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Poll the completion queue for the entry that ends the in-flight command.
+    fn poll_completion<M>(
+        &mut self,
+        mmio: &mut M,
+        cid: u16,
+        max_polls: u32,
+    ) -> Result<AdminCompletion, NvmeError>
+    where
+        M: Mmio + MmioWrite,
+    {
+        let mut polls = 0u32;
+        loop {
+            let head = usize::from(self.completion.head()) * self.geometry.cq_entry_len;
+            let end = head + NVME_CQE_LEN;
+            if end > self.cq.len() {
+                return Err(NvmeError::QueueFrameTooSmall);
+            }
+            if let Some(done) = self.completion.take(&self.cq[head..end])? {
+                ring_cq_head(
+                    mmio,
+                    self.completion.head(),
+                    self.geometry.depth,
+                    self.cq_doorbell,
+                )?;
                 if done.command_id != cid {
                     return Err(NvmeError::CompletionMalformed);
                 }
@@ -4151,6 +4454,150 @@ mod tests {
             NVME_CREATE_SQ_QPRIO_MASK,
             "qprio is masked to two bits"
         );
+    }
+
+    #[test]
+    fn io_queue_geometry_derives_sizes_and_bounds_depth_by_mqes() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let g = IoQueueGeometry::new(128, cc, 0x3FF).unwrap();
+        assert_eq!(g.sq_entry_len, NVME_SQE_LEN);
+        assert_eq!(g.cq_entry_len, NVME_CQE_LEN);
+        assert_eq!(g.sq_bytes, 128 * NVME_SQE_LEN);
+        assert_eq!(g.cq_bytes, 128 * NVME_CQE_LEN);
+        assert_eq!(g.qsize_zero_based, 127);
+        assert_eq!(
+            g.sq_pages(),
+            g.sq_bytes.div_ceil(NVME_QUEUE_ALIGN as usize) as u64
+        );
+        assert_eq!(g.cq_pages(), 1);
+        assert!(g.fits(&[0u8; 8192], &[0u8; 2048]));
+        assert!(!g.fits(&[0u8; 8191], &[0u8; 2048]));
+        assert!(!g.fits(&[0u8; 8192], &[0u8; 2047]));
+    }
+
+    #[test]
+    fn io_queue_geometry_rejects_zero_over_mqes_and_unconfigured_cc() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        assert_eq!(
+            IoQueueGeometry::new(0, cc, 0x3FF),
+            Err(NvmeError::BadQueueDepth)
+        );
+        assert_eq!(
+            IoQueueGeometry::new(4, cc, 2),
+            Err(NvmeError::BadQueueDepth)
+        );
+        assert!(IoQueueGeometry::new(3, cc, 2).is_ok());
+        assert_eq!(
+            IoQueueGeometry::new(2, 0, 0x3FF),
+            Err(NvmeError::QueueNotConfigured)
+        );
+        assert_eq!(
+            IoQueueGeometry::new(2, cc | (1 << NVME_CC_MPS_SHIFT), 0x3FF),
+            Err(NvmeError::UnsupportedPageSize)
+        );
+    }
+
+    #[test]
+    fn read_sqe_encodes_opcode_nsid_slba_nlb_and_prp1() {
+        let nsid = NamespaceId::FIRST;
+        let sqe = read_sqe(
+            0x0042,
+            nsid,
+            0x0000_0001_2345_6000,
+            7,
+            0x0000_0000_DEAD_8000,
+        );
+        assert_eq!(sqe.len(), NVME_SQE_LEN);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_IO_OPC_READ);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x0042
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        let cdw10 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let cdw11 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw10, 0x2345_6000);
+        assert_eq!(cdw11, 0x0000_0001);
+        let cdw12 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW12_OFFSET..NVME_SQE_CDW12_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw12, 7);
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0x0000_0000_DEAD_8000);
+        let reserved: usize = sqe
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 4..=7 | 24..=31 | 40..=51))
+            .count();
+        assert_eq!(reserved, 0);
+    }
+
+    #[test]
+    fn io_queue_doorbells_scale_by_qid_and_stride() {
+        let caps = ControllerCapabilities {
+            mqes: 0x3FF,
+            doorbell_stride: 4,
+            mpsmin: 0,
+        };
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        assert_eq!(caps.io_sq_tail_doorbell(qid), 0x1000 + 8);
+        assert_eq!(caps.io_cq_head_doorbell(qid), 0x1000 + 12);
+        let qid3 = IoQueueId::new(3).expect("qid 3 valid");
+        assert_eq!(caps.io_sq_tail_doorbell(qid3), 0x1000 + 24);
+        assert_eq!(caps.io_cq_head_doorbell(qid3), 0x1000 + 28);
+        let wide = ControllerCapabilities {
+            mqes: 0x3FF,
+            doorbell_stride: 8,
+            mpsmin: 0,
+        };
+        assert_eq!(wide.io_sq_tail_doorbell(qid), 0x1000 + 16);
+        assert_eq!(wide.io_cq_head_doorbell(qid), 0x1000 + 24);
+    }
+
+    #[test]
+    fn io_queue_new_rejects_frames_shorter_than_geometry() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = IoQueueGeometry::new(8, cc, 0x3FF).unwrap();
+        let caps = ControllerCapabilities {
+            mqes: 0x3FF,
+            doorbell_stride: 4,
+            mpsmin: 0,
+        };
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        let mut short_sq = [0u8; 8 * NVME_SQE_LEN - 1];
+        let mut cq = [0u8; 8 * NVME_CQE_LEN];
+        assert_eq!(
+            IoQueue::new(&mut short_sq, &mut cq, geometry, &caps, qid).err(),
+            Some(NvmeError::QueueFrameTooSmall)
+        );
+        let mut sq = [0u8; 8 * NVME_SQE_LEN];
+        let mut short_cq = [0u8; 8 * NVME_CQE_LEN - 1];
+        assert_eq!(
+            IoQueue::new(&mut sq, &mut short_cq, geometry, &caps, qid).err(),
+            Some(NvmeError::QueueFrameTooSmall)
+        );
+        let mut sq = [0u8; 8 * NVME_SQE_LEN];
+        let mut cq = [0u8; 8 * NVME_CQE_LEN];
+        let queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+        assert_eq!(queue.qid(), qid);
     }
 
     struct QueueController {
