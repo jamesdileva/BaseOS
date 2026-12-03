@@ -124,6 +124,7 @@ $blt = Get-Pat "blockThruPat"
 $nv = Get-Pat "nvmePat"
 $mc = Get-Pat "mcfgPat"
 $nh = Get-Pat "nvmeHwPat"
+$ni = Get-Pat "nvmeIoPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -335,6 +336,15 @@ if ((-not $nv.Contains('src=fixture')) -or (-not $nv.Contains('bdf=24[ \t]vs=0x1
 # bare ok=1, an all-zero namespace frame, or a fixture relabel fails.
 if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('probe=0x8086')) -or (-not $nh.Contains('vid=0x1b36')) -or (-not $nh.Contains('nsze=2048 ncap=2048')) -or (-not $nh.Contains('sn=baseos(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=1/stage=identify/vid/nsze=2048/ncap=2048/sn tightening: $nh)"
+  exit 1
+}
+# S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
+# the created queue (qid=1, LBA 0, one block) AND to the seeded data magic, so
+# a coherent completion that DMA'd elsewhere cannot pass. Literal space after
+# `ok=1`, mid-line `qid=1[ \t]lba=0[ \t]nlb=1[ \t]`, and the line-terminal
+# `magic=...(\s|$)` are all required.
+if ((-not $ni.Contains('NVME-IO ok=1 ')) -or (-not $ni.Contains('qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-IO pattern missing ok=1/qid=1/lba=0/nlb=1/magic tightening: $ni)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -575,6 +585,15 @@ $cases = @(
   @("NH-nosn", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5`n", $false, "missing serial fails"),
   @("NH-ten", $nh, "NVME-HW ok=10 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "ok=10 fails"),
   @("NH-split", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086`n vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "newline-split fails"),
+  @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
+  @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
+  @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
+  @("IO-lba1", $ni, "NVME-IO ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "wrong LBA fails"),
+  @("IO-nlb2", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=2 magic=BASEOS-NVME-IO!`n", $false, "wrong block count fails"),
+  @("IO-nomagic", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1`n", $false, "missing seeded magic fails"),
+  @("IO-wrongmagic", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IOX`n", $false, "wrong seeded magic fails"),
+  @("IO-ten", $ni, "NVME-IO ok=10 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=10 fails"),
+  @("IO-split", $ni, "NVME-IO ok=1 qid=1 lba=0`n nlb=1 magic=BASEOS-NVME-IO!`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

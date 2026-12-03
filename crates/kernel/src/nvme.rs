@@ -1888,6 +1888,55 @@ pub fn create_io_sq_sqe(
     sqe
 }
 
+/// The Create I/O CQ/SQ command pair, encoded only after the backing frames
+/// are proven large enough for the geometry.
+///
+/// The individual encoders take `prp1` as a raw address, so on their own they
+/// cannot see whether the frame it names is at least `geometry.sq_bytes`/
+/// `cq_bytes`. Programming `PC=1` against a shorter frame would let the
+/// controller DMA past it (REVIEW #1201 F3). This wrapper is the safe entry
+/// point: it checks [`IoQueueGeometry::fits`] before encoding either command,
+/// so an undersized frame is [`NvmeError::QueueFrameTooSmall`] and no Create
+/// command is produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreateIoCommands {
+    /// Create I/O Completion Queue. Submit this before [`Self::sq`].
+    pub cq: [u8; NVME_SQE_LEN],
+    /// Create I/O Submission Queue.
+    pub sq: [u8; NVME_SQE_LEN],
+}
+
+/// Encode the Create I/O CQ/SQ pair after asserting `sq`/`cq` fit `geometry`.
+///
+/// `qid` names both the new completion and submission queue; `cqid` is the CQ
+/// the SQ completes into (usually the same `qid`). `iv`/`ien` configure CQ
+/// interrupts and `qprio` the SQ priority. The returned commands are inert
+/// until submitted on the admin queue; an undersized frame fails here, before
+/// any `PC=1` command can be rung.
+#[allow(clippy::too_many_arguments)]
+pub fn create_io_commands(
+    cid_cq: u16,
+    cq_prp1: u64,
+    cid_sq: u16,
+    sq_prp1: u64,
+    qid: IoQueueId,
+    cqid: IoQueueId,
+    geometry: &IoQueueGeometry,
+    sq: &[u8],
+    cq: &[u8],
+    iv: u16,
+    ien: bool,
+    qprio: u8,
+) -> Result<CreateIoCommands, NvmeError> {
+    if !geometry.fits(sq, cq) {
+        return Err(NvmeError::QueueFrameTooSmall);
+    }
+    Ok(CreateIoCommands {
+        cq: create_io_cq_sqe(cid_cq, cq_prp1, qid, geometry, iv, ien),
+        sq: create_io_sq_sqe(cid_sq, sq_prp1, qid, geometry, cqid, qprio),
+    })
+}
+
 /// Build a 64-byte NVM Read command SQE.
 ///
 /// `slba` is the starting logical block address, `nlb_zero_based` the number of
@@ -4462,6 +4511,85 @@ mod tests {
             NVME_CREATE_SQ_QPRIO_MASK,
             "qprio is masked to two bits"
         );
+    }
+
+    #[test]
+    fn create_io_commands_refuse_short_backing_frames_before_encoding() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = IoQueueGeometry::new(8, cc, 0x3FF).unwrap();
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        let sq = [0u8; 8 * NVME_SQE_LEN];
+        let cq = [0u8; 8 * NVME_CQE_LEN];
+        let ok = create_io_commands(
+            2, 0x4000, 3, 0x2000, qid, qid, &geometry, &sq, &cq, 0, false, 0,
+        )
+        .expect("exact-size frames fit");
+        assert_eq!(ok.cq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_CQ);
+        assert_eq!(ok.sq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_SQ);
+
+        assert_eq!(
+            create_io_commands(
+                2,
+                0x4000,
+                3,
+                0x2000,
+                qid,
+                qid,
+                &geometry,
+                &sq[..sq.len() - 1],
+                &cq,
+                0,
+                false,
+                0
+            )
+            .err(),
+            Some(NvmeError::QueueFrameTooSmall),
+            "one byte short of the SQ requirement is refused"
+        );
+        assert_eq!(
+            create_io_commands(
+                2,
+                0x4000,
+                3,
+                0x2000,
+                qid,
+                qid,
+                &geometry,
+                &sq,
+                &cq[..cq.len() - 1],
+                0,
+                false,
+                0
+            )
+            .err(),
+            Some(NvmeError::QueueFrameTooSmall),
+            "one byte short of the CQ requirement is refused"
+        );
+    }
+
+    #[test]
+    fn create_io_commands_bind_qsize_to_geometry_in_both_commands() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        for depth in [1u16, 2, 64, 128] {
+            let geometry = IoQueueGeometry::new(depth, cc, 0xFFFF).unwrap();
+            let qid = IoQueueId::new(1).expect("qid 1 valid");
+            let sq = [0u8; 128 * NVME_SQE_LEN];
+            let cq = [0u8; 128 * NVME_CQE_LEN];
+            let cmds = create_io_commands(
+                1, 0x4000, 2, 0x2000, qid, qid, &geometry, &sq, &cq, 0, false, 0,
+            )
+            .expect("frames fit");
+            let want_qsize = u32::from(geometry.qsize_zero_based);
+            for sqe in [cmds.cq, cmds.sq] {
+                let cdw10 = u32::from_le_bytes(
+                    sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(cdw10 & 0xFFFF, want_qsize);
+                assert_eq!(cdw10 >> 16, 1);
+            }
+        }
     }
 
     #[test]

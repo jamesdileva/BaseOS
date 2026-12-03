@@ -63,11 +63,12 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
-    bring_up_admin, byte_phys_reader, disable_controller, discover, find_mcfg, find_nvme,
-    identify_controller_sqe, identify_fixture, identify_namespace_sqe, parse_identify_controller,
-    parse_identify_namespace, pci_vendor_id, read_controller_cap, write_mcfg_line, write_nvme_line,
-    zero_admin_queue_frames, AcpiError, AdminQueue, AdminQueueGeometry, Bdf, ConfigShim, Ecam,
-    EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, MmioWindowReader, NamespaceId,
+    bring_up_admin, byte_phys_reader, create_io_commands, disable_controller, discover, find_mcfg,
+    find_nvme, identify_controller_sqe, identify_fixture, identify_namespace_sqe,
+    parse_identify_controller, parse_identify_namespace, pci_vendor_id, read_controller_cap,
+    read_sqe, write_mcfg_line, write_nvme_line, zero_admin_queue_frames, AcpiError, AdminQueue,
+    AdminQueueGeometry, Bdf, ConfigShim, Ecam, EcamWindow, EcamWindowReader, IdentityPhys,
+    IdentityReadPhys, IoQueue, IoQueueGeometry, IoQueueId, MmioWindowReader, NamespaceId,
     RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS,
     PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
 };
@@ -5508,6 +5509,20 @@ struct LiveNvme {
     /// reusable admin queue. Its NSZE/NCAP fields are the first non-Identify-
     /// Controller data the driver reads from the device.
     namespace: IdentifyNamespace,
+    /// S13 slice5b: the first live NVM Read completed on the created I/O
+    /// queue, with the magic bytes the boot script seeded at LBA 0 verified.
+    io: IoReadWitness,
+}
+
+/// Evidence that the live I/O queue performed a real Read of LBA 0.
+#[derive(Debug, Clone, Copy)]
+struct IoReadWitness {
+    /// I/O queue id the Read was submitted on (always 1 here).
+    qid: u16,
+    /// Starting logical block address (`0`).
+    slba: u64,
+    /// Logical blocks read (one).
+    nlb: u16,
 }
 
 /// Fail-closed reason for a live NVMe bring-up attempt.
@@ -5525,6 +5540,15 @@ enum LiveNvmeError {
     /// One of the admin DMA frames is not identity-mapped/writable, so VA != PA
     /// and the controller's DMA target would be wrong.
     AdminFrames,
+    /// The I/O SQ/CQ/data frames could not be allocated from the threaded boot
+    /// allocator.
+    IoAlloc,
+    /// One of the I/O DMA frames is not identity-mapped/writable.
+    IoFrames,
+    /// The Read completed but the bytes at LBA 0 did not match the seeded
+    /// [`NVME_IO_MAGIC`], so the data path is wrong even though the completion
+    /// was coherent.
+    IoMagic,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5541,6 +5565,9 @@ impl LiveNvmeError {
             Self::Bar0Window => "bar0-window",
             Self::AdminAlloc => "admin-alloc",
             Self::AdminFrames => "admin-frames",
+            Self::IoAlloc => "io-alloc",
+            Self::IoFrames => "io-frames",
+            Self::IoMagic => "io-magic",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5601,15 +5628,23 @@ fn write_live_nvme_line<E>(
             write_u64_dec(emit, nvme.namespace.ncap)?;
             write_str(emit, " sn=")?;
             write_str(emit, nvme.identify.serial_str())?;
-            write_str(emit, "\n")
+            write_str(emit, "\nNVME-IO ok=1 qid=")?;
+            write_u64_dec(emit, u64::from(nvme.io.qid))?;
+            write_str(emit, " lba=")?;
+            write_u64_dec(emit, nvme.io.slba)?;
+            write_str(emit, " nlb=")?;
+            write_u64_dec(emit, u64::from(nvme.io.nlb))?;
+            write_str(emit, " magic=BASEOS-NVME-IO!\n")
         }
         Err(LiveNvmeError::NoController { probe }) => {
             write_str(emit, "NVME-HW ok=0 reason=no-controller probe=")?;
             write_u64_hex(emit, u64::from(probe))?;
-            write_str(emit, "\n")
+            write_str(emit, "\nNVME-IO ok=0 reason=no-controller\n")
         }
         Err(err) => {
             write_str(emit, "NVME-HW ok=0 reason=")?;
+            write_str(emit, err.token())?;
+            write_str(emit, "\nNVME-IO ok=0 reason=")?;
             write_str(emit, err.token())?;
             write_str(emit, "\n")
         }
@@ -5625,6 +5660,16 @@ const NVME_BAR0_WINDOW: u64 = 2 * PAGE_SIZE;
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
+
+/// Poll bound for a single live I/O Read completion.
+#[cfg(not(test))]
+const NVME_IO_POLLS: u32 = 1_000_000;
+
+/// First bytes the boot script seeds at LBA 0 of the NVMe namespace. The live
+/// Read must return exactly this prefix, so a coherent completion with a wrong
+/// DMA target cannot pass the I/O gate.
+#[allow(dead_code)]
+const NVME_IO_MAGIC: &[u8; 15] = b"BASEOS-NVME-IO!";
 
 /// S13 #76(c)/#87/#94: live hardware NVMe ECAM + BAR0 + reusable admin queue.
 ///
@@ -5740,6 +5785,20 @@ unsafe fn live_nvme_enable(
     let Some(namespace_phys) = alloc.alloc(1) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
+    // S13 slice5b: one small I/O queue pair (depth 2) plus a Read data frame.
+    // The geometry is derived from the same `CC`, so `QSIZE` cannot disagree
+    // with the frame sizes the helper checks below.
+    let io_depth: u16 = if caps.mqes >= 1 { 2 } else { 1 };
+    let io_geometry = IoQueueGeometry::new(io_depth, cc, caps.mqes).map_err(LiveNvmeError::Nvme)?;
+    let Some(io_sq_phys) = alloc.alloc(io_geometry.sq_pages()) else {
+        return Err(LiveNvmeError::IoAlloc);
+    };
+    let Some(io_cq_phys) = alloc.alloc(io_geometry.cq_pages()) else {
+        return Err(LiveNvmeError::IoAlloc);
+    };
+    let Some(io_data_phys) = alloc.alloc(1) else {
+        return Err(LiveNvmeError::IoAlloc);
+    };
 
     // SAFETY: `lookup`/`root` are the real active-root reader, exactly as the
     // BAR0 proof above requires. Each frame is proven identity + writable so the
@@ -5763,6 +5822,22 @@ unsafe fn live_nvme_enable(
         (unsafe { IdentityWindow::from_kernel_root(&root, namespace_phys, PAGE_SIZE, lookup) })
     else {
         return Err(LiveNvmeError::AdminFrames);
+    };
+    // S13 slice5b: prove the I/O SQ/CQ/data frames are identity + writable too.
+    let Some(io_sq_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, io_sq_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::IoFrames);
+    };
+    let Some(io_cq_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, io_cq_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::IoFrames);
+    };
+    let Some(io_data_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, io_data_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNvmeError::IoFrames);
     };
 
     // SAFETY: each window proved the whole page is identity-mapped writable RAM
@@ -5791,16 +5866,59 @@ unsafe fn live_nvme_enable(
     if namespace_buf.as_ptr() as u64 != namespace_win.base() {
         return Err(LiveNvmeError::AdminFrames);
     }
+    // SAFETY: as above for the I/O submission queue frame.
+    let io_sq =
+        unsafe { core::slice::from_raw_parts_mut(io_sq_win.base() as *mut u8, PAGE_SIZE as usize) };
+    // SAFETY: as above for the I/O completion queue frame.
+    let io_cq =
+        unsafe { core::slice::from_raw_parts_mut(io_cq_win.base() as *mut u8, PAGE_SIZE as usize) };
+    // SAFETY: as above for the Read data frame.
+    let io_data = unsafe {
+        core::slice::from_raw_parts_mut(io_data_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    if io_sq.as_ptr() as u64 != io_sq_win.base()
+        || io_cq.as_ptr() as u64 != io_cq_win.base()
+        || io_data.as_ptr() as u64 != io_data_win.base()
+    {
+        return Err(LiveNvmeError::IoFrames);
+    }
+    io_sq.fill(0);
+    io_cq.fill(0);
+    io_data.fill(0);
+
+    // REVIEW #1201 F3: encode the Create I/O pair through the helper that
+    // checks the real frames against the geometry, so `PC=1` can never be rung
+    // against a frame the controller would DMA past.
+    let io_commands = create_io_commands(
+        3,
+        io_cq_phys,
+        4,
+        io_sq_phys,
+        IoQueueId::FIRST,
+        IoQueueId::FIRST,
+        &io_geometry,
+        &*io_sq,
+        &*io_cq,
+        0,
+        false,
+        0,
+    )
+    .map_err(LiveNvmeError::Nvme)?;
 
     zero_admin_queue_frames(&mut *asq, &mut *acq, &geometry).map_err(LiveNvmeError::Nvme)?;
     bring_up_admin(&mut mmio, &geometry, asq_phys, acq_phys, NVME_ENABLE_POLLS)
         .map_err(LiveNvmeError::Nvme)?;
 
-    // S13 #94 slice 3b: two admin commands on one persisted queue. The chain
+    // S13 #94 slice 3b / #97: admin commands on one persisted queue. The chain
     // short-circuits on the first submit/parse error, so a poisoned queue skips
-    // the Namespace Identify instead of ringing a doorbell it cannot account for
+    // the remaining commands instead of ringing a doorbell it cannot account for
     // (REVIEW #1182 carry-over a). The ASQ/ACQ frames stay borrowed by the queue
     // until the disable below (REVIEW #1182 carry-over b).
+    //
+    // Commands 1-2 are Identify Controller/Namespace (CID 1/2), commands 3-4 are
+    // Create I/O CQ then SQ (CID 3/4). The Create pair was encoded by
+    // `create_io_commands`, which refused unless the real frames fit the
+    // geometry (REVIEW #1201 F3).
     let identify_outcome = match AdminQueue::new(asq, acq, &geometry, &caps) {
         Ok(mut queue) => queue
             // Command 1: Identify Controller (CID 1) into `identify_phys`.
@@ -5823,22 +5941,70 @@ unsafe fn live_nvme_enable(
                     )
                     .and_then(|_| parse_identify_namespace(namespace_buf))
                     .map(|namespace| (identify, namespace))
+            })
+            .and_then(|pair| {
+                // Commands 3-4: create the I/O CQ before its SQ, both on the
+                // admin queue that already advanced its tail across CID 1/2.
+                queue
+                    .submit(&mut mmio, &io_commands.cq, 3, NVME_IDENTIFY_POLLS)
+                    .and_then(|_| queue.submit(&mut mmio, &io_commands.sq, 4, NVME_IDENTIFY_POLLS))
+                    .map(|_| pair)
             }),
         Err(err) => Err(err),
     };
 
+    // S13 slice5b: after the admin queue created the I/O pair, submit one real
+    // Read of LBA 0 on it and verify the seeded magic. Skip the Read when the
+    // admin chain already failed (a Create I/O command was never rung), so a
+    // failed bring-up does not spend the poll budget on a queue that cannot
+    // exist.
+    let io_outcome: Result<(), LiveNvmeError> = if identify_outcome.is_ok() {
+        IoQueue::new(
+            &mut *io_sq,
+            &mut *io_cq,
+            io_geometry,
+            &caps,
+            IoQueueId::FIRST,
+        )
+        .map_err(LiveNvmeError::Nvme)
+        .and_then(|mut io| {
+            io.submit(
+                &mut mmio,
+                &read_sqe(1, NamespaceId::FIRST, 0, 0, io_data_phys),
+                1,
+                NVME_IO_POLLS,
+            )
+            .map_err(LiveNvmeError::Nvme)
+        })
+        .and_then(|_| {
+            if io_data[..NVME_IO_MAGIC.len()] == *NVME_IO_MAGIC {
+                Ok(())
+            } else {
+                Err(LiveNvmeError::IoMagic)
+            }
+        })
+    } else {
+        Ok(())
+    };
+
     // Never leave the controller enabled over frames owned only by this stack
-    // frame (REVIEW #1167 F1 / board #93). The disable runs after both commands
-    // so every success *and* error path tears the controller down, then the first
-    // error (if any) is propagated (REVIEW #1175 / #1182 carry-over a).
+    // frame (REVIEW #1167 F1 / board #93). The disable runs after both admin and
+    // I/O commands so every success *and* error path tears the controller down,
+    // then the first error (if any) is propagated (REVIEW #1175 / #1182).
     disable_controller(&mut mmio, NVME_ENABLE_POLLS).map_err(LiveNvmeError::Nvme)?;
     let (identify, namespace) = identify_outcome.map_err(LiveNvmeError::Nvme)?;
+    io_outcome?;
 
     Ok(LiveNvme {
         function,
         host_bridge_vendor,
         identify,
         namespace,
+        io: IoReadWitness {
+            qid: IoQueueId::FIRST.get(),
+            slba: 0,
+            nlb: 1,
+        },
     })
 }
 
@@ -9561,6 +9727,11 @@ mod tests {
                 ncap: 0x0010_0000,
                 nlbaf: 4,
             },
+            io: IoReadWitness {
+                qid: 1,
+                slba: 0,
+                nlb: 1,
+            },
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9571,7 +9742,8 @@ mod tests {
         assert_eq!(
             core::str::from_utf8(&out).unwrap(),
             "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 \
-             vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 nsze=2097152 ncap=1048576 sn=baseos\n"
+             vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 nsze=2097152 ncap=1048576 sn=baseos\n\
+             NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!\n"
         );
     }
 
@@ -9588,52 +9760,68 @@ mod tests {
             .unwrap();
             std::string::String::from_utf8(out).unwrap()
         };
-        assert_eq!(collect(LiveNvmeError::Mcfg), "NVME-HW ok=0 reason=mcfg\n");
+        assert_eq!(
+            collect(LiveNvmeError::Mcfg),
+            "NVME-HW ok=0 reason=mcfg\nNVME-IO ok=0 reason=mcfg\n"
+        );
         assert_eq!(
             collect(LiveNvmeError::EcamWindow),
-            "NVME-HW ok=0 reason=ecam-window\n"
+            "NVME-HW ok=0 reason=ecam-window\nNVME-IO ok=0 reason=ecam-window\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Bar0Window),
-            "NVME-HW ok=0 reason=bar0-window\n"
+            "NVME-HW ok=0 reason=bar0-window\nNVME-IO ok=0 reason=bar0-window\n"
         );
         assert_eq!(
             collect(LiveNvmeError::AdminAlloc),
-            "NVME-HW ok=0 reason=admin-alloc\n"
+            "NVME-HW ok=0 reason=admin-alloc\nNVME-IO ok=0 reason=admin-alloc\n"
         );
         assert_eq!(
             collect(LiveNvmeError::AdminFrames),
-            "NVME-HW ok=0 reason=admin-frames\n"
+            "NVME-HW ok=0 reason=admin-frames\nNVME-IO ok=0 reason=admin-frames\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::IoAlloc),
+            "NVME-HW ok=0 reason=io-alloc\nNVME-IO ok=0 reason=io-alloc\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::IoFrames),
+            "NVME-HW ok=0 reason=io-frames\nNVME-IO ok=0 reason=io-frames\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::IoMagic),
+            "NVME-HW ok=0 reason=io-magic\nNVME-IO ok=0 reason=io-magic\n"
         );
         // REVIEW #1154 F2: absent controller carries the host-bridge probe, so
         // the line proves enumeration ran rather than claiming a dead window.
         assert_eq!(
             collect(LiveNvmeError::NoController { probe: 0x8086 }),
-            "NVME-HW ok=0 reason=no-controller probe=0x8086\n"
+            "NVME-HW ok=0 reason=no-controller probe=0x8086\n\
+             NVME-IO ok=0 reason=no-controller\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::EcamUnreadable)),
-            "NVME-HW ok=0 reason=ecam-unreadable\n"
+            "NVME-HW ok=0 reason=ecam-unreadable\nNVME-IO ok=0 reason=ecam-unreadable\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::EnableTimeout)),
-            "NVME-HW ok=0 reason=enable-timeout\n"
+            "NVME-HW ok=0 reason=enable-timeout\nNVME-IO ok=0 reason=enable-timeout\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::BadQueueAddress)),
-            "NVME-HW ok=0 reason=bad-queue-address\n"
+            "NVME-HW ok=0 reason=bad-queue-address\nNVME-IO ok=0 reason=bad-queue-address\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::CompletionTimeout)),
-            "NVME-HW ok=0 reason=completion-timeout\n"
+            "NVME-HW ok=0 reason=completion-timeout\nNVME-IO ok=0 reason=completion-timeout\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::CompletionStatus)),
-            "NVME-HW ok=0 reason=completion-status\n"
+            "NVME-HW ok=0 reason=completion-status\nNVME-IO ok=0 reason=completion-status\n"
         );
         assert_eq!(
             collect(LiveNvmeError::Nvme(NvmeError::IdentifyMalformed)),
-            "NVME-HW ok=0 reason=identify-malformed\n"
+            "NVME-HW ok=0 reason=identify-malformed\nNVME-IO ok=0 reason=identify-malformed\n"
         );
     }
 
@@ -9705,6 +9893,45 @@ mod tests {
         assert!(
             disable < ok,
             "the controller must be disabled before the live path returns Ok"
+        );
+    }
+
+    #[test]
+    fn live_nvme_enable_wires_checked_create_io_pair_and_live_read() {
+        // S13 slice5b / REVIEW #1201 F3: the live path must encode Create I/O
+        // through the frame-aware helper (not the raw encoders), bring up the
+        // admin queue after encoding, then perform a real Read on the created
+        // I/O queue before the controller is disabled.
+        const SRC: &str = include_str!("main.rs");
+        let create = SRC
+            .find(concat!("create_io_", "commands("))
+            .expect("the live path must use the frame-checked Create I/O helper");
+        let bring_up = SRC
+            .find(concat!("bring_up_admin(", "&mut mmio"))
+            .expect("the live path must bring up the admin queue");
+        let io_queue = SRC
+            .find(concat!("IoQueue::", "new("))
+            .expect("the live path must bind the created I/O queue");
+        let io_read = SRC
+            .find(concat!(
+                "read_",
+                "sqe(1, NamespaceId::FIRST, 0, 0, io_data_phys)"
+            ))
+            .expect("the live path must Read LBA 0 into the data frame");
+        let disable = SRC
+            .find(concat!("disable_", "controller(&mut mmio"))
+            .expect("the live path must disable the controller");
+        assert!(
+            create < bring_up,
+            "the Create I/O pair must be encoded (and frame-checked) before bring-up"
+        );
+        assert!(
+            bring_up < io_queue && io_queue < io_read,
+            "the I/O queue must be bound before it submits the Read"
+        );
+        assert!(
+            io_read < disable,
+            "the Read must complete before the controller is disabled"
         );
     }
 }

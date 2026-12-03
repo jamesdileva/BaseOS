@@ -9513,3 +9513,41 @@ Format per entry (per `implementation-guide.md` §31):
   with the frame, and the I/O submit/poll/poison state machine is host-pinned.
   Next is slice5b live wiring (Create I/O CQ/SQ over `AdminQueue` + Read LBA0)
   with the QEMU `NVME-IO ok=1` gate.
+
+## S13 slice5b: live Create I/O + Read LBA0 with a frame-checked encoder (2026-12-02)
+
+- **Decision:** close REVIEW #1201 F3 by adding `create_io_commands`, a helper
+  that takes `&IoQueueGeometry` plus the real `sq`/`cq` slices and asserts
+  `geometry.fits(sq, cq)` before encoding either Create I/O command; wire the
+  live path to create a depth-2 I/O CQ then SQ on the persisted `AdminQueue`,
+  submit a real `Read` of LBA 0 on `IoQueue`, verify the DMA buffer starts with
+  `BASEOS-NVME-IO!`, and gate it as `NVME-IO ok=1 qid=1 lba=0 nlb=1
+  magic=BASEOS-NVME-IO!`.
+- **Why:** the raw encoders took `prp1` as an address they could not see, so a
+  caller could ring `PC=1` against a frame shorter than the geometry and let the
+  controller DMA past it before `IoQueue::new` ever checked `fits()`. A live
+  Create I/O + Read is also the first end-to-end I/O data-path proof (completion
+  plus seeded payload), not just admin Identify.
+- **What landed:** `CreateIoCommands` + `create_io_commands` (frame-aware,
+  fails `QueueFrameTooSmall` before encoding); two kernel tests (short SQ/CQ
+  frames refused, QSIZE bound to geometry in both commands for depths 1/2/64/
+  128). Live path allocates/proves/zeroes I/O SQ/CQ/data frames, submits Create
+  I/O CQ (CID 3) then SQ (CID 4) on the same admin queue after Identify, binds
+  `IoQueue`, submits `read_sqe` LBA0/1-block, checks the magic, and disables the
+  controller after both admin and I/O work. `boot-uefi.ps1` re-seeds LBA 0 every
+  run, adds the `NVME-IO` derived gate and summary/diagnostic rows;
+  `test-boot-uefi-gates.ps1` locks the pattern and adds positive plus
+  ok=0/qid=0/lba=1/nlb=2/missing- or wrong-magic/ok=10/newline-split negatives.
+- **Alternatives:** assert `fits()` only at the live call site (rejected: leaves
+  a footgun for the next caller); verify only the completion status (rejected:
+  a wrong DMA target could still pass); issue Read on the admin queue (rejected:
+  the NVM Read opcode is an I/O command).
+- **Expected / Measured:** `cargo test -p baseos-kernel --lib` 486/486 (nvme
+  144/144), `cargo test -p baseos-boot-uefi` 78/78, gate control 241/241,
+  `fmt --check` clean, host/UEFI clippy `-D warnings` clean. QEMU q35 TCG:
+  `NVME-HW ok=1 ... nsze=2048 ncap=2048 sn=baseos` and `NVME-IO ok=1 qid=1
+  lba=0 nlb=1 magic=BASEOS-NVME-IO!`, `UEFI BOOT PASS`.
+- **Final:** board #97/#98 are satisfied: the driver creates a live I/O queue
+  and reads seeded data through it, and the Create I/O path cannot encode a
+  frame/geometry mismatch. Next S13 work is Write/unmap or throughput
+  measurement over this queue.
