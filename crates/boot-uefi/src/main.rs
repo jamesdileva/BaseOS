@@ -9933,5 +9933,16 @@ mod tests {
             io_read < disable,
             "the Read must complete before the controller is disabled"
         );
+        // REVIEW #1203 residual 2: pin that the live path never calls the raw
+        // (frame-blind) encoders directly; the frame-aware helper is the only
+        // Create I/O entry point.
+        assert!(
+            !SRC.contains(concat!("create_io_", "cq_sqe(")),
+            "the live path must not call the raw Create I/O CQ encoder"
+        );
+        assert!(
+            !SRC.contains(concat!("create_io_", "sq_sqe(")),
+            "the live path must not call the raw Create I/O SQ encoder"
+        );
     }
 }

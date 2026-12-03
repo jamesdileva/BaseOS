@@ -9551,3 +9551,29 @@ Format per entry (per `implementation-guide.md` §31):
   and reads seeded data through it, and the Create I/O path cannot encode a
   frame/geometry mismatch. Next S13 work is Write/unmap or throughput
   measurement over this queue.
+
+
+## S13 slice5c: make Create I/O frame-check non-recurrable (REVIEW #1203 residuals) (2026-12-02)
+
+- **Decision:** demote the raw `create_io_cq_sqe`/`create_io_sq_sqe` encoders to
+  private so `create_io_commands` (which runs `geometry.fits` first) is the only
+  public Create I/O entry point, and add a source-order negative assert that the
+  live path never references the raw encoders.
+- **Why:** REVIEW #1203 residual 1 noted the F3 footgun still existed at the API
+  boundary even though the one live call site was fixed; a future caller could
+  re-introduce a frame-blind `PC=1`. Making the encoders private makes that a
+  compile error instead of a latent DMA overrun. Residual 2 asked for a negative
+  ordering assert if they stayed public; the assert is kept as documentation.
+- **What landed:** `fn create_io_cq_sqe`/`fn create_io_sq_sqe` (was `pub`; the
+  in-module tests still exercise them), doc notes pointing callers at
+  `create_io_commands`, and two `!SRC.contains(...)` assertions in
+  `live_nvme_enable_wires_checked_create_io_pair_and_live_read`.
+- **Alternatives:** leave them `pub` + rely on the source-order test (rejected:
+  tests only catch committed text, not a new caller); delete the raw encoders and
+  inline them (rejected: keeps the small unit tests that pin field layout).
+- **Expected / Measured:** kernel lib 486/486 (nvme 144/144), boot-uefi 78/78,
+  gate control 241/241, `fmt --check` clean, host and UEFI clippy `-D warnings`
+  clean. Residual 3 (sq_pages/cq_pages vs PAGE_SIZE IdentityWindow) stays open
+  as low-severity: depth 2 is safe and any larger depth fails `fits()` closed.
+- **Final:** F3 is now non-recurrable at the type boundary; S13 can proceed to
+  Write/unmap or throughput over the live I/O queue.

@@ -1833,8 +1833,12 @@ impl IoQueueId {
 /// `QSIZE` (bits 15:0); `CDW11` carries `IV` (bits 31:16), `IEN` (bit 1) and the
 /// always-set `PC` (bit 0). Reserved bytes stay zero so the SQE is a well-formed
 /// admin command.
+///
+/// Private on purpose (REVIEW #1203 residual 1): this encoder cannot see the
+/// frame length, so callers must go through [`create_io_commands`], which runs
+/// [`IoQueueGeometry::fits`] first.
 #[must_use]
-pub fn create_io_cq_sqe(
+fn create_io_cq_sqe(
     cid: u16,
     prp1: u64,
     qid: IoQueueId,
@@ -1866,8 +1870,12 @@ pub fn create_io_cq_sqe(
 /// (urgent/high/medium/low). `CDW10` carries `QID` (bits 31:16) and `QSIZE`
 /// (bits 15:0); `CDW11` carries `CQID` (bits 31:16), `QPRIO` (bits 2:1, masked
 /// to two bits) and the always-set `PC` (bit 0). Reserved bytes stay zero.
+///
+/// Private on purpose (REVIEW #1203 residual 1): this encoder cannot see the
+/// frame length, so callers must go through [`create_io_commands`], which runs
+/// [`IoQueueGeometry::fits`] first.
 #[must_use]
-pub fn create_io_sq_sqe(
+fn create_io_sq_sqe(
     cid: u16,
     prp1: u64,
     qid: IoQueueId,
