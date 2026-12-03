@@ -9577,3 +9577,28 @@ Format per entry (per `implementation-guide.md` §31):
   as low-severity: depth 2 is safe and any larger depth fails `fits()` closed.
 - **Final:** F3 is now non-recurrable at the type boundary; S13 can proceed to
   Write/unmap or throughput over the live I/O queue.
+
+## S13 slice5d: bind Create I/O PRP1 to the checked frame (REVIEW #1206) (2026-12-02)
+
+- **Decision:** `create_io_commands` no longer takes `cq_prp1`/`sq_prp1`; it
+  derives each command's `PRP1` from the backing slice pointer
+  (`cq.as_ptr()`/`sq.as_ptr()`).
+- **Why:** REVIEW #1206 showed the slice5c claim was overstated: `fits` checked
+  only frame *length*, so a caller could still pair a correctly-sized slice with
+  a `PRP1` naming a different, shorter frame and ring `PC=1`, reproducing F3.
+  Taking the address as a parameter left length and DMA target independently
+  controllable.
+- **What landed:** signature change in `nvme.rs` (removed the two `prp1` params),
+  `PRP1` derived from the slice pointer inside the helper, updated docs that make
+  the identity-mapping (`VA == PA`, `IdentityWindow`) requirement explicit, live
+  call site passes only slices, and the negative-path test now also asserts the
+  encoded `PRP1` equals `sq`/`cq.as_ptr()`.
+- **Alternatives:** (b) assert `prp1 == slice.as_ptr()` at runtime (rejected:
+  runtime assert where a type-level coupling is available); (c) soften the claim
+  to "length-checked" (rejected: leaves the footgun).
+- **Expected / Measured:** kernel lib 486 passed / 0 failed / 1 ignored (nvme
+  suite green), boot-uefi 78/78, gate control 241/241, `fmt --check` clean, host
+  and UEFI clippy `-D warnings` clean. The live path already asserts
+  `ptr == window base`, so deriving `PRP1` changes no wire value.
+- **Final:** the length check and the DMA target are now coupled by construction;
+  F3 is non-recurrable at the API boundary. Next: S13 slice6 Write + throughput.

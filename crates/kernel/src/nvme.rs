@@ -1921,12 +1921,18 @@ pub struct CreateIoCommands {
 /// interrupts and `qprio` the SQ priority. The returned commands are inert
 /// until submitted on the admin queue; an undersized frame fails here, before
 /// any `PC=1` command can be rung.
+///
+/// `PRP1` for each command is derived from the backing slice pointer, not taken
+/// as a caller-supplied address, so the length check and the DMA target are
+/// coupled by construction (REVIEW #1206). This makes the identity-mapping
+/// requirement explicit: the frames must be mapped `VA == PA` (the
+/// `IdentityWindow` contract), so `as_ptr()` is also the frame's physical
+/// address. A caller can no longer pair a correctly-sized slice with a `PRP1`
+/// that names a different, shorter frame.
 #[allow(clippy::too_many_arguments)]
 pub fn create_io_commands(
     cid_cq: u16,
-    cq_prp1: u64,
     cid_sq: u16,
-    sq_prp1: u64,
     qid: IoQueueId,
     cqid: IoQueueId,
     geometry: &IoQueueGeometry,
@@ -1940,8 +1946,8 @@ pub fn create_io_commands(
         return Err(NvmeError::QueueFrameTooSmall);
     }
     Ok(CreateIoCommands {
-        cq: create_io_cq_sqe(cid_cq, cq_prp1, qid, geometry, iv, ien),
-        sq: create_io_sq_sqe(cid_sq, sq_prp1, qid, geometry, cqid, qprio),
+        cq: create_io_cq_sqe(cid_cq, cq.as_ptr() as u64, qid, geometry, iv, ien),
+        sq: create_io_sq_sqe(cid_sq, sq.as_ptr() as u64, qid, geometry, cqid, qprio),
     })
 }
 
@@ -4528,19 +4534,33 @@ mod tests {
         let qid = IoQueueId::new(1).expect("qid 1 valid");
         let sq = [0u8; 8 * NVME_SQE_LEN];
         let cq = [0u8; 8 * NVME_CQE_LEN];
-        let ok = create_io_commands(
-            2, 0x4000, 3, 0x2000, qid, qid, &geometry, &sq, &cq, 0, false, 0,
-        )
-        .expect("exact-size frames fit");
+        let ok = create_io_commands(2, 3, qid, qid, &geometry, &sq, &cq, 0, false, 0)
+            .expect("exact-size frames fit");
         assert_eq!(ok.cq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_CQ);
         assert_eq!(ok.sq[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_SQ);
+        assert_eq!(
+            u64::from_le_bytes(
+                ok.cq[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            cq.as_ptr() as u64,
+            "CQ PRP1 is derived from the backing slice pointer"
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                ok.sq[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            sq.as_ptr() as u64,
+            "SQ PRP1 is derived from the backing slice pointer"
+        );
 
         assert_eq!(
             create_io_commands(
                 2,
-                0x4000,
                 3,
-                0x2000,
                 qid,
                 qid,
                 &geometry,
@@ -4557,9 +4577,7 @@ mod tests {
         assert_eq!(
             create_io_commands(
                 2,
-                0x4000,
                 3,
-                0x2000,
                 qid,
                 qid,
                 &geometry,
@@ -4583,10 +4601,8 @@ mod tests {
             let qid = IoQueueId::new(1).expect("qid 1 valid");
             let sq = [0u8; 128 * NVME_SQE_LEN];
             let cq = [0u8; 128 * NVME_CQE_LEN];
-            let cmds = create_io_commands(
-                1, 0x4000, 2, 0x2000, qid, qid, &geometry, &sq, &cq, 0, false, 0,
-            )
-            .expect("frames fit");
+            let cmds = create_io_commands(1, 2, qid, qid, &geometry, &sq, &cq, 0, false, 0)
+                .expect("frames fit");
             let want_qsize = u32::from(geometry.qsize_zero_based);
             for sqe in [cmds.cq, cmds.sq] {
                 let cdw10 = u32::from_le_bytes(

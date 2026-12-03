@@ -5886,14 +5886,13 @@ unsafe fn live_nvme_enable(
     io_cq.fill(0);
     io_data.fill(0);
 
-    // REVIEW #1201 F3: encode the Create I/O pair through the helper that
-    // checks the real frames against the geometry, so `PC=1` can never be rung
-    // against a frame the controller would DMA past.
+    // REVIEW #1201 F3 / #1206: encode the Create I/O pair through the helper
+    // that checks the real frames against the geometry AND derives each PRP1
+    // from that same frame pointer, so `PC=1` can never be rung against a frame
+    // the controller would DMA past.
     let io_commands = create_io_commands(
         3,
-        io_cq_phys,
         4,
-        io_sq_phys,
         IoQueueId::FIRST,
         IoQueueId::FIRST,
         &io_geometry,
