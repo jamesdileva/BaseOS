@@ -9482,3 +9482,34 @@ Format per entry (per `implementation-guide.md` §31):
   and `clippy` clean.
 - **Final:** I/O queue creation can now be encoded and asserted on the wire;
   next slice is the Create-I/O-queue bring-up over `AdminQueue` + a live Read.
+
+## S13 slice5a follow-up: make Create I/O qsize geometry-owned + IoQueue submit tests (2026-12-02)
+
+- **Decision:** close REVIEW #1199 F1 by changing `create_io_cq_sqe`/
+  `create_io_sq_sqe` to take `&IoQueueGeometry` and derive `CDW10.QSIZE` from
+  `qsize_zero_based` internally (the raw `u16` argument is gone), and close F2
+  by adding direct `IoQueue::submit` tests over a mock I/O completion DMA.
+- **Why:** slice5a made `IoQueueGeometry` validate depth/bounds and exposed
+  `fits()`, but the Create encoders still accepted an arbitrary qsize, so live
+  wiring could ring `PC=1` with a qsize that disagreed with the allocated frame
+  and let the controller DMA past it. `IoQueue::submit`/`poll_completion` (slot
+  write, tail ring, phase-tracked poll, poison, cid mismatch, status) also had
+  no direct coverage before live wiring.
+- **What landed:** geometry-derived QSIZE in both encoders (mismatch now
+  unrepresentable); a test pinning `geometry.qsize_zero_based` to the CDW10
+  value for depths 2/64/256; `IoController` DMA mock + tests for slot write /
+  tail+CQ head doorbells, depth-2 wrap with phase flip, timeout -> poison,
+  wrong-cid -> `CompletionMalformed` + poison, non-zero status ->
+  `CompletionStatus` but reusable, and unwritable tail (reusable) vs CQ-head
+  (poison) doorbells.
+- **Alternatives:** keep the raw qsize and add a runtime assert at the call site
+  (rejected: leaves a mismatched value representable); skip F2 until after live
+  wiring (rejected: the risky tail/phase/poison paths would be exercised only on
+  hardware, where failures are expensive).
+- **Expected / Measured:** `cargo test -p baseos-kernel --lib nvme` 142/142
+  (+7), full kernel lib 484/484 (was 477), `cargo fmt --check` and `cargo clippy
+  -p baseos-kernel --all-targets -- -D warnings` clean.
+- **Final:** Create I/O commands can no longer program a qsize that disagrees
+  with the frame, and the I/O submit/poll/poison state machine is host-pinned.
+  Next is slice5b live wiring (Create I/O CQ/SQ over `AdminQueue` + Read LBA0)
+  with the QEMU `NVME-IO ok=1` gate.

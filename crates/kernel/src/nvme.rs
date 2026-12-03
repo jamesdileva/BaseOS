@@ -1825,18 +1825,20 @@ impl IoQueueId {
 
 /// Build a 64-byte Create I/O Completion Queue command SQE.
 ///
-/// `qsize_zero_based` is the `QSIZE` field as the spec defines it (queue depth
-/// minus one), `prp1` is the physical address of the contiguous completion
-/// queue frame, `iv` selects the interrupt vector, and `ien` sets interrupt
-/// enable. `CDW10` carries `QID` (bits 31:16) and `QSIZE` (bits 15:0); `CDW11`
-/// carries `IV` (bits 31:16), `IEN` (bit 1) and the always-set `PC` (bit 0).
-/// Reserved bytes stay zero so the SQE is a well-formed admin command.
+/// `geometry` supplies the `QSIZE` field (`qsize_zero_based`, depth minus one),
+/// so the value programmed into `CDW10` cannot diverge from the depth the
+/// backing frame was sized for (REVIEW #1196). `prp1` is the physical address
+/// of the contiguous completion queue frame, `iv` selects the interrupt vector,
+/// and `ien` sets interrupt enable. `CDW10` carries `QID` (bits 31:16) and
+/// `QSIZE` (bits 15:0); `CDW11` carries `IV` (bits 31:16), `IEN` (bit 1) and the
+/// always-set `PC` (bit 0). Reserved bytes stay zero so the SQE is a well-formed
+/// admin command.
 #[must_use]
 pub fn create_io_cq_sqe(
     cid: u16,
     prp1: u64,
     qid: IoQueueId,
-    qsize_zero_based: u16,
+    geometry: &IoQueueGeometry,
     iv: u16,
     ien: bool,
 ) -> [u8; NVME_SQE_LEN] {
@@ -1844,7 +1846,7 @@ pub fn create_io_cq_sqe(
     sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_CREATE_IO_CQ;
     sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
     sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
-    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(qsize_zero_based);
+    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(geometry.qsize_zero_based);
     sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&cdw10.to_le_bytes());
     let mut cdw11 = NVME_CREATE_QUEUE_PC | (u32::from(iv) << NVME_CREATE_CQ_IV_SHIFT);
     if ien {
@@ -1856,9 +1858,11 @@ pub fn create_io_cq_sqe(
 
 /// Build a 64-byte Create I/O Submission Queue command SQE.
 ///
-/// `qsize_zero_based` is the `QSIZE` field (depth minus one), `prp1` is the
-/// physical address of the contiguous submission queue frame, `cqid` is the
-/// completion queue this SQ completes into, and `qprio` is the 2-bit priority
+/// `geometry` supplies the `QSIZE` field (`qsize_zero_based`, depth minus one),
+/// so the value programmed into `CDW10` cannot diverge from the depth the
+/// backing frame was sized for (REVIEW #1196). `prp1` is the physical address
+/// of the contiguous submission queue frame, `cqid` is the completion queue
+/// this SQ completes into, and `qprio` is the 2-bit priority
 /// (urgent/high/medium/low). `CDW10` carries `QID` (bits 31:16) and `QSIZE`
 /// (bits 15:0); `CDW11` carries `CQID` (bits 31:16), `QPRIO` (bits 2:1, masked
 /// to two bits) and the always-set `PC` (bit 0). Reserved bytes stay zero.
@@ -1867,7 +1871,7 @@ pub fn create_io_sq_sqe(
     cid: u16,
     prp1: u64,
     qid: IoQueueId,
-    qsize_zero_based: u16,
+    geometry: &IoQueueGeometry,
     cqid: IoQueueId,
     qprio: u8,
 ) -> [u8; NVME_SQE_LEN] {
@@ -1875,7 +1879,7 @@ pub fn create_io_sq_sqe(
     sqe[NVME_SQE_OPC_OFFSET] = NVME_ADMIN_OPC_CREATE_IO_SQ;
     sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
     sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
-    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(qsize_zero_based);
+    let cdw10 = (u32::from(qid.get()) << 16) | u32::from(geometry.qsize_zero_based);
     sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&cdw10.to_le_bytes());
     let cdw11 = NVME_CREATE_QUEUE_PC
         | ((u32::from(qprio) << NVME_CREATE_SQ_QPRIO_SHIFT) & NVME_CREATE_SQ_QPRIO_MASK)
@@ -4361,8 +4365,10 @@ mod tests {
 
     #[test]
     fn create_io_cq_sqe_encodes_qid_qsize_iv_ien_and_pc() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = IoQueueGeometry::new(64, cc, 0x3FF).expect("geometry depth 64");
         let qid = IoQueueId::new(1).expect("qid 1 valid");
-        let sqe = create_io_cq_sqe(0x0021, 0x0000_0000_1234_5000, qid, 63, 0x0007, true);
+        let sqe = create_io_cq_sqe(0x0021, 0x0000_0000_1234_5000, qid, &geometry, 0x0007, true);
         assert_eq!(sqe.len(), NVME_SQE_LEN);
         assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_CQ);
         assert_eq!(
@@ -4394,7 +4400,7 @@ mod tests {
             .count();
         assert_eq!(reserved, 0);
 
-        let no_int = create_io_cq_sqe(0, 0, qid, 0, 0, false);
+        let no_int = create_io_cq_sqe(0, 0, qid, &geometry, 0, false);
         assert_eq!(
             u32::from_le_bytes(
                 no_int[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
@@ -4407,9 +4413,11 @@ mod tests {
 
     #[test]
     fn create_io_sq_sqe_encodes_qid_qsize_cqid_qprio_and_pc() {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = IoQueueGeometry::new(128, cc, 0x3FF).expect("geometry depth 128");
         let qid = IoQueueId::new(2).expect("qid 2 valid");
         let cqid = IoQueueId::new(1).expect("cqid 1 valid");
-        let sqe = create_io_sq_sqe(0x0031, 0x0000_0000_ABCD_E000, qid, 127, cqid, 0x3);
+        let sqe = create_io_sq_sqe(0x0031, 0x0000_0000_ABCD_E000, qid, &geometry, cqid, 0x3);
         assert_eq!(sqe.len(), NVME_SQE_LEN);
         assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_ADMIN_OPC_CREATE_IO_SQ);
         assert_eq!(
@@ -4443,7 +4451,7 @@ mod tests {
             .count();
         assert_eq!(reserved, 0);
 
-        let clamped = create_io_sq_sqe(0, 0, qid, 0, cqid, 0xFF);
+        let clamped = create_io_sq_sqe(0, 0, qid, &geometry, cqid, 0xFF);
         let cdw11 = u32::from_le_bytes(
             clamped[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
                 .try_into()
@@ -4598,6 +4606,336 @@ mod tests {
         let mut cq = [0u8; 8 * NVME_CQE_LEN];
         let queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
         assert_eq!(queue.qid(), qid);
+    }
+
+    #[test]
+    fn create_io_commands_program_geometry_qsize_into_cdw10() {
+        // REVIEW #1196 F1: the encoders consume the validated geometry, so the
+        // QSIZE that reaches the wire is exactly the depth the frame was sized
+        // for and a caller cannot supply a mismatched raw value.
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        let cqid = IoQueueId::new(1).expect("cqid 1 valid");
+        for depth in [2u16, 64, 256] {
+            let geometry = IoQueueGeometry::new(depth, cc, 0x3FF).expect("geometry");
+            let cq = create_io_cq_sqe(0, 0, qid, &geometry, 0, false);
+            let cq_qsize = u32::from_le_bytes(
+                cq[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            ) & 0xFFFF;
+            assert_eq!(cq_qsize, u32::from(geometry.qsize_zero_based));
+            assert_eq!(geometry.qsize_zero_based, depth - 1);
+
+            let sq = create_io_sq_sqe(0, 0, qid, &geometry, cqid, 0);
+            let sq_qsize = u32::from_le_bytes(
+                sq[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            ) & 0xFFFF;
+            assert_eq!(sq_qsize, u32::from(geometry.qsize_zero_based));
+        }
+    }
+
+    /// Controller that "DMAs" a canned completion into the caller's CQ when the
+    /// I/O SQ-tail doorbell is rung, and records every I/O doorbell value.
+    struct IoController {
+        cap: u64,
+        cq: *mut u8,
+        qid: IoQueueId,
+        status_field: u16,
+        cid_echo: u16,
+        phase: bool,
+        depth: u16,
+        cq_slot: u16,
+        complete: bool,
+        fail_sq_doorbell: bool,
+        fail_cq_doorbell: bool,
+        sq_tail_writes: std::vec::Vec<(u32, u16)>,
+        cq_head_writes: std::vec::Vec<(u32, u16)>,
+    }
+
+    impl IoController {
+        fn new(cq: *mut u8, qid: IoQueueId) -> Self {
+            Self {
+                cap: 0x03FF,
+                cq,
+                qid,
+                status_field: 0,
+                cid_echo: 1,
+                phase: true,
+                depth: 16,
+                cq_slot: 0,
+                complete: true,
+                fail_sq_doorbell: false,
+                fail_cq_doorbell: false,
+                sq_tail_writes: std::vec::Vec::new(),
+                cq_head_writes: std::vec::Vec::new(),
+            }
+        }
+
+        fn sq_doorbell(&self) -> u32 {
+            ControllerCapabilities::from_cap(self.cap).io_sq_tail_doorbell(self.qid)
+        }
+
+        fn cq_doorbell(&self) -> u32 {
+            ControllerCapabilities::from_cap(self.cap).io_cq_head_doorbell(self.qid)
+        }
+    }
+
+    impl provider_sealed::Sealed for IoController {}
+
+    impl Mmio for IoController {
+        const SOURCE: NvmeSource = NvmeSource::Fixture;
+
+        fn read_u32(&self, _offset: u32) -> Option<u32> {
+            None
+        }
+
+        fn read_u64(&self, offset: u32) -> Option<u64> {
+            match offset {
+                NVME_REG_CAP => Some(self.cap),
+                _ => None,
+            }
+        }
+    }
+
+    impl MmioWrite for IoController {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if offset == self.sq_doorbell() {
+                if self.fail_sq_doorbell {
+                    return false;
+                }
+                self.sq_tail_writes.push((offset, value as u16));
+                if self.complete {
+                    let entry = cqe(self.cid_echo, self.status_field, self.phase);
+                    // SAFETY: test-only; `cq` was captured from a buffer that
+                    // outlives the queue and is not reallocated during the call.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            entry.as_ptr(),
+                            self.cq.add(usize::from(self.cq_slot) * NVME_CQE_LEN),
+                            NVME_CQE_LEN,
+                        );
+                    }
+                    self.cq_slot = (self.cq_slot + 1) % self.depth;
+                    if self.cq_slot == 0 {
+                        self.phase = !self.phase;
+                    }
+                }
+                true
+            } else if offset == self.cq_doorbell() {
+                if self.fail_cq_doorbell {
+                    return false;
+                }
+                self.cq_head_writes.push((offset, value as u16));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn io_queue_fixture(
+        depth: u16,
+        sq: &mut [u8],
+        cq: &mut [u8],
+    ) -> (IoQueueGeometry, ControllerCapabilities, IoQueueId) {
+        let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
+        let geometry = IoQueueGeometry::new(depth, cc, 0x3FF).expect("geometry");
+        let caps = ControllerCapabilities::from_cap(0x03FF);
+        let qid = IoQueueId::new(1).expect("qid 1 valid");
+        // Enforce that the fixture arrays match the geometry.
+        assert!(geometry.fits(sq, cq));
+        (geometry, caps, qid)
+    }
+
+    #[test]
+    fn io_queue_submit_writes_slot_rings_tail_and_consumes_completion() {
+        let mut sq = [0u8; 4 * NVME_SQE_LEN];
+        let mut cq = [0u8; 4 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(4, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+        c.depth = 4;
+
+        {
+            let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+
+            c.cid_echo = 7;
+            let done = queue
+                .submit(&mut c, &read_sqe(7, NamespaceId::FIRST, 0, 0, 0x2000), 7, 8)
+                .unwrap();
+            assert_eq!(done.command_id, 7);
+            assert!(done.succeeded());
+
+            c.cid_echo = 8;
+            queue
+                .submit(&mut c, &read_sqe(8, NamespaceId::FIRST, 1, 0, 0x3000), 8, 8)
+                .unwrap();
+        }
+
+        let cid_at = |slot: usize| {
+            u16::from_le_bytes([
+                sq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET],
+                sq[slot * NVME_SQE_LEN + NVME_SQE_CID_OFFSET + 1],
+            ])
+        };
+        assert_eq!(cid_at(0), 7);
+        assert_eq!(cid_at(1), 8);
+        assert_eq!(sq[0], NVME_IO_OPC_READ);
+        assert_eq!(
+            c.sq_tail_writes,
+            std::vec![(c.sq_doorbell(), 1), (c.sq_doorbell(), 2)]
+        );
+        assert_eq!(
+            c.cq_head_writes,
+            std::vec![(c.cq_doorbell(), 1), (c.cq_doorbell(), 2)]
+        );
+    }
+
+    #[test]
+    fn io_queue_wraps_tail_phase_and_reuses_slot_zero() {
+        let mut sq = [0u8; 2 * NVME_SQE_LEN];
+        let mut cq = [0u8; 2 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(2, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+        c.depth = 2;
+
+        {
+            let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+            for cid in [1u16, 2, 3] {
+                c.cid_echo = cid;
+                queue
+                    .submit(
+                        &mut c,
+                        &read_sqe(cid, NamespaceId::FIRST, 0, 0, 0x2000),
+                        cid,
+                        8,
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Tail and CQ head both wrap 0 -> 1 -> 0 -> 1 and the third command
+        // recycles SQ slot 0, proving the consumer phase flipped.
+        assert_eq!(
+            c.sq_tail_writes
+                .iter()
+                .map(|(_, v)| *v)
+                .collect::<std::vec::Vec<_>>(),
+            std::vec![1, 0, 1]
+        );
+        assert_eq!(
+            c.cq_head_writes
+                .iter()
+                .map(|(_, v)| *v)
+                .collect::<std::vec::Vec<_>>(),
+            std::vec![1, 0, 1]
+        );
+        assert_eq!(
+            u16::from_le_bytes([sq[NVME_SQE_CID_OFFSET], sq[NVME_SQE_CID_OFFSET + 1]]),
+            3
+        );
+    }
+
+    #[test]
+    fn io_queue_timeout_poisons_and_rejects_further_submits() {
+        let mut sq = [0u8; 4 * NVME_SQE_LEN];
+        let mut cq = [0u8; 4 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(4, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+        c.complete = false;
+
+        let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(1, NamespaceId::FIRST, 0, 0, 0x2000), 1, 4),
+            Err(NvmeError::CompletionTimeout)
+        );
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(2, NamespaceId::FIRST, 0, 0, 0x2000), 2, 4),
+            Err(NvmeError::QueuePoisoned)
+        );
+        // The poison short-circuits before ringing a second tail doorbell.
+        assert_eq!(c.sq_tail_writes.len(), 1);
+    }
+
+    #[test]
+    fn io_queue_wrong_cid_is_malformed_and_poisons() {
+        let mut sq = [0u8; 4 * NVME_SQE_LEN];
+        let mut cq = [0u8; 4 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(4, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+        c.cid_echo = 9;
+
+        let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(1, NamespaceId::FIRST, 0, 0, 0x2000), 1, 8),
+            Err(NvmeError::CompletionMalformed)
+        );
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(2, NamespaceId::FIRST, 0, 0, 0x2000), 2, 8),
+            Err(NvmeError::QueuePoisoned)
+        );
+    }
+
+    #[test]
+    fn io_queue_nonzero_status_returns_status_but_stays_reusable() {
+        let mut sq = [0u8; 4 * NVME_SQE_LEN];
+        let mut cq = [0u8; 4 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(4, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+
+        let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+        c.cid_echo = 1;
+        c.status_field = 0x2;
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(1, NamespaceId::FIRST, 0, 0, 0x2000), 1, 8),
+            Err(NvmeError::CompletionStatus)
+        );
+
+        // A coherently consumed non-zero status does not poison: the next
+        // command reuses the next slot and completes normally.
+        c.cid_echo = 2;
+        c.status_field = 0;
+        let done = queue
+            .submit(&mut c, &read_sqe(2, NamespaceId::FIRST, 1, 0, 0x3000), 2, 8)
+            .unwrap();
+        assert_eq!(done.command_id, 2);
+        assert_eq!(c.sq_tail_writes.len(), 2);
+    }
+
+    #[test]
+    fn io_queue_unwritable_tail_doorbell_is_reusable_but_cq_failure_poisons() {
+        let mut sq = [0u8; 4 * NVME_SQE_LEN];
+        let mut cq = [0u8; 4 * NVME_CQE_LEN];
+        let (geometry, caps, qid) = io_queue_fixture(4, &mut sq, &mut cq);
+        let mut c = IoController::new(cq.as_mut_ptr(), qid);
+        c.fail_sq_doorbell = true;
+
+        let mut queue = IoQueue::new(&mut sq, &mut cq, geometry, &caps, qid).unwrap();
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(1, NamespaceId::FIRST, 0, 0, 0x2000), 1, 8),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        // The tail never advanced, so the queue is still usable at slot 0.
+        c.fail_sq_doorbell = false;
+        c.cid_echo = 1;
+        queue
+            .submit(&mut c, &read_sqe(1, NamespaceId::FIRST, 0, 0, 0x2000), 1, 8)
+            .unwrap();
+
+        // A failed CQ-head doorbell comes after a consumed completion, so it
+        // poisons rather than silently lose the acknowledgement.
+        c.fail_cq_doorbell = true;
+        c.cid_echo = 2;
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(2, NamespaceId::FIRST, 0, 0, 0x2000), 2, 8),
+            Err(NvmeError::UnwritableRegisters)
+        );
+        assert_eq!(
+            queue.submit(&mut c, &read_sqe(3, NamespaceId::FIRST, 0, 0, 0x2000), 3, 8),
+            Err(NvmeError::QueuePoisoned)
+        );
     }
 
     struct QueueController {
