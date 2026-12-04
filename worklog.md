@@ -9759,6 +9759,11 @@ Format per entry (per `implementation-guide.md` §31):
     write/read-back mismatch.
   - `submit_err` is now guarded with `is_none()` so the first submit failure is
     kept rather than overwritten by later iterations.
+  - REVIEW #1218 optional nit: the same test also pins
+    `run_block_proof_with` < `block_proof = proof;` < `disable_controller`, so
+    dropping the witness assignment (which previously stayed host-green because
+    `block_proof` defaults to `ok=false`) fails the pin instead of relying only
+    on the live gate failing closed.
 - **Expected / Measured (2026-12-03, Win11):** boot-uefi host 85/85 (1 new);
   kernel block 31/31; gate control 272/272; `fmt --check` clean; host kernel
   all-targets and UEFI clippy `-D warnings` clean. Live QEMU unchanged from

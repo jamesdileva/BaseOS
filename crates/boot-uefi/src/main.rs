@@ -10395,6 +10395,9 @@ mod tests {
         let proof = SRC
             .find(concat!("run_block_", "proof_with("))
             .expect("the live path must run the block proof over the live queue");
+        let assign = SRC
+            .find(concat!("block_", "proof = proof;"))
+            .expect("the live path must store the proof into the witness field");
         let disable = SRC
             .find(concat!("disable_", "controller(&mut mmio"))
             .expect("the live path must disable the controller");
@@ -10402,8 +10405,8 @@ mod tests {
             .find(concat!("block: ", "block_proof,"))
             .expect("the live witness must carry the block proof");
         assert!(
-            bench < proof && proof < disable && disable < witness,
-            "the block proof must run after the burst, before disable, and be witnessed"
+            bench < proof && proof < assign && assign < disable && disable < witness,
+            "the block proof must be assigned after the run, before disable, and be witnessed"
         );
 
         // Scope the accessor checks to the proof call so the earlier slice5/6
