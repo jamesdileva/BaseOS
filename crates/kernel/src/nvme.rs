@@ -244,6 +244,8 @@ pub const NVME_CQE_STATUS_MASK: u16 = 0x7FFF;
 
 /// Admin command opcode: Identify.
 pub const NVME_ADMIN_OPC_IDENTIFY: u8 = 0x06;
+/// I/O command opcode: Write (NVM command set).
+pub const NVME_IO_OPC_WRITE: u8 = 0x01;
 /// I/O command opcode: Read (NVM command set).
 pub const NVME_IO_OPC_READ: u8 = 0x02;
 /// Admin command opcode: Create I/O Submission Queue.
@@ -1981,6 +1983,35 @@ pub fn read_sqe(
     sqe
 }
 
+/// Build a 64-byte NVM Write command SQE.
+///
+/// The Write counterpart of [`read_sqe`]: identical field layout (opcode
+/// [`NVME_IO_OPC_WRITE`], CID, validated NSID, `PRP1` data pointer, 64-bit
+/// `SLBA` in `CDW10`/`CDW11`, zero-based `NLB` in `CDW12[15:0]`). Reserved
+/// bytes and the flag/PRP-list fields stay zero so the SQE is a well-formed
+/// Write with `PRP1` as the only data pointer.
+#[must_use]
+pub fn write_sqe(
+    cid: u16,
+    nsid: NamespaceId,
+    slba: u64,
+    nlb_zero_based: u16,
+    prp1: u64,
+) -> [u8; NVME_SQE_LEN] {
+    let mut sqe = [0u8; NVME_SQE_LEN];
+    sqe[NVME_SQE_OPC_OFFSET] = NVME_IO_OPC_WRITE;
+    sqe[NVME_SQE_CID_OFFSET..NVME_SQE_CID_OFFSET + 2].copy_from_slice(&cid.to_le_bytes());
+    sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4].copy_from_slice(&nsid.get().to_le_bytes());
+    sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8].copy_from_slice(&prp1.to_le_bytes());
+    let slba_low = (slba & 0xFFFF_FFFF) as u32;
+    let slba_high = (slba >> 32) as u32;
+    sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4].copy_from_slice(&slba_low.to_le_bytes());
+    sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4].copy_from_slice(&slba_high.to_le_bytes());
+    let cdw12 = u32::from(nlb_zero_based) & NVME_READ_NLB_MASK;
+    sqe[NVME_SQE_CDW12_OFFSET..NVME_SQE_CDW12_OFFSET + 4].copy_from_slice(&cdw12.to_le_bytes());
+    sqe
+}
+
 /// Enable the controller: write `cc | CC.EN` and wait for `CSTS.RDY`.
 ///
 /// `cc` is the controller configuration the caller has already prepared. The
@@ -2907,6 +2938,73 @@ impl<'a> IoQueue<'a> {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Result of a timed burst of I/O submissions (S13 slice 6).
+///
+/// `elapsed` is in whatever monotonic ticks the caller's `clock` returns
+/// (`rdtsc` in the guest, a counter on the host), so this is a harness
+/// measurement, not a device-peak claim. It mirrors the block layer's
+/// [`crate::block::BenchResult`] shape narrowly: only whole-run throughput is
+/// needed to prove the live queue sustains repeated commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoBench {
+    /// Commands submitted and completed.
+    pub iterations: u64,
+    /// Bytes transferred across the run.
+    pub bytes: u64,
+    /// Clock ticks elapsed across the whole run.
+    pub elapsed: u64,
+}
+
+impl IoBench {
+    /// Throughput scaled by 1000 (`bytes * 1000 / elapsed`), or `0` when
+    /// `elapsed == 0`. Scaling keeps a sub-byte-per-tick result visible instead
+    /// of truncating to zero; a zero-tick run is undefined rather than
+    /// fabricated.
+    #[must_use]
+    pub fn rate_per_1000_ticks(&self) -> u64 {
+        (u128::from(self.bytes) * 1000)
+            .checked_div(u128::from(self.elapsed))
+            .unwrap_or(0) as u64
+    }
+}
+
+/// Time `iterations` sequential I/O submissions and reduce them to an
+/// [`IoBench`].
+///
+/// `submit` performs exactly one command and returns its fail-closed result; it
+/// is called `iterations` times and the first error aborts the run (harness
+/// integrity over a partial measurement). `clock` is any monotonic tick source
+/// (`rdtsc` in the guest, a counter on the host). `bytes_per_command` is the
+/// payload of one command (for one 512-byte block, `512`).
+///
+/// This is deliberately decoupled from [`IoQueue`] so the arithmetic and the
+/// abort-on-error contract are host-testable without a controller. The live
+/// caller builds the SQEs (`read_sqe`/`write_sqe`) and supplies its queue.
+pub fn measure_io_submits<F, C>(
+    iterations: u32,
+    bytes_per_command: u64,
+    mut submit: F,
+    mut clock: C,
+) -> Result<IoBench, NvmeError>
+where
+    F: FnMut(u32) -> Result<(), NvmeError>,
+    C: FnMut() -> u64,
+{
+    let start = clock();
+    let mut i = 0u32;
+    while i < iterations {
+        submit(i)?;
+        i += 1;
+    }
+    let elapsed = clock().saturating_sub(start);
+    let iterations = u64::from(iterations);
+    Ok(IoBench {
+        iterations,
+        bytes: iterations.saturating_mul(bytes_per_command),
+        elapsed,
+    })
 }
 
 /// Full discovery: locate the controller, read capability geometry exactly
@@ -4708,6 +4806,117 @@ mod tests {
             .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 4..=7 | 24..=31 | 40..=51))
             .count();
         assert_eq!(reserved, 0);
+    }
+
+    #[test]
+    fn write_sqe_encodes_opcode_nsid_slba_nlb_and_prp1() {
+        // S13 slice 6: the Write encoder must carry the NVM Write opcode and the
+        // same data-pointer/address fields as Read, so a round-trip uses one
+        // geometry. Reserved bytes stay zero.
+        let sqe = write_sqe(
+            0x0043,
+            NamespaceId::FIRST,
+            0x0000_0001_2345_6000,
+            7,
+            0x0000_0000_DEAD_9000,
+        );
+        assert_eq!(sqe.len(), NVME_SQE_LEN);
+        assert_eq!(sqe[NVME_SQE_OPC_OFFSET], NVME_IO_OPC_WRITE);
+        assert_eq!(
+            u16::from_le_bytes([sqe[NVME_SQE_CID_OFFSET], sqe[NVME_SQE_CID_OFFSET + 1]]),
+            0x0043
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                sqe[NVME_SQE_NSID_OFFSET..NVME_SQE_NSID_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        let cdw10 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW10_OFFSET..NVME_SQE_CDW10_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let cdw11 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW11_OFFSET..NVME_SQE_CDW11_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw10, 0x2345_6000);
+        assert_eq!(cdw11, 0x0000_0001);
+        let cdw12 = u32::from_le_bytes(
+            sqe[NVME_SQE_CDW12_OFFSET..NVME_SQE_CDW12_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(cdw12, 7);
+        let mut prp1 = [0u8; 8];
+        prp1.copy_from_slice(&sqe[NVME_SQE_PRP1_OFFSET..NVME_SQE_PRP1_OFFSET + 8]);
+        assert_eq!(u64::from_le_bytes(prp1), 0x0000_0000_DEAD_9000);
+        let reserved: usize = sqe
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != 0 && !matches!(*i, 0 | 2 | 3 | 4..=7 | 24..=31 | 40..=51))
+            .count();
+        assert_eq!(reserved, 0);
+    }
+
+    #[test]
+    fn measure_io_submits_counts_bytes_and_ticks() {
+        // S13 slice 6: the timed-burst helper submits exactly `iterations`
+        // times, reports `iterations * bytes_per_command`, and uses the clock
+        // delta as `elapsed`.
+        let mut submitted = std::vec::Vec::new();
+        let mut ticks = 100u64;
+        let mut clock = || {
+            let now = ticks;
+            ticks += 7;
+            now
+        };
+        let bench = measure_io_submits(
+            4,
+            512,
+            |i| {
+                submitted.push(i);
+                Ok(())
+            },
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(submitted, std::vec![0, 1, 2, 3]);
+        assert_eq!(bench.iterations, 4);
+        assert_eq!(bench.bytes, 2048);
+        // Two clock reads only: start returns 100, end returns 107.
+        assert_eq!(bench.elapsed, 7);
+        assert_eq!(bench.rate_per_1000_ticks(), 2048 * 1000 / 7);
+    }
+
+    #[test]
+    fn measure_io_submits_aborts_on_first_error_and_zero_run_is_empty() {
+        let mut calls = 0u32;
+        let err = measure_io_submits(
+            5,
+            512,
+            |_| {
+                calls += 1;
+                if calls == 2 {
+                    Err(NvmeError::CompletionStatus)
+                } else {
+                    Ok(())
+                }
+            },
+            || 1,
+        );
+        assert_eq!(err, Err(NvmeError::CompletionStatus));
+        assert_eq!(calls, 2);
+
+        let empty = measure_io_submits(0, 512, |_| Ok(()), || 1).unwrap();
+        assert_eq!(empty.iterations, 0);
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.elapsed, 0);
+        assert_eq!(empty.rate_per_1000_ticks(), 0);
     }
 
     #[test]

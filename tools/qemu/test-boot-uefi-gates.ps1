@@ -67,6 +67,13 @@
   unfinished bar0 stage, the raw 0x29c08086 vendor|device dword, zero/missing
   probe, wrong identify vid/ssvid/serial, missing serial, ok=10, and
   newline-split fail (fail-closed value gate).
+  NVME-IO / NVME-WRITE (S13 slices 5b/6): the live queue must complete a Read
+  of LBA 0 with the seeded magic and a Write of LBA 1 read back with the
+  written magic; ok=0 / wrong qid/lba/nlb / missing or wrong magic /
+  ok=10 / newline-split fail.
+  NVME-THRU (S13 slice6): timed burst pins fixed work n=32 bytes=16384 and a
+  defined non-zero rate; ok=0 / zero-rate / short count / wrong bytes /
+  missing ticks / ok=10 / newline-split fail.
   Exits 0 on PASS, 1 on FAIL.
 #>
 $ErrorActionPreference = "Stop"
@@ -125,6 +132,8 @@ $nv = Get-Pat "nvmePat"
 $mc = Get-Pat "mcfgPat"
 $nh = Get-Pat "nvmeHwPat"
 $ni = Get-Pat "nvmeIoPat"
+$nw = Get-Pat "nvmeWritePat"
+$nt = Get-Pat "nvmeThruPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -345,6 +354,19 @@ if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('p
 # `magic=...(\s|$)` are all required.
 if ((-not $ni.Contains('NVME-IO ok=1 ')) -or (-not $ni.Contains('qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NVME-IO pattern missing ok=1/qid=1/lba=0/nlb=1/magic tightening: $ni)"
+  exit 1
+}
+# S13 slice6 (board #99): the Write round-trip must bind ok=1 to LBA 1 and to
+# the written pattern magic, so a Read-only completion or a Write that landed
+# elsewhere cannot pass.
+if ((-not $nw.Contains('NVME-WRITE ok=1 ')) -or (-not $nw.Contains('qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-WRITE pattern missing ok=1/qid=1/lba=1/nlb=1/magic tightening: $nw)"
+  exit 1
+}
+# S13 slice6 timed burst: fixed work `n=32[ \t]bytes=16384` and a defined
+# non-zero `rate=[1-9]\d*`; `ticks` is guest-clock dependent so shape only.
+if (($nt -notlike '*NVME-THRU ok=1 *') -or (-not $nt.Contains('n=32[ \t]bytes=16384[ \t]ticks=\d+')) -or (-not $nt.Contains('rate=[1-9]\d*(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-THRU pattern missing ok=1/n=32/bytes=16384/rate tightening: $nt)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -594,6 +616,22 @@ $cases = @(
   @("IO-wrongmagic", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IOX`n", $false, "wrong seeded magic fails"),
   @("IO-ten", $ni, "NVME-IO ok=10 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=10 fails"),
   @("IO-split", $ni, "NVME-IO ok=1 qid=1 lba=0`n nlb=1 magic=BASEOS-NVME-IO!`n", $false, "newline-split fails"),
+  @("NW-good", $nw, "NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!`n", $true, "live Write round-trip on LBA 1 passes"),
+  @("NW-ok0", $nw, "NVME-WRITE ok=0 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!`n", $false, "ok=0 fails fail-closed"),
+  @("NW-lba0", $nw, "NVME-WRITE ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-WR!`n", $false, "wrong LBA fails"),
+  @("NW-nlb2", $nw, "NVME-WRITE ok=1 qid=1 lba=1 nlb=2 magic=BASEOS-NVME-WR!`n", $false, "wrong block count fails"),
+  @("NW-nomagic", $nw, "NVME-WRITE ok=1 qid=1 lba=1 nlb=1`n", $false, "missing pattern magic fails"),
+  @("NW-wrongmagic", $nw, "NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WRX`n", $false, "wrong pattern magic fails"),
+  @("NW-ten", $nw, "NVME-WRITE ok=10 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!`n", $false, "ok=10 fails"),
+  @("NW-split", $nw, "NVME-WRITE ok=1 qid=1 lba=1`n nlb=1 magic=BASEOS-NVME-WR!`n", $false, "newline-split fails"),
+  @("NT-good", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=1234 rate=6`n", $true, "ok=1 n=32 bytes=16384 rate=6 passes"),
+  @("NT-ok0", $nt, "NVME-THRU ok=0 n=0 bytes=0 ticks=0 rate=0`n", $false, "ok=0 fails fail-closed"),
+  @("NT-rate0", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=0 rate=0`n", $false, "zero rate fails"),
+  @("NT-n31", $nt, "NVME-THRU ok=1 n=31 bytes=16384 ticks=1234 rate=6`n", $false, "short read count fails"),
+  @("NT-bytes0", $nt, "NVME-THRU ok=1 n=32 bytes=0 ticks=1234 rate=6`n", $false, "wrong byte count fails"),
+  @("NT-noticks", $nt, "NVME-THRU ok=1 n=32 bytes=16384 rate=6`n", $false, "missing ticks fails"),
+  @("NT-ten", $nt, "NVME-THRU ok=10 n=32 bytes=16384 ticks=1234 rate=6`n", $false, "ok=10 fails"),
+  @("NT-split", $nt, "NVME-THRU ok=1 n=32 bytes=16384`n ticks=1234 rate=6`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

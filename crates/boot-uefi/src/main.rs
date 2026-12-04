@@ -65,14 +65,17 @@ use baseos_kernel::latency::{LatencySamples, LatencyStats};
 use baseos_kernel::nvme::{
     bring_up_admin, byte_phys_reader, create_io_commands, disable_controller, discover, find_mcfg,
     find_nvme, identify_controller_sqe, identify_fixture, identify_namespace_sqe,
-    parse_identify_controller, parse_identify_namespace, pci_vendor_id, read_controller_cap,
-    read_sqe, write_mcfg_line, write_nvme_line, zero_admin_queue_frames, AcpiError, AdminQueue,
-    AdminQueueGeometry, Bdf, ConfigShim, Ecam, EcamWindow, EcamWindowReader, IdentityPhys,
-    IdentityReadPhys, IoQueue, IoQueueGeometry, IoQueueId, MmioWindowReader, NamespaceId,
-    RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4, NVME_CC_IOSQES_6, NVME_ENABLE_POLLS,
-    PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET, RSDP_V2_LEN,
+    measure_io_submits, parse_identify_controller, parse_identify_namespace, pci_vendor_id,
+    read_controller_cap, read_sqe, write_mcfg_line, write_nvme_line, write_sqe,
+    zero_admin_queue_frames, AcpiError, AdminQueue, AdminQueueGeometry, Bdf, ConfigShim, Ecam,
+    EcamWindow, EcamWindowReader, IdentityPhys, IdentityReadPhys, IoQueue, IoQueueGeometry,
+    IoQueueId, MmioWindowReader, NamespaceId, RegisterShim, ECAM_BUS_STRIDE, NVME_CC_IOCQES_4,
+    NVME_CC_IOSQES_6, NVME_ENABLE_POLLS, PCI_BAR0_OFFSET, PCI_CLASS_OFFSET, PCI_VENDOR_OFFSET,
+    RSDP_V2_LEN,
 };
-use baseos_kernel::nvme::{IdentifyController, IdentifyNamespace, NvmeError, NvmeFunction};
+use baseos_kernel::nvme::{
+    IdentifyController, IdentifyNamespace, IoBench, NvmeError, NvmeFunction,
+};
 use baseos_kernel::page_table::{
     guard_selftest, max_phyaddr_from_cpuid, page_table_index, perm_selftest,
     pte_reserved_violation, rmbz_audit_ok, rmbz_class_selftest, rmbz_count_violations,
@@ -5512,6 +5515,11 @@ struct LiveNvme {
     /// S13 slice5b: the first live NVM Read completed on the created I/O
     /// queue, with the magic bytes the boot script seeded at LBA 0 verified.
     io: IoReadWitness,
+    /// S13 slice6: a live NVM Write to LBA 1 was read back and matched, so the
+    /// data path is proven in both directions.
+    io_write: IoWriteWitness,
+    /// S13 slice6: timed burst of reads over the same live I/O queue.
+    thru: IoBench,
 }
 
 /// Evidence that the live I/O queue performed a real Read of LBA 0.
@@ -5522,6 +5530,17 @@ struct IoReadWitness {
     /// Starting logical block address (`0`).
     slba: u64,
     /// Logical blocks read (one).
+    nlb: u16,
+}
+
+/// Evidence that a live Write to LBA 1 read back the same pattern.
+#[derive(Debug, Clone, Copy)]
+struct IoWriteWitness {
+    /// I/O queue id the Write/read-back were submitted on (always 1 here).
+    qid: u16,
+    /// Starting logical block address written (`1`).
+    slba: u64,
+    /// Logical blocks written (one).
     nlb: u16,
 }
 
@@ -5549,6 +5568,9 @@ enum LiveNvmeError {
     /// [`NVME_IO_MAGIC`], so the data path is wrong even though the completion
     /// was coherent.
     IoMagic,
+    /// The LBA 1 Write/read-back completed but the bytes did not match the
+    /// written [`NVME_IO_WRITE_MAGIC`], so the Write path is not coherent.
+    IoWrite,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5568,6 +5590,7 @@ impl LiveNvmeError {
             Self::IoAlloc => "io-alloc",
             Self::IoFrames => "io-frames",
             Self::IoMagic => "io-magic",
+            Self::IoWrite => "io-write",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5634,7 +5657,27 @@ fn write_live_nvme_line<E>(
             write_u64_dec(emit, nvme.io.slba)?;
             write_str(emit, " nlb=")?;
             write_u64_dec(emit, u64::from(nvme.io.nlb))?;
-            write_str(emit, " magic=BASEOS-NVME-IO!\n")
+            write_str(emit, " magic=BASEOS-NVME-IO!\nNVME-WRITE ok=1 qid=")?;
+            write_u64_dec(emit, u64::from(nvme.io_write.qid))?;
+            write_str(emit, " lba=")?;
+            write_u64_dec(emit, nvme.io_write.slba)?;
+            write_str(emit, " nlb=")?;
+            write_u64_dec(emit, u64::from(nvme.io_write.nlb))?;
+            write_str(emit, " magic=BASEOS-NVME-WR!\nNVME-THRU ok=")?;
+            let rate = nvme.thru.rate_per_1000_ticks();
+            write_u64_dec(emit, u64::from(rate > 0))?;
+            write_str(emit, " n=")?;
+            write_u64_dec(emit, nvme.thru.iterations)?;
+            write_str(emit, " bytes=")?;
+            write_u64_dec(emit, nvme.thru.bytes)?;
+            write_str(emit, " ticks=")?;
+            write_u64_dec(emit, nvme.thru.elapsed)?;
+            write_str(emit, " rate=")?;
+            write_u64_dec(emit, rate)?;
+            if nvme.thru.bytes > 0 && nvme.thru.elapsed > 0 && rate == 0 {
+                write_str(emit, " slow=1")?;
+            }
+            write_str(emit, "\n")
         }
         Err(LiveNvmeError::NoController { probe }) => {
             write_str(emit, "NVME-HW ok=0 reason=no-controller probe=")?;
@@ -5671,7 +5714,25 @@ const NVME_IO_POLLS: u32 = 1_000_000;
 #[allow(dead_code)]
 const NVME_IO_MAGIC: &[u8; 15] = b"BASEOS-NVME-IO!";
 
-/// S13 #76(c)/#87/#94: live hardware NVMe ECAM + BAR0 + reusable admin queue.
+/// Bytes the boot script writes at LBA 0. One 512-byte block, so the timed
+/// burst moves `NVME_IO_BENCH_READS * 512` bytes of real device data.
+const NVME_IO_BLOCK_BYTES: u64 = 512;
+
+/// LBA the write round-trip targets. LBA 0 carries the read magic, so writing
+/// there would destroy the read witness a gate may already have observed (and
+/// would make reruns differ); LBA 1 is inside the 1 MiB backing file.
+const NVME_IO_WRITE_LBA: u64 = 1;
+
+/// First bytes written to [`NVME_IO_WRITE_LBA`] and required back on the
+/// read-back, so a coherent Write completion with the wrong DMA source cannot
+/// pass the round-trip.
+const NVME_IO_WRITE_MAGIC: &[u8; 15] = b"BASEOS-NVME-WR!";
+
+/// Reads in the timed throughput burst (S13 slice 6). Kept small because each
+/// submission doorbells the emulated controller; 32 reads move 16 KiB.
+const NVME_IO_BENCH_READS: u32 = 32;
+
+/// S13 #76(c)/#87/#94/#98/#99: live hardware NVMe ECAM + BAR0 + queues.
 ///
 /// Proves the ECAM window from [`live_mcfg_window`] is identity-mapped readable,
 /// reads the q35 host bridge (`00:00.0`) through it, locates the controller,
@@ -5680,7 +5741,9 @@ const NVME_IO_MAGIC: &[u8; 15] = b"BASEOS-NVME-IO!";
 /// allocate/zero the admin ASQ/ACQ and two Identify frames, `bring_up_admin`
 /// (disable -> program queues -> enable), and **two** admin commands on one
 /// persisted [`AdminQueue`] — Identify Controller (`cid 1`) then Identify
-/// Namespace (`cid 2`, NSID 1) into a separate 4 KiB DMA frame.
+/// Namespace (`cid 2`, NSID 1) into a separate 4 KiB DMA frame. It then creates
+/// an I/O queue, Reads LBA 0 (seeded magic), Writes LBA 1 and reads it back, and
+/// times a read burst over the same live queue (S13 slice 6).
 ///
 /// The DMA frames come from the threaded boot [`FrameAllocator`], and each is
 /// proven identity-mapped ([`IdentityWindow`]) before its address is handed to
@@ -5952,11 +6015,26 @@ unsafe fn live_nvme_enable(
         Err(err) => Err(err),
     };
 
-    // S13 slice5b: after the admin queue created the I/O pair, submit one real
-    // Read of LBA 0 on it and verify the seeded magic. Skip the Read when the
-    // admin chain already failed (a Create I/O command was never rung), so a
-    // failed bring-up does not spend the poll budget on a queue that cannot
-    // exist.
+    // S13 slice5b/slice6: after the admin queue created the I/O pair, submit
+    // real commands on it: Read LBA 0 and verify the seeded magic, Write a
+    // full 512-byte block to LBA 1 and read it back, then time a burst of
+    // reads. Skip the I/O work when the admin chain already failed (a Create
+    // I/O command was never rung), so a failed bring-up does not spend the poll
+    // budget on a queue that cannot exist.
+    //
+    // The witnesses are defaults until the successful path fills them; an
+    // Identify error returns before they are read, so the dummy values are
+    // never emitted (and a zero bench would fail the `rate > 0` gate anyway).
+    let mut io_write_witness = IoWriteWitness {
+        qid: IoQueueId::FIRST.get(),
+        slba: NVME_IO_WRITE_LBA,
+        nlb: 1,
+    };
+    let mut io_bench = IoBench {
+        iterations: 0,
+        bytes: 0,
+        elapsed: 0,
+    };
     let io_outcome: Result<(), LiveNvmeError> = if identify_outcome.is_ok() {
         IoQueue::new(
             &mut *io_sq,
@@ -5967,20 +6045,72 @@ unsafe fn live_nvme_enable(
         )
         .map_err(LiveNvmeError::Nvme)
         .and_then(|mut io| {
+            // Read LBA 0 and require the boot-seeded magic.
             io.submit(
                 &mut mmio,
                 &read_sqe(1, NamespaceId::FIRST, 0, 0, io_data_phys),
                 1,
                 NVME_IO_POLLS,
             )
-            .map_err(LiveNvmeError::Nvme)
-        })
-        .and_then(|_| {
-            if io_data[..NVME_IO_MAGIC.len()] == *NVME_IO_MAGIC {
-                Ok(())
-            } else {
-                Err(LiveNvmeError::IoMagic)
+            .map_err(LiveNvmeError::Nvme)?;
+            if io_data[..NVME_IO_MAGIC.len()] != *NVME_IO_MAGIC {
+                return Err(LiveNvmeError::IoMagic);
             }
+
+            // Write one full block to LBA 1, then read it back into a zeroed
+            // buffer. Comparing the whole 512 bytes (not just the magic prefix)
+            // proves the Write actually landed at the addressed LBA.
+            let block_len = NVME_IO_BLOCK_BYTES as usize;
+            let mut expected = [0xA5u8; NVME_IO_BLOCK_BYTES as usize];
+            expected[..NVME_IO_WRITE_MAGIC.len()].copy_from_slice(NVME_IO_WRITE_MAGIC);
+            io_data[..block_len].copy_from_slice(&expected);
+            io.submit(
+                &mut mmio,
+                &write_sqe(2, NamespaceId::FIRST, NVME_IO_WRITE_LBA, 0, io_data_phys),
+                2,
+                NVME_IO_POLLS,
+            )
+            .map_err(LiveNvmeError::Nvme)?;
+            io_data[..block_len].fill(0);
+            io.submit(
+                &mut mmio,
+                &read_sqe(3, NamespaceId::FIRST, NVME_IO_WRITE_LBA, 0, io_data_phys),
+                3,
+                NVME_IO_POLLS,
+            )
+            .map_err(LiveNvmeError::Nvme)?;
+            if io_data[..block_len] != expected[..] {
+                return Err(LiveNvmeError::IoWrite);
+            }
+
+            // Time a burst of reads on the same queue. Each submission reuses
+            // the next slot/phase, so this proves the queue sustains repeated
+            // commands, not just one.
+            io_bench = measure_io_submits(
+                NVME_IO_BENCH_READS,
+                NVME_IO_BLOCK_BYTES,
+                |i| {
+                    let cid = (i as u16).wrapping_add(4);
+                    io.submit(
+                        &mut mmio,
+                        &read_sqe(cid, NamespaceId::FIRST, 0, 0, io_data_phys),
+                        cid,
+                        NVME_IO_POLLS,
+                    )
+                    .map(|_| ())
+                },
+                // SAFETY: post-EBS single-threaded boot path; `rdtsc` is
+                // available and the fenced read is the same clock the block
+                // proof uses.
+                || unsafe { read_tsc_fenced() },
+            )
+            .map_err(LiveNvmeError::Nvme)?;
+            io_write_witness = IoWriteWitness {
+                qid: io.qid().get(),
+                slba: NVME_IO_WRITE_LBA,
+                nlb: 1,
+            };
+            Ok(())
         })
     } else {
         Ok(())
@@ -6004,6 +6134,8 @@ unsafe fn live_nvme_enable(
             slba: 0,
             nlb: 1,
         },
+        io_write: io_write_witness,
+        thru: io_bench,
     })
 }
 
@@ -9731,6 +9863,16 @@ mod tests {
                 slba: 0,
                 nlb: 1,
             },
+            io_write: IoWriteWitness {
+                qid: 1,
+                slba: 1,
+                nlb: 1,
+            },
+            thru: IoBench {
+                iterations: 32,
+                bytes: 16_384,
+                elapsed: 12_345,
+            },
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9742,7 +9884,74 @@ mod tests {
             core::str::from_utf8(&out).unwrap(),
             "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 \
              vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 nsze=2097152 ncap=1048576 sn=baseos\n\
-             NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!\n"
+             NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!\n\
+             NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!\n\
+             NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n"
+        );
+    }
+
+    #[test]
+    fn live_nvme_thru_line_fails_closed_on_zero_ticks() {
+        // A defined rate is required: a zero-tick burst must print ok=0 (and a
+        // measured-but-truncated run appends slow=1 so a slow host is visible).
+        let sample = |thru: IoBench| LiveNvme {
+            function: NvmeFunction {
+                bdf: baseos_kernel::nvme::Bdf::new(0, 4, 0),
+                bar0: 0xFE00_0000,
+            },
+            host_bridge_vendor: 0x8086,
+            identify: IdentifyController {
+                vid: 0x1B36,
+                ssvid: 0x1AF4,
+                serial: [0u8; 20],
+                model: [0u8; 40],
+                mqes: 63,
+                mdts: 5,
+            },
+            namespace: IdentifyNamespace {
+                nsze: 2048,
+                ncap: 2048,
+                nlbaf: 0,
+            },
+            io: IoReadWitness {
+                qid: 1,
+                slba: 0,
+                nlb: 1,
+            },
+            io_write: IoWriteWitness {
+                qid: 1,
+                slba: 1,
+                nlb: 1,
+            },
+            thru,
+        };
+        let render = |thru: IoBench| {
+            let mut out = Vec::new();
+            write_live_nvme_line::<core::convert::Infallible>(Ok(sample(thru)), &mut |b| {
+                out.push(b);
+                Ok(())
+            })
+            .unwrap();
+            std::string::String::from_utf8(out).unwrap()
+        };
+        let zero = render(IoBench {
+            iterations: 32,
+            bytes: 16_384,
+            elapsed: 0,
+        });
+        assert!(
+            zero.contains("NVME-THRU ok=0 n=32 bytes=16384 ticks=0 rate=0\n"),
+            "zero-tick burst must fail closed: {zero}"
+        );
+        // bytes=1, elapsed huge -> rate truncates to 0, so ok=0 and slow=1.
+        let slow = render(IoBench {
+            iterations: 1,
+            bytes: 1,
+            elapsed: 10_000,
+        });
+        assert!(
+            slow.contains("NVME-THRU ok=0 n=1 bytes=1 ticks=10000 rate=0 slow=1\n"),
+            "measured slow run must be labelled: {slow}"
         );
     }
 
@@ -9790,6 +9999,10 @@ mod tests {
         assert_eq!(
             collect(LiveNvmeError::IoMagic),
             "NVME-HW ok=0 reason=io-magic\nNVME-IO ok=0 reason=io-magic\n"
+        );
+        assert_eq!(
+            collect(LiveNvmeError::IoWrite),
+            "NVME-HW ok=0 reason=io-write\nNVME-IO ok=0 reason=io-write\n"
         );
         // REVIEW #1154 F2: absent controller carries the host-bridge probe, so
         // the line proves enumeration ran rather than claiming a dead window.
@@ -9917,6 +10130,14 @@ mod tests {
                 "sqe(1, NamespaceId::FIRST, 0, 0, io_data_phys)"
             ))
             .expect("the live path must Read LBA 0 into the data frame");
+        // S13 slice6: a Write to LBA 1 and a timed read burst run on the same
+        // queue after the LBA 0 read and before the controller is disabled.
+        let io_write = SRC
+            .find(concat!("write_", "sqe("))
+            .expect("the live path must Write LBA 1 on the I/O queue");
+        let io_bench = SRC
+            .find(concat!("measure_", "io_submits("))
+            .expect("the live path must time a read burst on the I/O queue");
         let disable = SRC
             .find(concat!("disable_", "controller(&mut mmio"))
             .expect("the live path must disable the controller");
@@ -9929,8 +10150,12 @@ mod tests {
             "the I/O queue must be bound before it submits the Read"
         );
         assert!(
-            io_read < disable,
-            "the Read must complete before the controller is disabled"
+            io_read < io_write && io_write < io_bench,
+            "the Write round-trip must follow the Read and precede the timed burst"
+        );
+        assert!(
+            io_bench < disable,
+            "the Write and timed burst must finish before the controller is disabled"
         );
         // REVIEW #1203 residual 2: pin that the live path never calls the raw
         // (frame-blind) encoders directly; the frame-aware helper is the only

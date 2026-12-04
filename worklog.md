@@ -9602,3 +9602,47 @@ Format per entry (per `implementation-guide.md` §31):
   `ptr == window base`, so deriving `PRP1` changes no wire value.
 - **Final:** the length check and the DMA target are now coupled by construction;
   F3 is non-recurrable at the API boundary. Next: S13 slice6 Write + throughput.
+
+## S13 slice6: live NVMe Write round-trip + measured throughput (2026-12-03)
+
+- **Decision:** Add a Write SQE encoder, prove a full-block Write/read-back on
+  the live I/O queue, and time a read burst over that same queue, emitting
+  `NVME-WRITE` and `NVME-THRU` gates. Keep the existing `NVME-IO` Read witness
+  line unchanged.
+- **Why:** slice5b only proved one Read of LBA 0. The roadmap's I/O block device
+  needs the write direction and a measured sustain rate; a Write completion with
+  the wrong DMA source or a queue that only works once would otherwise pass.
+- **What landed:**
+  - `nvme.rs`: `NVME_IO_OPC_WRITE`, `write_sqe` (same field layout as
+    `read_sqe`, reserved bytes zero), `IoBench` + `measure_io_submits`
+    (host-testable timed burst, aborts on the first submit error, `rate` scaled
+    by 1000 with a zero-tick/zero rate rather than a fabricated value).
+  - Live path: after the LBA 0 Read, fills a 512-byte block with `0xA5` plus the
+    `BASEOS-NVME-WR!` prefix, Writes LBA 1, zeroes the buffer, Reads LBA 1 back
+    and requires the whole block to match (`IoWrite` reason on mismatch), then
+    times 32 Reads of LBA 0 with a fenced `rdtsc` clock. LBA 1 is used so the
+    LBA 0 read magic stays intact and reruns are deterministic.
+  - `write_live_nvme_line` emits `NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=...`
+    and `NVME-THRU ok=<0|1> n=32 bytes=16384 ticks=<n> rate=<n>`; a
+    measured-but-truncated rate appends `slow=1`.
+  - Gates: `boot-uefi.ps1` adds `nvmeWritePat`/`nvmeThruPat` to the derived
+    gate list, and `test-boot-uefi-gates.ps1` locks both patterns plus 16 new
+    accept/reject cases.
+- **Alternatives:** fold Write into the existing `NVME-IO` line (rejected:
+  churns a green gate and hides which direction failed); measure writes
+  (rejected: reads are repeatable and leave the backing file unchanged);
+  block on a controller interrupt for the burst (rejected: the driver still
+  polls, and interrupts are not wired for I/O queues yet).
+- **Expected / Measured (2026-12-03, Win11, TCG q35):** kernel lib 489 passed /
+  0 failed / 1 ignored (nvme green), boot-uefi 79/79, gate control 257/257,
+  `fmt --check` clean, host and UEFI clippy `-D warnings` clean. Live QEMU:
+  `NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!` and
+  `NVME-THRU ok=1 n=32 bytes=16384 ticks=6511680 rate=2`; `UEFI BOOT PASS`.
+- **Accepted risk:** `NVME-THRU ok` requires `rate > 0`. The TCG reference run
+  has `bytes*1000 = 16.384M` ticks of budget vs 6.51M used (~2.5x headroom), so
+  a host >~2.5x slower can flip a valid run to ok=0; the guest labels that with
+  `slow=1` so a slow host is distinguishable from an I/O fault.
+- **Final:** the live I/O queue now proves Read, Write round-trip, and a
+  measured sustained read rate. Next: I/O queue teardown/unmap + frame release,
+  then wire the block device onto the live queue.
+
