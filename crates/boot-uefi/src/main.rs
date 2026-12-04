@@ -5627,8 +5627,9 @@ enum LiveNvmeError {
     /// strand frames.
     FrameRelease,
     /// S13 slice8: the block-layer proof over the live I/O queue did not hold
-    /// (a refused/failed submit, or a write/read-back mismatch). Fails closed
-    /// so a green `NVME-HW` cannot hide a broken live block path.
+    /// (a write/read-back mismatch). A refused/failed submit maps to
+    /// [`LiveNvmeError::Nvme`] instead, preserving the controller root cause.
+    /// Fails closed so a green `NVME-HW` cannot hide a broken live block path.
     IoBlock,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
@@ -6252,7 +6253,11 @@ unsafe fn live_nvme_enable(
                             Ok(())
                         }
                         Err(err) => {
-                            submit_err = Some(err);
+                            // Keep the first root-cause submit error; later
+                            // iterations must not overwrite it.
+                            if submit_err.is_none() {
+                                submit_err = Some(err);
+                            }
                             Err(BlockError::Device)
                         }
                     }
@@ -10370,6 +10375,68 @@ mod tests {
         assert!(
             !SRC.contains(concat!("create_io_", "sq_sqe(")),
             "the live path must not call the raw Create I/O SQ encoder"
+        );
+    }
+
+    #[test]
+    fn live_nvme_enable_runs_block_proof_over_io_queue() {
+        // S13 slice8 / REVIEW #1215 F1: the cfg(not(test)) live path cannot
+        // execute in host tests, and deleting the live `run_block_proof_with`
+        // call leaves every boot-uefi and gate test green. Pin the slice8
+        // wiring source-side: the block proof runs after the throughput burst
+        // and before the controller is disabled, its accessor encodes
+        // read_sqe/write_sqe against the identity data frame and copies through
+        // that frame, and the witness carries the proof.
+        // NOTE: needles via concat so this test's own source cannot self-match.
+        const SRC: &str = include_str!("main.rs");
+        let bench = SRC
+            .find(concat!("measure_", "io_submits("))
+            .expect("the live path must time the read burst");
+        let proof = SRC
+            .find(concat!("run_block_", "proof_with("))
+            .expect("the live path must run the block proof over the live queue");
+        let disable = SRC
+            .find(concat!("disable_", "controller(&mut mmio"))
+            .expect("the live path must disable the controller");
+        let witness = SRC
+            .find(concat!("block: ", "block_proof,"))
+            .expect("the live witness must carry the block proof");
+        assert!(
+            bench < proof && proof < disable && disable < witness,
+            "the block proof must run after the burst, before disable, and be witnessed"
+        );
+
+        // Scope the accessor checks to the proof call so the earlier slice5/6
+        // Read/Write needles cannot satisfy them.
+        let accessor = &SRC[proof..];
+        let read = accessor
+            .find(concat!(
+                "read_sqe(cid, NamespaceId::FIRST, lba, 0, ",
+                "io_data_phys)"
+            ))
+            .expect("the Read accessor must encode read_sqe against the data frame");
+        let write = accessor
+            .find(concat!(
+                "write_sqe(cid, NamespaceId::FIRST, lba, 0, ",
+                "io_data_phys)"
+            ))
+            .expect("the Write accessor must encode write_sqe against the data frame");
+        let copy_in = accessor
+            .find(concat!("io_data[..n].copy_from_slice(", "&buf[..n])"))
+            .expect("the Write accessor must copy the caller buffer into the data frame");
+        let submit = accessor
+            .find(concat!(
+                "io.submit(&mut mmio, &sqe, cid, ",
+                "NVME_IO_POLLS)"
+            ))
+            .expect("the accessor must submit the encoded command");
+        let copy_out = accessor
+            .find(concat!("buf[..n].copy_from_slice(", "&io_data[..n])"))
+            .expect("the Read accessor must copy the data frame back into the buffer");
+        assert!(read < write, "the Read arm must precede the Write arm");
+        assert!(
+            write < copy_in && copy_in < submit && submit < copy_out,
+            "Write copy-in must precede submit, and Read copy-out must follow a successful submit"
         );
     }
 

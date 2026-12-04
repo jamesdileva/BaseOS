@@ -9736,3 +9736,33 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** whole-block read/write and the queue proof now run on the live NVMe
   I/O queue, not just the RAM disk, with frame teardown intact.
 
+
+## S13 slice8 follow-up: source-lock the live block-proof wiring (REVIEW #1215 F1) (2026-12-03)
+
+- **Decision:** pin the `cfg(not(test))` slice8 wiring source-side, because the
+  live path cannot execute in host tests and deleting the live
+  `run_block_proof_with` call previously left every boot-uefi and gate test
+  green. Also make the `IoBlock` error doc truthful and keep the first submit
+  root cause.
+- **Why:** REVIEW #1215 F1 showed the slice8 delegation/teardown were sound but
+  unprotected: only a live QEMU run would catch a dropped live block-proof call,
+  so the regression had no cheap guard.
+- **What landed:**
+  - New host test `live_nvme_enable_runs_block_proof_over_io_queue` (needles via
+    `concat!` to avoid self-match) pins, within `live_nvme_enable`:
+    `measure_io_submits` < `run_block_proof_with` < `disable_controller` <
+    `block: block_proof,`; and, scoped to the proof call, the accessor encodes
+    `read_sqe`/`write_sqe` with `io_data_phys`, copies `buf -> io_data` before
+    submit, and copies `io_data -> buf` after a successful submit.
+  - `IoBlock` doc corrected: submit errors map to `LiveNvmeError::Nvme`
+    (preserving the controller root cause); `IoBlock` is only the
+    write/read-back mismatch.
+  - `submit_err` is now guarded with `is_none()` so the first submit failure is
+    kept rather than overwritten by later iterations.
+- **Expected / Measured (2026-12-03, Win11):** boot-uefi host 85/85 (1 new);
+  kernel block 31/31; gate control 272/272; `fmt --check` clean; host kernel
+  all-targets and UEFI clippy `-D warnings` clean. Live QEMU unchanged from
+  slice8 (`BLOCK-LIVE ok=1 rd=25 wr=1 q=8`); this slice adds no live-path
+  behavior, only a source pin and an error-path/root-cause fix.
+- **Final:** the live block-proof wiring is now guarded by a host test, so the
+  slice8 regression is caught without a QEMU run.
