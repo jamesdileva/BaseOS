@@ -134,6 +134,7 @@ $nh = Get-Pat "nvmeHwPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
+$nf = Get-Pat "nvmeFreePat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -367,6 +368,15 @@ if ((-not $nw.Contains('NVME-WRITE ok=1 ')) -or (-not $nw.Contains('qid=1 lba=1 
 # non-zero `rate=[1-9]\d*`; `ticks` is guest-clock dependent so shape only.
 if (($nt -notlike '*NVME-THRU ok=1 *') -or (-not $nt.Contains('n=32[ \t]bytes=16384[ \t]ticks=\d+')) -or (-not $nt.Contains('rate=[1-9]\d*(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NVME-THRU pattern missing ok=1/n=32/bytes=16384/rate tightening: $nt)"
+  exit 1
+}
+# S13 slice7 (board #100) DMA-frame teardown. `NVME-FREE ok=1` folds the
+# allocator's before==after equality and the released flag, so a leaked or
+# refused free prints ok=0. The pattern must pin the boundary space after
+# `ok=1`, same-line before/after, and require at least one freed frame
+# (`frames=[1-9]\d*`), so a probe that never allocates cannot pass.
+if (($nf -notlike '*NVME-FREE ok=1 *') -or (-not $nf.Contains('before=\d+[ \t]')) -or (-not $nf.Contains('[^\r\n]*after=\d+[ \t]')) -or (-not $nf.Contains('[^\r\n]*frames=[1-9]\d*(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-FREE pattern missing ok=1/before/after/frames tightening: $nf)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -632,6 +642,13 @@ $cases = @(
   @("NT-noticks", $nt, "NVME-THRU ok=1 n=32 bytes=16384 rate=6`n", $false, "missing ticks fails"),
   @("NT-ten", $nt, "NVME-THRU ok=10 n=32 bytes=16384 ticks=1234 rate=6`n", $false, "ok=10 fails"),
   @("NT-split", $nt, "NVME-THRU ok=1 n=32 bytes=16384`n ticks=1234 rate=6`n", $false, "newline-split fails"),
+  @("NF-good", $nf, "NVME-FREE ok=1 before=100 after=100 frames=7`n", $true, "ok=1 before/after/frames passes"),
+  @("NF-ok0", $nf, "NVME-FREE ok=0 before=100 after=93 frames=7`n", $false, "leaked/refused free fails fail-closed"),
+  @("NF-frames0", $nf, "NVME-FREE ok=1 before=100 after=100 frames=0`n", $false, "no freed frames fails"),
+  @("NF-nobefore", $nf, "NVME-FREE ok=1 after=100 frames=7`n", $false, "missing before fails"),
+  @("NF-noafter", $nf, "NVME-FREE ok=1 before=100 frames=7`n", $false, "missing after fails"),
+  @("NF-ten", $nf, "NVME-FREE ok=10 before=100 after=100 frames=7`n", $false, "ok=10 fails"),
+  @("NF-split", $nf, "NVME-FREE ok=1 before=100`n after=100 frames=7`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

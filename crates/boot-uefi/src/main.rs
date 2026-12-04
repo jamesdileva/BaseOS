@@ -4933,17 +4933,19 @@ fn write_ipc_line<E>(
 /// refusal exit can return outstanding frames to the same allocator
 /// (REVIEW #902 finding 1). Runs are forgotten only once the allocator has
 /// accepted their `free`, so a refused release stays tracked and turns into
-/// the fail-closed `ok=0` shape. Capacity covers the probe's fixed demand
-/// (two page-table roots + two frame runs) with headroom.
+/// the fail-closed `ok=0` shape. Capacity covers both probes' fixed demand:
+/// two page-table roots + two frame runs for the lifecycle probe, and seven
+/// single-page NVMe DMA frames (ASQ/ACQ/Identify/Namespace/I/O SQ/I/O CQ/data)
+/// for the live NVMe teardown, leaving headroom.
 struct ProbeRuns {
-    runs: [(u64, u64); 6],
+    runs: [(u64, u64); 8],
     len: usize,
 }
 
 impl ProbeRuns {
     fn new() -> Self {
         Self {
-            runs: [(0, 0); 6],
+            runs: [(0, 0); 8],
             len: 0,
         }
     }
@@ -5007,6 +5009,48 @@ impl ProbeRuns {
         }
         self.len = 0;
         ok
+    }
+}
+
+/// S13 slice7: outcome of returning the live NVMe probe's DMA frames to the
+/// threaded boot allocator. `before`/`after` are the allocator's `free_pages()`
+/// snapshots around the whole probe, so `after == before` is the leak
+/// assertion: every frame the probe took is back, independent of which
+/// success/refusal path ran.
+#[derive(Debug, Clone, Copy)]
+struct NvmeFree {
+    before: u64,
+    after: u64,
+    /// Frames the probe had allocated when teardown began.
+    frames: usize,
+    /// Whether every tracked run's allocator `free` was accepted.
+    released: bool,
+}
+
+impl NvmeFree {
+    /// Fail-closed cleanup proof: every free accepted AND the free-page count
+    /// restored. A refused `free` (or a frame allocated outside the tracker)
+    /// leaves `after < before` and turns the gate `ok=0`.
+    const fn ok(self) -> bool {
+        self.released && self.after == self.before
+    }
+}
+
+/// Return every tracked NVMe DMA frame, then snapshot the allocator. Captures
+/// the frame count before `release` clears the tracker. Used by the live probe
+/// on every exit path and by host tests that pin the leak contract.
+fn release_probe_frames(
+    alloc: &mut FrameAllocator,
+    frames: &mut ProbeRuns,
+    before: u64,
+) -> NvmeFree {
+    let frames_n = frames.len;
+    let released = frames.release(alloc);
+    NvmeFree {
+        before,
+        after: alloc.free_pages(),
+        frames: frames_n,
+        released,
     }
 }
 
@@ -5571,6 +5615,11 @@ enum LiveNvmeError {
     /// The LBA 1 Write/read-back completed but the bytes did not match the
     /// written [`NVME_IO_WRITE_MAGIC`], so the Write path is not coherent.
     IoWrite,
+    /// S13 slice7: the controller and data path succeeded, but returning the
+    /// probe's DMA frames did not restore the allocator (a refused `free` or a
+    /// leaked frame). This fails closed so a successful-looking probe cannot
+    /// strand frames.
+    FrameRelease,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5591,6 +5640,7 @@ impl LiveNvmeError {
             Self::IoFrames => "io-frames",
             Self::IoMagic => "io-magic",
             Self::IoWrite => "io-write",
+            Self::FrameRelease => "frame-release",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5694,6 +5744,25 @@ fn write_live_nvme_line<E>(
     }
 }
 
+/// S13 slice7: emit the DMA-frame cleanup proof. `ok=1` means every tracked
+/// frame was returned and `after == before`; `frames` is how many the probe
+/// had allocated when teardown began. On the default `pc` machine (no NVMe)
+/// the probe allocates nothing, so this is `ok=1 ... frames=0`.
+fn write_nvme_free_line<E>(
+    free: NvmeFree,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_str(emit, "NVME-FREE ok=")?;
+    write_u64_dec(emit, u64::from(free.ok()))?;
+    write_str(emit, " before=")?;
+    write_u64_dec(emit, free.before)?;
+    write_str(emit, " after=")?;
+    write_u64_dec(emit, free.after)?;
+    write_str(emit, " frames=")?;
+    write_u64_dec(emit, free.frames as u64)?;
+    write_str(emit, "\n")
+}
+
 /// Register window proven for BAR0. The admin doorbells live at offset
 /// `0x1000`, so a single page would put `SQ0TDBL` outside the proof; two pages
 /// cover `CAP`/`CC`/`CSTS` plus `SQ0TDBL`/`CQ0HDBL`.
@@ -5779,6 +5848,7 @@ const NVME_IO_BENCH_READS: u32 = 32;
 unsafe fn live_nvme_enable(
     info: &BootInfo,
     alloc: &mut FrameAllocator,
+    frames: &mut ProbeRuns,
 ) -> Result<LiveNvme, LiveNvmeError> {
     let window = unsafe { live_mcfg_window(info) }.map_err(|_| LiveNvmeError::Mcfg)?;
     let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
@@ -5834,18 +5904,18 @@ unsafe fn live_nvme_enable(
     let cc = NVME_CC_IOSQES_6 | NVME_CC_IOCQES_4;
     let geometry = AdminQueueGeometry::new(depth, cc, caps.mqes).map_err(LiveNvmeError::Nvme)?;
 
-    let Some(asq_phys) = alloc.alloc(geometry.sq_pages()) else {
+    let Some(asq_phys) = frames.alloc(alloc, geometry.sq_pages()) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
-    let Some(acq_phys) = alloc.alloc(geometry.cq_pages()) else {
+    let Some(acq_phys) = frames.alloc(alloc, geometry.cq_pages()) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
-    let Some(identify_phys) = alloc.alloc(1) else {
+    let Some(identify_phys) = frames.alloc(alloc, 1) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
     // Separate frame so the Identify Namespace DMA never overwrites the
     // Identify Controller payload parsed from `identify_phys`.
-    let Some(namespace_phys) = alloc.alloc(1) else {
+    let Some(namespace_phys) = frames.alloc(alloc, 1) else {
         return Err(LiveNvmeError::AdminAlloc);
     };
     // S13 slice5b: one small I/O queue pair (depth 2) plus a Read data frame.
@@ -5853,13 +5923,13 @@ unsafe fn live_nvme_enable(
     // with the frame sizes the helper checks below.
     let io_depth: u16 = if caps.mqes >= 1 { 2 } else { 1 };
     let io_geometry = IoQueueGeometry::new(io_depth, cc, caps.mqes).map_err(LiveNvmeError::Nvme)?;
-    let Some(io_sq_phys) = alloc.alloc(io_geometry.sq_pages()) else {
+    let Some(io_sq_phys) = frames.alloc(alloc, io_geometry.sq_pages()) else {
         return Err(LiveNvmeError::IoAlloc);
     };
-    let Some(io_cq_phys) = alloc.alloc(io_geometry.cq_pages()) else {
+    let Some(io_cq_phys) = frames.alloc(alloc, io_geometry.cq_pages()) else {
         return Err(LiveNvmeError::IoAlloc);
     };
-    let Some(io_data_phys) = alloc.alloc(1) else {
+    let Some(io_data_phys) = frames.alloc(alloc, 1) else {
         return Err(LiveNvmeError::IoAlloc);
     };
 
@@ -6139,6 +6209,32 @@ unsafe fn live_nvme_enable(
     })
 }
 
+/// S13 slice7: drive [`live_nvme_enable`] under a frame tracker and always
+/// return the DMA frames afterwards, whichever path (success or refusal) the
+/// probe takes. Returns the probe outcome plus the cleanup proof.
+///
+/// A successful probe whose frames did not all come back is converted to
+/// [`LiveNvmeError::FrameRelease`] so the `NVME-HW` gate also fails closed;
+/// on an already-failing probe the original reason is kept, while the
+/// `NVME-FREE` line independently reports the cleanup state.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nvme_enable`]).
+#[cfg(not(test))]
+unsafe fn live_nvme_probe(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+) -> (Result<LiveNvme, LiveNvmeError>, NvmeFree) {
+    let before = alloc.free_pages();
+    let mut frames = ProbeRuns::new();
+    let mut result = unsafe { live_nvme_enable(info, alloc, &mut frames) };
+    let free = release_probe_frames(alloc, &mut frames, before);
+    if result.is_ok() && !free.ok() {
+        result = Err(LiveNvmeError::FrameRelease);
+    }
+    (result, free)
+}
+
 /// Emit the S13 #76(c)/#87 live NVMe witness (see [`live_nvme_enable`]).
 ///
 /// # Safety
@@ -6149,8 +6245,9 @@ unsafe fn probe_live_nvme<E>(
     alloc: &mut FrameAllocator,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
-    let result = unsafe { live_nvme_enable(info, alloc) };
-    write_live_nvme_line(result, emit)
+    let (result, free) = unsafe { live_nvme_probe(info, alloc) };
+    write_live_nvme_line(result, emit)?;
+    write_nvme_free_line(free, emit)
 }
 
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
@@ -10167,6 +10264,166 @@ mod tests {
         assert!(
             !SRC.contains(concat!("create_io_", "sq_sqe(")),
             "the live path must not call the raw Create I/O SQ encoder"
+        );
+    }
+
+    /// S13 slice7: the frame tracker returns every frame it handed out and the
+    /// free-page snapshot is restored, so the live probe cannot strand the
+    /// seven DMA frames. The re-allocation check proves the frames are really
+    /// free, not merely counted.
+    #[test]
+    fn nvme_frame_release_restores_free_pages() {
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(baseos_boot_info::MemoryRegion::new(
+            0x1000,
+            8,
+            baseos_boot_info::MemoryKind::Usable
+        )));
+        let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let before = alloc.free_pages();
+        let mut frames = ProbeRuns::new();
+        for _ in 0..7 {
+            assert!(frames.alloc(&mut alloc, 1).is_some());
+        }
+        let free = release_probe_frames(&mut alloc, &mut frames, before);
+        assert!(free.ok(), "all seven frames must return: {free:?}");
+        assert_eq!(free.frames, 7);
+        assert_eq!(free.before, free.after);
+        assert!(alloc.alloc(7).is_some(), "returned frames must be reusable");
+    }
+
+    /// S13 slice7 fail-closed: a frame allocated outside the tracker leaves
+    /// `after < before`, so the cleanup proof reports `ok=0` instead of a
+    /// silent pass.
+    #[test]
+    fn nvme_frame_release_detects_leaked_frame() {
+        let mut boot = BootInfo::new();
+        assert!(boot.push_region(baseos_boot_info::MemoryRegion::new(
+            0x1000,
+            8,
+            baseos_boot_info::MemoryKind::Usable
+        )));
+        let mut alloc = FrameAllocator::from_boot_info(&boot);
+        let before = alloc.free_pages();
+        let mut frames = ProbeRuns::new();
+        assert!(frames.alloc(&mut alloc, 1).is_some());
+        // Untracked allocation: the probe "forgot" this frame.
+        assert!(alloc.alloc(1).is_some());
+        let free = release_probe_frames(&mut alloc, &mut frames, before);
+        assert!(!free.ok(), "leaked frame must fail the cleanup proof");
+        assert!(free.after < free.before);
+    }
+
+    /// S13 slice7 line shape: `ok` folds the released flag and the exact
+    /// before/after equality, so the live gate can pin the leak assertion.
+    #[test]
+    fn nvme_free_line_pins_leak_shape() {
+        let render = |free: NvmeFree| {
+            let mut out = Vec::new();
+            write_nvme_free_line::<core::convert::Infallible>(free, &mut |b| {
+                out.push(b);
+                Ok(())
+            })
+            .unwrap();
+            std::string::String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(NvmeFree {
+                before: 100,
+                after: 100,
+                frames: 7,
+                released: true,
+            }),
+            "NVME-FREE ok=1 before=100 after=100 frames=7\n"
+        );
+        // Equal counts but a refused free still fails closed.
+        assert_eq!(
+            render(NvmeFree {
+                before: 100,
+                after: 93,
+                frames: 7,
+                released: true,
+            }),
+            "NVME-FREE ok=0 before=100 after=93 frames=7\n"
+        );
+        assert_eq!(
+            render(NvmeFree {
+                before: 100,
+                after: 93,
+                frames: 7,
+                released: false,
+            }),
+            "NVME-FREE ok=0 before=100 after=93 frames=7\n"
+        );
+    }
+
+    /// S13 slice7: the live probe must run under the tracker (allocate through
+    /// it, never the allocator directly) and always release before returning;
+    /// a successful probe whose release leaked is converted to a fail-closed
+    /// `FrameRelease`. Pins the order source-side because the live path is
+    /// `cfg(not(test))` and never executes in host tests.
+    #[test]
+    fn live_nvme_probe_releases_frames_on_every_path() {
+        const SRC: &str = include_str!("main.rs");
+        let probe = SRC
+            .find(concat!("unsafe fn ", "live_nvme_probe("))
+            .expect("the live wrapper must exist");
+        let rest = &SRC[probe..];
+        let before = rest
+            .find(concat!("alloc.", "free_pages()"))
+            .expect("the wrapper must snapshot the allocator");
+        let enable = rest
+            .find(concat!("live_nvme_", "enable(info, alloc, &mut frames)"))
+            .expect("the wrapper must run the probe under the tracker");
+        let release = rest
+            .find(concat!("release_probe_", "frames("))
+            .expect("the wrapper must release the frames");
+        let fail_closed = rest
+            .find(concat!("LiveNvmeError::", "FrameRelease"))
+            .expect("a leaked successful probe must fail closed");
+        assert!(before < enable && enable < release && release < fail_closed);
+
+        // The live body allocates only through the tracker.
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nvme_enable("))
+            .expect("live_nvme_enable must exist");
+        let inner = &SRC[func..];
+        let end = inner
+            .find(concat!("thru: ", "io_bench,"))
+            .expect("the live body must end at the witness");
+        assert!(
+            !inner[..end].contains(concat!("alloc.", "alloc(")),
+            "the live path must allocate through the frame tracker"
+        );
+    }
+
+    /// S13 slice6 FINDING F1 (REVIEW #1210): pin the full-block Write read-back
+    /// guarantee source-side. The data frame is zeroed before the read-back (so
+    /// a vanished DMA cannot leave the written bytes), the read targets the
+    /// written LBA, and the compare spans the whole `block_len` rather than just
+    /// the magic prefix.
+    #[test]
+    fn live_nvme_write_readback_compares_full_zeroed_block() {
+        const SRC: &str = include_str!("main.rs");
+        let zero = SRC
+            .find(concat!("io_data[..block_len]", ".fill(0)"))
+            .expect("the read-back must zero the data frame first");
+        let read = SRC
+            .find(concat!(
+                "read_sqe(3, ",
+                "NamespaceId::FIRST, NVME_IO_WRITE_LBA"
+            ))
+            .expect("the read-back must re-read the written LBA");
+        let compare = SRC
+            .find(concat!("io_data[..block_len] != ", "expected[..]"))
+            .expect("the read-back must compare the whole block");
+        assert!(
+            zero < read && read < compare,
+            "zero -> read-back -> full-block compare must run in order"
+        );
+        assert!(
+            !SRC.contains(concat!("io_data[..NVME_IO_WRITE_MAGIC", ".len()] != ")),
+            "the compare must not shrink to the magic prefix"
         );
     }
 }

@@ -9646,3 +9646,47 @@ Format per entry (per `implementation-guide.md` §31):
   measured sustained read rate. Next: I/O queue teardown/unmap + frame release,
   then wire the block device onto the live queue.
 
+
+## S13 slice7: live NVMe I/O queue teardown + frame-release leak proof (2026-12-03)
+
+- **Decision:** Return every DMA frame the live NVMe probe allocates (admin
+  ASQ/ACQ, Identify Controller, Identify Namespace, I/O SQ/CQ, I/O data) to the
+  threaded `FrameAllocator` on both success and refusal paths, and emit a
+  `NVME-FREE ok=<0|1> before=<n> after=<n> frames=<n>` gate whose `ok` folds the
+  allocator's exact `before == after` equality. Also add the missing source pin
+  for slice6's full-block Write read-back (REVIEW #1210 finding F1).
+- **Why:** slice6 left the seven DMA frames owned only by the live stack frame
+  and returned early (`?`) on many failure paths, silently leaking them from the
+  one allocator later boot phases and the block device share. A successful probe
+  could also look green while stranding frames. Slice6's whole-block compare had
+  no test pin, so a regression to a magic-prefix compare would stay green.
+- **What landed:**
+  - `ProbeRuns` (the lifecycle probe's tracked frame runs) grows 6 -> 8 and is
+    reused by the NVMe path; `live_nvme_enable` now allocates only through it.
+  - `live_nvme_probe` snapshots `free_pages()`, runs the existing enable path
+    under the tracker, always calls `release_probe_frames`, and converts an
+    `Ok` probe whose `NvmeFree::ok()` is false into
+    `LiveNvmeError::FrameRelease` (new `frame-release` token) so the `NVME-HW`
+    gate fails closed too.
+  - `NVME-FREE` emitted after the `NVME-HW/IO/WRITE/THRU` lines; those four
+    gates are unchanged.
+  - Host tests: frame release restores `free_pages` (and the 7 frames re-alloc),
+    an untracked frame is detected as a leak, the line shape is pinned, the
+    wrapper's snapshot->enable->release->fail-closed order is pinned source-side
+    (the live body is `cfg(not(test))`), and the slice6 read-back pin asserts
+    zero -> Read LBA 1 -> `io_data[..block_len] != expected[..]` (never the magic
+    prefix only).
+  - Gates: `boot-uefi.ps1` adds `nvmeFreePat` to the derived list; the gate
+    control adds the pattern lock plus 7 accept/reject cases.
+- **Alternatives:** a `Drop` guard (rejected: no place to observe the post-free
+  `free_pages` snapshot and fail closed); explicit `free` at every early return
+  (rejected: 20+ paths and easy to miss); reuse-free per-frame tracking
+  (rejected: duplicates the existing `ProbeRuns` contract).
+- **Expected / Measured (2026-12-03, Win11, TCG q35):** kernel lib 489 passed /
+  0 failed / 1 ignored; boot-uefi host 84/84 (5 new); gate control 264/264 (7
+  new); `fmt --check` clean; host and UEFI clippy `-D warnings` clean. Live
+  QEMU: `NVME-HW ok=1`, `NVME-IO ok=1`, `NVME-WRITE ok=1`, `NVME-THRU ok=1`
+  and `NVME-FREE ok=1 before=51948 after=51948 frames=7`; `UEFI BOOT PASS`.
+- **Final:** the live probe's DMA frames are now returned with a positive
+  before/after leak assertion on every path. Next: wire the block device onto
+  the live I/O queue.
