@@ -135,6 +135,7 @@ $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
 $nf = Get-Pat "nvmeFreePat"
+$bllive = Get-Pat "blockLivePat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -377,6 +378,14 @@ if (($nt -notlike '*NVME-THRU ok=1 *') -or (-not $nt.Contains('n=32[ \t]bytes=16
 # (`frames=[1-9]\d*`), so a probe that never allocates cannot pass.
 if (($nf -notlike '*NVME-FREE ok=1 *') -or (-not $nf.Contains('before=\d+[ \t]')) -or (-not $nf.Contains('[^\r\n]*after=\d+[ \t]')) -or (-not $nf.Contains('[^\r\n]*frames=[1-9]\d*(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NVME-FREE pattern missing ok=1/before/after/frames tightening: $nf)"
+  exit 1
+}
+# S13 slice8 (board #101) live-queue block proof. Same counts as the RAM-disk
+# `BLOCK` line but every transfer runs on the live I/O queue. Literal space
+# after `ok=1`, mid-line `rd=25[ \t]wr=1[ \t]`, and `q=8(\s|$)` termination keep
+# ok=0 / short counts / q=80 from false-passing.
+if (($bllive -notlike '*BLOCK-LIVE ok=1 *') -or (-not $bllive.Contains('rd=25[ \t]wr=1')) -or (-not $bllive.Contains('q=8(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (BLOCK-LIVE pattern missing ok=1/rd=25/wr=1/q=8 tightening: $bllive)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -649,6 +658,14 @@ $cases = @(
   @("NF-noafter", $nf, "NVME-FREE ok=1 before=100 frames=7`n", $false, "missing after fails"),
   @("NF-ten", $nf, "NVME-FREE ok=10 before=100 after=100 frames=7`n", $false, "ok=10 fails"),
   @("NF-split", $nf, "NVME-FREE ok=1 before=100`n after=100 frames=7`n", $false, "newline-split fails"),
+  @("BLV-good", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1 q=8`n", $true, "live-queue block proof passes"),
+  @("BLV-ok0", $bllive, "BLOCK-LIVE ok=0 rd=0 wr=0 q=0`n", $false, "ok=0 fails fail-closed"),
+  @("BLV-rd24", $bllive, "BLOCK-LIVE ok=1 rd=24 wr=1 q=8`n", $false, "short read count fails"),
+  @("BLV-wr0", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=0 q=8`n", $false, "zero write count fails"),
+  @("BLV-q7", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1 q=7`n", $false, "short queue depth fails"),
+  @("BLV-q80", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1 q=80`n", $false, "q=80 fails end-anchor"),
+  @("BLV-ten", $bllive, "BLOCK-LIVE ok=10 rd=25 wr=1 q=8`n", $false, "ok=10 fails"),
+  @("BLV-split", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1`n q=8`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),

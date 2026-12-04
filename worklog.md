@@ -9690,3 +9690,49 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** the live probe's DMA frames are now returned with a positive
   before/after leak assertion on every path. Next: wire the block device onto
   the live I/O queue.
+
+## S13 slice8: run the block-device proof over the live NVMe I/O queue (2026-12-03)
+
+- **Decision:** replace the RAM-disk-only `BLOCK` proof with the same proof run
+  over the live NVMe I/O queue, and add a distinct `BLOCK-LIVE` gate line
+  (`ok=1 rd=25 wr=1 q=8`). The existing `BLOCK`/`BLOCK-LAT`/`BLOCK-THRU`
+  RAM-disk gates stay unchanged as a device-independent baseline.
+- **Why:** S13 had a live Read/Write/throughput witness, but the block layer
+  still proved itself only against `RamDisk`. Nothing exercised the
+  `RequestQueue` fill/drain and write/read-back logic through real `IoQueue`
+  submit/timeout handling, so a regression in the live data path could not be
+  caught by the block proof.
+- **What landed:**
+  - `block.rs` grows accessor forms `execute_next_with`, `bench_reads_with`,
+    and `run_block_proof_with`, so the *same* proof can drive a transport whose
+    read needs `&mut self` (the live queue's `submit` advances SQ tail/CQ head
+    and needs the MMIO window). `execute_next`/`bench_reads`/`run_block_proof`
+    now delegate to them, so RAM-disk and live paths share one implementation
+    and one set of counts. New `BlockError::Device` reports a transport refusal.
+  - `live_nvme_enable` runs `run_block_proof_with` after the existing Read/
+    Write/THRU work and before `disable_controller`; each accessor call encodes
+    a real whole-block command with the checked `read_sqe`/`write_sqe` helpers,
+    DMAs through the identity-mapped data frame, and fails closed on any
+    submit/timeout (`LiveNvmeError::IoBlock`, new `io-block` token) or a
+    write/read-back mismatch.
+  - The controller is still disabled before the probe returns, and slice7's
+    `ProbeRuns`/`NVME-FREE` teardown is untouched (all seven frames still
+    returned; the block proof allocates nothing).
+  - Host tests: the accessor forms match the `BlockDevice` counts, a transport
+    refusal aborts the bench, `execute_next_with` still accounts failures, and
+    `run_block_proof_with` passes/fails closed exactly like `run_block_proof`.
+    The live line-shape test pins `BLOCK-LIVE ok=1 rd=25 wr=1 q=8`.
+  - Gates: `boot-uefi.ps1` adds `blockLivePat` to the derived gate list; the
+    gate control adds the pattern lock plus 8 accept/reject cases.
+- **Alternatives:** a `RefCell`/raw-pointer `BlockDevice` adapter over `IoQueue`
+  (rejected: interior mutability or unsafe aliasing just to satisfy the
+  `read_block(&self)` half of the trait); duplicating the proof body in the
+  boot crate (rejected: two copies of the queue/bench logic could drift).
+- **Expected / Measured (2026-12-03, Win11, TCG q35):** kernel lib 493 passed /
+  0 failed / 1 ignored; boot-uefi host 84/84; gate control 272/272 (8 new);
+  `fmt --check` clean; host kernel all-targets and UEFI clippy `-D warnings`
+  clean. Live QEMU: `BLOCK-LIVE ok=1 rd=25 wr=1 q=8`,
+  `NVME-FREE ok=1 before=51946 after=51946 frames=7`; `UEFI BOOT PASS`.
+- **Final:** whole-block read/write and the queue proof now run on the live NVMe
+  I/O queue, not just the RAM disk, with frame teardown intact.
+

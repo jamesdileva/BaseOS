@@ -38,10 +38,11 @@ use baseos_boot_info::{
     rsdp_from_config_tables, write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo,
     CONFIG_TABLE_ENTRY_SIZE,
 };
+use baseos_kernel::block::BlockProof;
 #[cfg(not(test))]
 use baseos_kernel::block::{
-    run_block_proof, write_block_lat_line, write_block_line, write_block_thru_line, RamDisk,
-    BLOCK_SIZE, PROOF_BLOCKS,
+    run_block_proof, run_block_proof_with, write_block_lat_line, write_block_line,
+    write_block_thru_line, BlockError, RamDisk, RequestOp, BLOCK_SIZE, PROOF_BLOCKS,
 };
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
@@ -5564,6 +5565,11 @@ struct LiveNvme {
     io_write: IoWriteWitness,
     /// S13 slice6: timed burst of reads over the same live I/O queue.
     thru: IoBench,
+    /// S13 slice8: the block-layer proof (whole-block write/read-back, queue
+    /// fill + `QueueFull` refusal + FIFO drain, timed bench) run over the live
+    /// I/O queue instead of the RAM disk. Same shape/counts as `BLOCK`, but
+    /// every transfer is a real NVMe command on the created queue.
+    block: BlockProof,
 }
 
 /// Evidence that the live I/O queue performed a real Read of LBA 0.
@@ -5620,6 +5626,10 @@ enum LiveNvmeError {
     /// leaked frame). This fails closed so a successful-looking probe cannot
     /// strand frames.
     FrameRelease,
+    /// S13 slice8: the block-layer proof over the live I/O queue did not hold
+    /// (a refused/failed submit, or a write/read-back mismatch). Fails closed
+    /// so a green `NVME-HW` cannot hide a broken live block path.
+    IoBlock,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5641,6 +5651,7 @@ impl LiveNvmeError {
             Self::IoMagic => "io-magic",
             Self::IoWrite => "io-write",
             Self::FrameRelease => "frame-release",
+            Self::IoBlock => "io-block",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5727,6 +5738,16 @@ fn write_live_nvme_line<E>(
             if nvme.thru.bytes > 0 && nvme.thru.elapsed > 0 && rate == 0 {
                 write_str(emit, " slow=1")?;
             }
+            // S13 slice8: same shape/counts as the RAM-disk `BLOCK` line, but
+            // every transfer was a real command on the live I/O queue.
+            write_str(emit, "\nBLOCK-LIVE ok=")?;
+            write_u64_dec(emit, u64::from(nvme.block.ok))?;
+            write_str(emit, " rd=")?;
+            write_u64_dec(emit, nvme.block.reads)?;
+            write_str(emit, " wr=")?;
+            write_u64_dec(emit, nvme.block.writes)?;
+            write_str(emit, " q=")?;
+            write_u64_dec(emit, nvme.block.depth)?;
             write_str(emit, "\n")
         }
         Err(LiveNvmeError::NoController { probe }) => {
@@ -6105,6 +6126,23 @@ unsafe fn live_nvme_enable(
         bytes: 0,
         elapsed: 0,
     };
+    // S13 slice8: block-layer proof over the live I/O queue. Counts are only
+    // emitted on success, so a zeroed default never claims work it did not do.
+    let mut block_proof = BlockProof {
+        ok: false,
+        reads: 0,
+        writes: 0,
+        depth: 0,
+        latency: None,
+        bench: None,
+    };
+    // Namespace geometry is only needed for the live block proof. `nsze` is the
+    // addressable block count; a failed Identify leaves it 0 and skips the I/O
+    // path entirely (the error is propagated after teardown below).
+    let live_block_count = match &identify_outcome {
+        Ok((_, ns)) => ns.nsze,
+        Err(_) => 0,
+    };
     let io_outcome: Result<(), LiveNvmeError> = if identify_outcome.is_ok() {
         IoQueue::new(
             &mut *io_sq,
@@ -6180,6 +6218,56 @@ unsafe fn live_nvme_enable(
                 slba: NVME_IO_WRITE_LBA,
                 nlb: 1,
             };
+
+            // S13 slice8: run the SAME block-layer proof over this live queue.
+            // Each accessor call submits one real whole-block NVMe command into
+            // the identity-mapped data frame (`read_sqe`/`write_sqe` reuse the
+            // checked PRP/geometry helpers) and copies through the frame, so
+            // the proof exercises submit/timeout handling, not a RAM buffer.
+            let mut submit_err: Option<NvmeError> = None;
+            let mut next_cid: u16 = 64;
+            let proof = run_block_proof_with(
+                BLOCK_SIZE,
+                live_block_count,
+                &[0xA5u8; BLOCK_SIZE],
+                |op, lba, buf| {
+                    let cid = next_cid;
+                    next_cid = next_cid.wrapping_add(1);
+                    let sqe = match op {
+                        RequestOp::Read => read_sqe(cid, NamespaceId::FIRST, lba, 0, io_data_phys),
+                        RequestOp::Write => {
+                            write_sqe(cid, NamespaceId::FIRST, lba, 0, io_data_phys)
+                        }
+                    };
+                    if op == RequestOp::Write {
+                        let n = buf.len().min(io_data.len());
+                        io_data[..n].copy_from_slice(&buf[..n]);
+                    }
+                    match io.submit(&mut mmio, &sqe, cid, NVME_IO_POLLS) {
+                        Ok(_) => {
+                            if op == RequestOp::Read {
+                                let n = buf.len().min(io_data.len());
+                                buf[..n].copy_from_slice(&io_data[..n]);
+                            }
+                            Ok(())
+                        }
+                        Err(err) => {
+                            submit_err = Some(err);
+                            Err(BlockError::Device)
+                        }
+                    }
+                },
+                // SAFETY: post-EBS single-threaded boot path; same fenced clock
+                // as the throughput burst above.
+                || unsafe { read_tsc_fenced() },
+            );
+            if let Some(err) = submit_err {
+                return Err(LiveNvmeError::Nvme(err));
+            }
+            if !proof.ok {
+                return Err(LiveNvmeError::IoBlock);
+            }
+            block_proof = proof;
             Ok(())
         })
     } else {
@@ -6206,6 +6294,7 @@ unsafe fn live_nvme_enable(
         },
         io_write: io_write_witness,
         thru: io_bench,
+        block: block_proof,
     })
 }
 
@@ -9970,6 +10059,14 @@ mod tests {
                 bytes: 16_384,
                 elapsed: 12_345,
             },
+            block: BlockProof {
+                ok: true,
+                reads: 25,
+                writes: 1,
+                depth: 8,
+                latency: None,
+                bench: None,
+            },
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -9983,7 +10080,8 @@ mod tests {
              vid=0x1b36 ssvid=0x1b36 mqes=63 mdts=5 nsze=2097152 ncap=1048576 sn=baseos\n\
              NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!\n\
              NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!\n\
-             NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n"
+             NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n\
+             BLOCK-LIVE ok=1 rd=25 wr=1 q=8\n"
         );
     }
 
@@ -10021,6 +10119,14 @@ mod tests {
                 nlb: 1,
             },
             thru,
+            block: BlockProof {
+                ok: true,
+                reads: 25,
+                writes: 1,
+                depth: 8,
+                latency: None,
+                bench: None,
+            },
         };
         let render = |thru: IoBench| {
             let mut out = Vec::new();

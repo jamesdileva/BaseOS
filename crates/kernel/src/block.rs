@@ -58,6 +58,10 @@ pub enum BlockError {
     QueueFull,
     /// Request id already pending in the queue.
     DuplicateId,
+    /// A caller-supplied transport refused the transfer (e.g. a live NVMe
+    /// queue submit/timeout). The proof treats it as a device failure and
+    /// fails closed; the transport keeps the precise error.
+    Device,
 }
 
 /// Read or write request kind.
@@ -315,11 +319,26 @@ impl RequestQueue {
         dev: &mut D,
         buf: &mut [u8],
     ) -> Option<Completion> {
+        self.execute_next_with(buf, |op, lba, buf| match op {
+            RequestOp::Read => dev.read_block(lba, buf),
+            RequestOp::Write => dev.write_block(lba, buf),
+        })
+    }
+
+    /// Execute the oldest request against a caller-supplied accessor.
+    ///
+    /// `exec` performs exactly one whole-block transfer (`op`/`lba`/`buf`) and
+    /// reports the device result. This lets a caller drive the queue over a
+    /// transport that cannot implement [`BlockDevice`] directly — e.g. a live
+    /// NVMe I/O queue whose `submit` needs `&mut self` on both the queue and
+    /// its MMIO window (S13 slice8). Accounting and completion semantics are
+    /// identical to [`Self::execute_next`].
+    pub fn execute_next_with<F>(&mut self, buf: &mut [u8], mut exec: F) -> Option<Completion>
+    where
+        F: FnMut(RequestOp, u64, &mut [u8]) -> Result<(), BlockError>,
+    {
         let req = self.pop()?;
-        let result = match req.op {
-            RequestOp::Read => dev.read_block(req.lba, buf),
-            RequestOp::Write => dev.write_block(req.lba, buf),
-        };
+        let result = exec(req.op, req.lba, buf);
         self.completed = self.completed.saturating_add(1);
         if result.is_err() {
             self.failed = self.failed.saturating_add(1);
@@ -378,10 +397,38 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
     start_lba: u64,
     iterations: u64,
     buf: &mut [u8],
-    mut clock: C,
+    clock: C,
 ) -> Result<BenchResult, BlockError> {
-    let block_size = dev.block_size();
-    let block_count = dev.block_count();
+    bench_reads_with(
+        dev.block_size(),
+        dev.block_count(),
+        start_lba,
+        iterations,
+        buf,
+        |lba, buf| dev.read_block(lba, buf),
+        clock,
+    )
+}
+
+/// [`bench_reads`] over a caller-supplied whole-block read accessor.
+///
+/// The accessor form lets a transport that needs `&mut self` (a live NVMe
+/// queue) share the exact bounds/refusal/timing logic instead of duplicating
+/// it. The contract is otherwise identical: one block per iteration, first
+/// error aborts, zero geometry refuses.
+pub fn bench_reads_with<F, C>(
+    block_size: usize,
+    block_count: u64,
+    start_lba: u64,
+    iterations: u64,
+    buf: &mut [u8],
+    mut read: F,
+    mut clock: C,
+) -> Result<BenchResult, BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+    C: FnMut() -> u64,
+{
     if block_size == 0 {
         return Err(BlockError::InvalidGeometry);
     }
@@ -414,7 +461,7 @@ pub fn bench_reads<D: BlockDevice, C: FnMut() -> u64>(
             .ok_or(BlockError::OutOfRange)?
             % block_count;
         let op_start = clock();
-        dev.read_block(lba, buf)?;
+        read(lba, buf)?;
         let op_end = clock();
         samples.record(op_end.saturating_sub(op_start));
         i += 1;
@@ -470,19 +517,50 @@ pub struct BlockProof {
 pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
     dev: &mut D,
     payload: &[u8; BLOCK_SIZE],
-    mut clock: C,
+    clock: C,
 ) -> BlockProof {
+    run_block_proof_with(
+        dev.block_size(),
+        dev.block_count(),
+        payload,
+        |op, lba, buf| match op {
+            RequestOp::Read => dev.read_block(lba, buf),
+            RequestOp::Write => dev.write_block(lba, buf),
+        },
+        clock,
+    )
+}
+
+/// [`run_block_proof`] over a caller-supplied whole-block accessor.
+///
+/// The accessor form is what lets the S13 slice8 live path run the *same*
+/// proof (write/read-back, queue fill + `QueueFull` refusal + FIFO drain,
+/// timed bench) over the NVMe I/O queue, whose `submit` needs `&mut self` on
+/// both the queue and the MMIO window. Counts are unchanged: one write,
+/// `1 + MAX_REQUESTS + PROOF_BENCH_READS` reads, peak depth `MAX_REQUESTS`.
+pub fn run_block_proof_with<F, C>(
+    block_size: usize,
+    block_count: u64,
+    payload: &[u8; BLOCK_SIZE],
+    mut access: F,
+    mut clock: C,
+) -> BlockProof
+where
+    F: FnMut(RequestOp, u64, &mut [u8]) -> Result<(), BlockError>,
+    C: FnMut() -> u64,
+{
     let mut reads = 0u64;
     let mut writes = 0u64;
     let mut ok = true;
 
-    if dev.write_block(0, payload).is_ok() {
+    let mut write_buf = *payload;
+    if access(RequestOp::Write, 0, &mut write_buf).is_ok() {
         writes = writes.saturating_add(1);
     } else {
         ok = false;
     }
     let mut buf = [0u8; BLOCK_SIZE];
-    match dev.read_block(0, &mut buf) {
+    match access(RequestOp::Read, 0, &mut buf) {
         Ok(()) => {
             reads = reads.saturating_add(1);
             ok &= buf == *payload;
@@ -490,7 +568,7 @@ pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
         Err(_) => ok = false,
     }
 
-    let block_count = dev.block_count().max(1);
+    let block_count = block_count.max(1);
     let mut queue = RequestQueue::new();
     for i in 0..MAX_REQUESTS as u64 {
         // SAFETY: unreachable modulo base; `block_count` is clamped to >= 1.
@@ -515,7 +593,7 @@ pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
     }) == Err(BlockError::QueueFull);
 
     for expected in 1..=MAX_REQUESTS as u64 {
-        match queue.execute_next(dev, &mut buf) {
+        match queue.execute_next_with(&mut buf, &mut access) {
             Some(done) => {
                 ok &= done.id == expected && done.is_ok();
                 if done.is_ok() {
@@ -533,7 +611,16 @@ pub fn run_block_proof<D: BlockDevice, C: FnMut() -> u64>(
         && stats.completed == MAX_REQUESTS as u64
         && stats.failed == 0;
 
-    let bench = bench_reads(dev, 0, PROOF_BENCH_READS, &mut buf, &mut clock).ok();
+    let bench = bench_reads_with(
+        block_size,
+        block_count,
+        0,
+        PROOF_BENCH_READS,
+        &mut buf,
+        |lba, buf| access(RequestOp::Read, lba, buf),
+        &mut clock,
+    )
+    .ok();
     let latency = bench.and_then(|b| b.latency);
     match latency {
         Some(lat) => reads = reads.saturating_add(lat.count as u64),
@@ -951,6 +1038,115 @@ mod tests {
             bench_reads(&disk, 2, 1, &mut buf, || 0),
             Err(BlockError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn bench_reads_with_accessor_matches_device_path() {
+        // S13 slice8: the accessor form must share the exact bounds and
+        // timing semantics, so a live-queue caller gets no looser contract.
+        let disk = RamDisk::<4>::new();
+        let mut buf = [0; BLOCK_SIZE];
+        let result = bench_reads_with(
+            BLOCK_SIZE,
+            4,
+            2,
+            16,
+            &mut buf,
+            |lba, buf| disk.read_block(lba, buf),
+            || 7,
+        )
+        .unwrap();
+        assert_eq!(result.iterations, 16);
+        assert_eq!(result.bytes, 16 * BLOCK_SIZE as u64);
+        assert_eq!(result.latency.unwrap().count, 16);
+        // Zero geometry still refuses even with a permissive accessor.
+        assert_eq!(
+            bench_reads_with(BLOCK_SIZE, 0, 0, 1, &mut buf, |_, _| Ok(()), || 0),
+            Err(BlockError::OutOfRange)
+        );
+        // A transport refusal aborts the run instead of fabricating a sample.
+        assert_eq!(
+            bench_reads_with(
+                BLOCK_SIZE,
+                4,
+                0,
+                1,
+                &mut buf,
+                |_, _| Err(BlockError::Device),
+                || 0
+            ),
+            Err(BlockError::Device)
+        );
+    }
+
+    #[test]
+    fn execute_next_with_uses_accessor_and_accounts_failures() {
+        let mut disk = RamDisk::<2>::new();
+        let mut buf = [0; BLOCK_SIZE];
+        let mut queue = RequestQueue::new();
+        queue
+            .submit(req(1, RequestOp::Read, 0))
+            .expect("queue accepts first read");
+        let done = queue
+            .execute_next_with(&mut buf, |op, lba, buf| match op {
+                RequestOp::Read => disk.read_block(lba, buf),
+                RequestOp::Write => disk.write_block(lba, buf),
+            })
+            .expect("one completion");
+        assert!(done.is_ok());
+        assert_eq!(done.id, 1);
+
+        queue
+            .submit(req(2, RequestOp::Write, 0))
+            .expect("queue accepts write");
+        let done = queue
+            .execute_next_with(&mut buf, |_, _, _| Err(BlockError::Device))
+            .expect("refused transfer is still a completion");
+        assert_eq!(done.result, Err(BlockError::Device));
+        let stats = queue.stats();
+        assert_eq!(stats.completed, 2);
+        assert_eq!(stats.failed, 1);
+    }
+
+    #[test]
+    fn block_proof_with_accessor_matches_device_counts() {
+        // S13 slice8: the live path runs this exact proof over its I/O queue,
+        // so the accessor form must produce the same ok/counts/depth as the
+        // BlockDevice form.
+        let mut disk = RamDisk::<PROOF_BLOCKS>::new();
+        let payload = [0xA7; BLOCK_SIZE];
+        let proof = run_block_proof_with(
+            disk.block_size(),
+            disk.block_count(),
+            &payload,
+            |op, lba, buf| match op {
+                RequestOp::Read => disk.read_block(lba, buf),
+                RequestOp::Write => disk.write_block(lba, buf),
+            },
+            || 0,
+        );
+        assert!(proof.ok, "accessor proof must pass: {proof:?}");
+        assert_eq!(proof.reads, 1 + MAX_REQUESTS as u64 + PROOF_BENCH_READS);
+        assert_eq!(proof.writes, 1);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        assert_eq!(disk.block(0), Some(&payload[..]));
+    }
+
+    #[test]
+    fn block_proof_with_fails_closed_on_transport_refusal() {
+        let payload = [0x5A; BLOCK_SIZE];
+        let proof = run_block_proof_with(
+            BLOCK_SIZE,
+            4,
+            &payload,
+            |_, _, _| Err(BlockError::Device),
+            || 0,
+        );
+        assert!(!proof.ok);
+        assert_eq!(proof.writes, 0);
+        assert_eq!(proof.reads, 0);
+        assert_eq!(proof.depth, MAX_REQUESTS as u64);
+        assert!(proof.latency.is_none());
     }
 
     #[test]
