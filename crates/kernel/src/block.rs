@@ -540,6 +540,10 @@ pub struct RandomReadBench {
     pub bytes: u64,
     /// Caller-clock units elapsed across the whole run.
     pub elapsed: u64,
+    /// Number of distinct LBAs touched by the burst. A burst that aliases every
+    /// read to one LBA reports `1`, so the random-I/O gate can require
+    /// `distinct == iterations` and prove the LBAs were actually scattered.
+    pub distinct: u64,
     /// Per-read latency reduction (never empty: a zero run refuses).
     pub latency: LatencyStats,
 }
@@ -564,7 +568,9 @@ impl RandomReadBench {
 /// aborts the run (harness integrity over partial data). Unlike
 /// [`bench_reads_with`], a zero-iteration run refuses with
 /// [`BlockError::EmptyRun`] because the random gate requires a latency
-/// population. `seed` feeds [`RandomLba`]; the LBAs are reproducible.
+/// population. `seed` feeds [`RandomLba`]; the LBAs are reproducible, and the
+/// returned [`RandomReadBench::distinct`] counts how many unique LBAs the burst
+/// actually touched (a single-LBA alias reports `1`).
 pub fn bench_random_reads_with<F, C>(
     block_size: usize,
     block_count: u64,
@@ -595,8 +601,26 @@ where
     let mut samples = LatencySamples::new();
     let run_start = clock();
     let mut i = 0u64;
+    let mut distinct = 0u64;
     while i < iterations {
         let lba = rng.next_below(block_count).ok_or(BlockError::OutOfRange)?;
+        // Count this LBA only if no earlier read used it. Replay the
+        // deterministic sequence from the seed so the check needs no
+        // allocation (this is a `no_std` kernel path); the replay is outside
+        // the per-read clock window so it cannot inflate a sample.
+        let mut replay = RandomLba::new(seed);
+        let mut duplicate = false;
+        let mut j = 0u64;
+        while j < i {
+            if replay.next_below(block_count) == Some(lba) {
+                duplicate = true;
+                break;
+            }
+            j += 1;
+        }
+        if !duplicate {
+            distinct += 1;
+        }
         let op_start = clock();
         read(lba, buf)?;
         let op_end = clock();
@@ -611,6 +635,7 @@ where
         iterations,
         bytes,
         elapsed,
+        distinct,
         latency,
     })
 }
@@ -1630,20 +1655,20 @@ mod tests {
     }
 
     #[test]
-    fn bench_random_reads_counts_bytes_and_latency() {
-        let disk: RamDisk<16> = RamDisk::new();
+    fn bench_random_reads_counts_bytes_latency_and_distinct_lbas() {
         let mut buf = [0u8; BLOCK_SIZE];
         let mut tick = 0u64;
-        let mut seen = [false; 16];
+        let mut seen = Vec::new();
         let result = bench_random_reads_with(
             BLOCK_SIZE,
-            16,
+            2048,
             16,
             RANDOM_LBA_SEED,
             &mut buf,
             |lba, out| {
-                seen[lba as usize] = true;
-                disk.read_block(lba, out)
+                assert_eq!(out.len(), BLOCK_SIZE);
+                seen.push(lba);
+                Ok(())
             },
             || {
                 tick += 7;
@@ -1656,10 +1681,39 @@ mod tests {
         assert_eq!(result.latency.count, 16);
         assert!(result.elapsed > 0);
         assert_eq!(result.iops_per_1e6_ticks(), 16 * 1_000_000 / result.elapsed);
-        assert!(
-            seen.iter().filter(|&&hit| hit).count() > 1,
-            "the bench must touch more than one LBA"
+        assert_eq!(
+            result.distinct, 16,
+            "the seeded burst over 2048 blocks must touch 16 distinct LBAs"
         );
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len() as u64,
+            result.distinct,
+            "reported distinct must match the actual unique LBA count"
+        );
+    }
+
+    #[test]
+    fn bench_random_reads_reports_distinct_one_when_lbas_alias() {
+        // A one-block device forces every read onto LBA 0: the burst still
+        // completes, but `distinct` must report the alias instead of claiming a
+        // scatter. This is the negative the random-I/O gate has to reject.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let clock = || 1u64;
+        let result = bench_random_reads_with(
+            BLOCK_SIZE,
+            1,
+            16,
+            RANDOM_LBA_SEED,
+            &mut buf,
+            |_, _| Ok(()),
+            clock,
+        )
+        .unwrap();
+        assert_eq!(result.iterations, 16);
+        assert_eq!(result.distinct, 1, "all reads alias to one LBA");
     }
 
     #[test]
@@ -1711,6 +1765,7 @@ mod tests {
             iterations: 16,
             bytes: 8192,
             elapsed: 0,
+            distinct: 16,
             latency: LatencyStats {
                 count: 16,
                 dropped: 0,

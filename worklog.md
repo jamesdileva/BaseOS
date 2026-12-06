@@ -9861,13 +9861,13 @@ Format per entry (per `implementation-guide.md` §31):
   replayed for comparison).
 - **Expected / Measured (2026-12-05, Win11):** kernel block 38/38 (+7) and
   boot-uefi host 86/86 (+1); gate control 287/287 (+8); `fmt --check` clean;
-  host kernel all-targets and UEFI clippy `-D warnings` clean. Live QEMU not
-  rerun this cycle; `NVME-RAND ok=1 n=16 ...` (and the still-pending
-  `BLOCK-LIVE-LAT ok=1 n=16 ...`) are the next `-device nvme` boot witnesses.
+  host kernel all-targets and UEFI clippy `-D warnings` clean. The live QEMU
+  capture was owed when this slice landed; it was completed in the next entry
+  (`S13 slice9/slice10 live capture`, below), which records
+  `BLOCK-LIVE-LAT ok=1 n=16 ...` and `NVME-RAND ok=1 n=16 ...`.
 - **Final:** random-read IOPS and per-read latency are now gated, fail-closed
   witnesses over the live NVMe queue, covering the roadmap Random I/O + IOPS
-  items (live-boot capture still owed, same class as the BLOCK-LIVE-LAT
-  residual).
+  items. Live-boot capture is no longer owed: see the following entry.
 
 ## S13 slice9/slice10 live capture: BLOCK-LIVE-LAT + NVME-RAND on `-device nvme` (2026-12-05)
 
@@ -9898,3 +9898,34 @@ Format per entry (per `implementation-guide.md` §31):
   shape-only and does not prove the LBAs were actually scattered; a `distinct`
   LBA count on `RandomReadBench` would harden the "Random I/O" claim — tracked
   separately, not blocking this capture.
+
+## S13 #105: distinct-LBA proof for the live random-read burst (2026-12-05)
+
+- **Decision:** harden the `NVME-RAND` witness from shape-only to a scatter
+  proof. `RandomReadBench` now reports `distinct` (unique LBAs touched), and
+  `NVME-RAND ok=1` requires `elapsed > 0`, a full latency population, and
+  `distinct == iterations`, so an all-alias burst prints `ok=0`. The live gate
+  pins `distinct=16` (REVIEW #1229 F3: all 16 reads at different LBAs, not
+  merely `distinct>0`).
+- **Why:** `ok` previously only checked `rate>0 && count==iterations`, which a
+  device that ignored the LBA field could satisfy. The roadmap "Random I/O"
+  claim needs evidence the burst was actually scattered.
+- **Also (REVIEW #1229 F2):** `NVME-RAND ok` no longer depends on rate
+  truncation; a slow host that drives the scaled IOPS to 0 keeps `ok=1` and is
+  labelled `slow=1`, mirroring `NVME-THRU`. A zero clock still fails closed.
+- **How:** `bench_random_reads_with` counts distinct LBAs by replaying the
+  seeded `RandomLba` sequence (O(n^2), no allocation) outside the per-read
+  clock window. Host tests pin `distinct==iterations` for a real scatter and
+  `distinct==1` when every read aliases to one LBA.
+- **Expected / Measured (2026-12-05, Win11):** kernel block 37/37 (`block::`
+  filtered; full lib green), boot-uefi host 87/87 (+1), gate control 290/290
+  (+3), `fmt --check` clean, kernel all-targets + UEFI clippy `-D warnings`
+  clean. Live `-device nvme` q35/OVMF/TCG boot: `UEFI BOOT PASS`, captured
+  `NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=5825880 rate=2 min=182556
+  med=259236 max=993527` (and `BLOCK-LIVE-LAT ok=1 n=16 min=174168
+  med=231984 max=596035`), no regression in the live chain.
+- **Alternatives:** pin only `distinct>1` (rejected: two LBAs would pass a
+  16-read burst); allocate a seen-set (rejected: kernel path is `no_std`).
+- **Final:** the roadmap Random I/O witness is now a scatter proof, measured on
+  the live queue; REVIEW #1229 F1 (worklog self-contradiction), F2 (slow=1), and
+  F3 (distinct==n) are addressed.

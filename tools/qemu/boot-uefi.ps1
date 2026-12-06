@@ -526,13 +526,15 @@ if ($serialText -and $serialText.Contains($marker)) {
   # S13 slice10 (roadmap Random I/O + IOPS): a deterministic pseudo-random LBA
   # read burst on the same live I/O queue, separate from the sequential
   # `NVME-THRU`/block benches. `n=16[ \t]bytes=8192` is the fixed work
-  # (`RANDOM_BENCH_READS * 512`); `ticks` and the per-read `min/med/max` are
-  # guest-`rdtsc`-dependent so only shape is pinned. `rate` is IOPS scaled by
-  # 1e6 (`iterations * 1e6 / ticks`) and must be non-zero, so a refused or
+  # (`RANDOM_BENCH_READS * 512`); `distinct=16` pins REVIEW #1229 F3 (every one
+  # of the 16 reads hit a different LBA, so the burst is a real scatter, not an
+  # alias). `ticks` and the per-read `min/med/max` are guest-`rdtsc`-dependent
+  # so only shape is pinned. `rate` is IOPS scaled by 1e6
+  # (`iterations * 1e6 / ticks`) and must be non-zero, so a refused or
   # zero-tick run fails closed. Literal space after `ok=1` stops `ok=10`,
   # `[ \t]` keeps a newline-split pair from passing, and `(\s|$)` terminates
   # the line.
-  $nvmeRandPat = "NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
+  $nvmeRandPat = "NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]distinct=16[ \t]ticks=\d+[ \t]rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
   # S13 slice7 (board #100): after the probe disables the controller it must
   # return every DMA frame (ASQ/ACQ/Identify/Namespace/I/O SQ/I/O CQ/data) to
   # the threaded allocator. `ok=1` folds "every free accepted" AND the exact

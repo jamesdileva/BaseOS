@@ -5785,23 +5785,33 @@ fn write_live_nvme_line<E>(
             }
             // S13 slice10: a deterministic pseudo-random LBA read burst over
             // the same live queue, distinct from the sequential block/THRU
-            // benches. `ok=1` requires both a defined IOPS rate and a reduced
-            // population whose count matches the fixed work, so a refused or
-            // zero-tick run fails closed instead of claiming random I/O.
+            // benches. `ok=1` requires a defined clock, a full latency
+            // population, and every read at a distinct LBA, so an aliased
+            // burst fails closed instead of claiming random I/O. `ok` is
+            // deliberately independent of `rate` truncation: a slow host can
+            // drive the scaled IOPS to 0 without invalidating the measured
+            // burst, which is labelled with `slow=1` (mirrors `NVME-THRU`).
             write_str(emit, "\nNVME-RAND ok=")?;
             match nvme.random {
                 Some(rand) => {
                     let rate = rand.iops_per_1e6_ticks();
-                    let ok = rate > 0 && rand.latency.count as u64 == rand.iterations;
+                    let ok = rand.elapsed > 0
+                        && rand.latency.count as u64 == rand.iterations
+                        && rand.distinct == rand.iterations;
                     write_u64_dec(emit, u64::from(ok))?;
                     write_str(emit, " n=")?;
                     write_u64_dec(emit, rand.iterations)?;
                     write_str(emit, " bytes=")?;
                     write_u64_dec(emit, rand.bytes)?;
+                    write_str(emit, " distinct=")?;
+                    write_u64_dec(emit, rand.distinct)?;
                     write_str(emit, " ticks=")?;
                     write_u64_dec(emit, rand.elapsed)?;
                     write_str(emit, " rate=")?;
                     write_u64_dec(emit, rate)?;
+                    if rand.bytes > 0 && rand.elapsed > 0 && rate == 0 {
+                        write_str(emit, " slow=1")?;
+                    }
                     write_str(emit, " min=")?;
                     write_u64_dec(emit, rand.latency.min)?;
                     write_str(emit, " med=")?;
@@ -5811,7 +5821,10 @@ fn write_live_nvme_line<E>(
                 }
                 None => {
                     write_u64_dec(emit, 0)?;
-                    write_str(emit, " n=0 bytes=0 ticks=0 rate=0 min=0 med=0 max=0")?;
+                    write_str(
+                        emit,
+                        " n=0 bytes=0 distinct=0 ticks=0 rate=0 min=0 med=0 max=0",
+                    )?;
                 }
             }
             write_str(emit, "\n")
@@ -10194,6 +10207,7 @@ mod tests {
                 iterations: 16,
                 bytes: 8192,
                 elapsed: 12_345,
+                distinct: 16,
                 latency: LatencyStats {
                     count: 16,
                     dropped: 0,
@@ -10220,7 +10234,7 @@ mod tests {
              NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n\
              BLOCK-LIVE ok=1 rd=25 wr=1 q=8\n\
              BLOCK-LIVE-LAT ok=1 n=16 min=100 med=140 max=220\n\
-             NVME-RAND ok=1 n=16 bytes=8192 ticks=12345 rate=1296 min=90 med=130 max=250\n"
+             NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=12345 rate=1296 min=90 med=130 max=250\n"
         );
     }
 
@@ -10294,7 +10308,9 @@ mod tests {
         );
         // S13 slice10: no random burst witness (refused) must also fail closed.
         assert!(
-            zero.contains("NVME-RAND ok=0 n=0 bytes=0 ticks=0 rate=0 min=0 med=0 max=0\n"),
+            zero.contains(
+                "NVME-RAND ok=0 n=0 bytes=0 distinct=0 ticks=0 rate=0 min=0 med=0 max=0\n"
+            ),
             "missing random bench must fail closed: {zero}"
         );
         // bytes=1, elapsed huge -> rate truncates to 0, so ok=0 and slow=1.
@@ -10306,6 +10322,128 @@ mod tests {
         assert!(
             slow.contains("NVME-THRU ok=0 n=1 bytes=1 ticks=10000 rate=0 slow=1\n"),
             "measured slow run must be labelled: {slow}"
+        );
+    }
+
+    #[test]
+    fn live_nvme_rand_line_requires_distinct_lbas_and_labels_slow() {
+        // S13 #105 / REVIEW #1229 F2+F3: the random burst `ok` is a shape and
+        // scatter proof, not a speed proof. Every read at a distinct LBA is
+        // required; a rate that truncates to 0 on a slow host is labelled
+        // `slow=1` but does not invalidate the burst. A zero clock still fails.
+        let render = |random: Option<RandomReadBench>| {
+            let nvme = LiveNvme {
+                function: NvmeFunction {
+                    bdf: baseos_kernel::nvme::Bdf::new(0, 4, 0),
+                    bar0: 0xFE00_0000,
+                },
+                host_bridge_vendor: 0x8086,
+                identify: IdentifyController {
+                    vid: 0x1B36,
+                    ssvid: 0x1AF4,
+                    serial: [0u8; 20],
+                    model: [0u8; 40],
+                    mqes: 63,
+                    mdts: 5,
+                },
+                namespace: IdentifyNamespace {
+                    nsze: 2048,
+                    ncap: 2048,
+                    nlbaf: 0,
+                },
+                io: IoReadWitness {
+                    qid: 1,
+                    slba: 0,
+                    nlb: 1,
+                },
+                io_write: IoWriteWitness {
+                    qid: 1,
+                    slba: 1,
+                    nlb: 1,
+                },
+                thru: IoBench {
+                    iterations: 32,
+                    bytes: 16_384,
+                    elapsed: 12_345,
+                },
+                block: BlockProof {
+                    ok: true,
+                    reads: 25,
+                    writes: 1,
+                    depth: 8,
+                    latency: None,
+                    bench: None,
+                },
+                random,
+            };
+            let mut out = Vec::new();
+            write_live_nvme_line::<core::convert::Infallible>(Ok(nvme), &mut |b| {
+                out.push(b);
+                Ok(())
+            })
+            .unwrap();
+            std::string::String::from_utf8(out).unwrap()
+        };
+        let lat = LatencyStats {
+            count: 16,
+            dropped: 0,
+            min: 1,
+            median: 2,
+            p99: 3,
+            max: 4,
+            p99_valid: false,
+        };
+        let distinct = render(Some(RandomReadBench {
+            iterations: 16,
+            bytes: 8192,
+            elapsed: 1000,
+            distinct: 16,
+            latency: lat,
+        }));
+        assert!(
+            distinct.contains(
+                "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=1000 rate=16000 min=1 med=2 max=4\n"
+            ),
+            "all-distinct burst must pass: {distinct}"
+        );
+        let aliased = render(Some(RandomReadBench {
+            iterations: 16,
+            bytes: 8192,
+            elapsed: 1000,
+            distinct: 1,
+            latency: lat,
+        }));
+        assert!(
+            aliased.contains(
+                "NVME-RAND ok=0 n=16 bytes=8192 distinct=1 ticks=1000 rate=16000 min=1 med=2 max=4\n"
+            ),
+            "aliased burst must fail closed: {aliased}"
+        );
+        let slow = render(Some(RandomReadBench {
+            iterations: 16,
+            bytes: 8192,
+            elapsed: 20_000_000,
+            distinct: 16,
+            latency: lat,
+        }));
+        assert!(
+            slow.contains(
+                "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=20000000 rate=0 slow=1 min=1 med=2 max=4\n"
+            ),
+            "slow host keeps ok=1 and is labelled: {slow}"
+        );
+        let zero = render(Some(RandomReadBench {
+            iterations: 16,
+            bytes: 8192,
+            elapsed: 0,
+            distinct: 16,
+            latency: lat,
+        }));
+        assert!(
+            zero.contains(
+                "NVME-RAND ok=0 n=16 bytes=8192 distinct=16 ticks=0 rate=0 min=1 med=2 max=4\n"
+            ),
+            "zero clock must fail closed: {zero}"
         );
     }
 
