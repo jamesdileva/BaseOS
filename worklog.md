@@ -9813,3 +9813,57 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** the live NVMe per-read latency is now a gated, fail-closed
   witness, closing the "Latency" half of S13 verification for the live queue.
   Random I/O + IOPS remains the next S13 slice.
+
+## S13 slice10: live random-read IOPS + latency over the NVMe I/O queue (2026-12-05)
+
+- **Decision:** add a deterministic pseudo-random LBA read burst on the live
+  NVMe I/O queue as a distinct `NVME-RAND ok=<0|1> n=<n> bytes=<n> ticks=<n>
+  rate=<n> min=<t> med=<t> max=<t>` witness, separate from the sequential
+  `NVME-THRU` and block-proof benches. `rate` is IOPS scaled by 1e6
+  (`iterations * 1e6 / ticks`) so a sub-one IOPS/1000-tick result stays visible,
+  mirroring the existing rate-scaling rationale.
+- **Why:** S13's roadmap verification list calls out Random I/O and IOPS
+  explicitly. The device path so far only proved sequential reads/writes plus
+  the block proof's sequential bench; nothing exercised scattered LBAs or
+  reported an IOPS figure, so a regression in the random path had no line or
+  gate.
+- **What landed:**
+  - `block.rs` grows a host-testable `RandomLba` xorshift64* generator (fixed
+    `RANDOM_LBA_SEED`, zero seed remapped so it cannot stick at zero,
+    `next_below(bound)` in `[0, bound)`), a `RandomReadBench`
+    (`iterations`/`bytes`/`elapsed`/`latency`, `iops_per_1e6_ticks`), and
+    `bench_random_reads_with`, which times each read via `LatencySamples` and
+    aborts on the first device error. A zero-iteration run refuses with the new
+    `BlockError::EmptyRun` instead of fabricating an empty latency population.
+  - `live_nvme_enable` runs the random burst after the block proof and before
+    `disable_controller`, using cids from 128 so they cannot collide with the
+    block proof's 64.. range; each read encodes `read_sqe` and copies the
+    identity-mapped data frame back. A submit error keeps the first controller
+    root cause (`LiveNvmeError::Nvme`); an empty/unmeasurable run maps to the
+    new `LiveNvmeError::IoRand` token `io-rand`.
+  - `write_live_nvme_line` appends `NVME-RAND`; `ok=1` requires a non-zero IOPS
+    rate AND a reduced population whose count equals the fixed work, so a
+    refused / zero-tick run prints the fail-closed zero shape.
+  - Host tests: generator determinism/bounds/zero-seed/different-seed, bench
+    counts + latency + non-sequential LBAs, empty/bad-geometry refusals,
+    abort-on-first-error, zero-tick rate, the line success shape, the
+    `random: None` fail-closed shape, and a source-lock pin that the live
+    random bench runs after the block proof and before disable (read_sqe +
+    frame copy-back).
+  - Gates: `boot-uefi.ps1` adds `nvmeRandPat`
+    (`NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)`)
+    to the derived gate list and summary; the gate control adds the pattern lock
+    plus 8 accept/reject cases.
+- **Alternatives:** fold random reads into `NVME-THRU` (rejected: mixes
+  sequential throughput with scattered IOPS in one pinned line); generate LBAs
+  from `rdtsc` (rejected: non-reproducible, so the same boot could not be
+  replayed for comparison).
+- **Expected / Measured (2026-12-05, Win11):** kernel block 38/38 (+7) and
+  boot-uefi host 86/86 (+1); gate control 287/287 (+8); `fmt --check` clean;
+  host kernel all-targets and UEFI clippy `-D warnings` clean. Live QEMU not
+  rerun this cycle; `NVME-RAND ok=1 n=16 ...` (and the still-pending
+  `BLOCK-LIVE-LAT ok=1 n=16 ...`) are the next `-device nvme` boot witnesses.
+- **Final:** random-read IOPS and per-read latency are now gated, fail-closed
+  witnesses over the live NVMe queue, covering the roadmap Random I/O + IOPS
+  items (live-boot capture still owed, same class as the BLOCK-LIVE-LAT
+  residual).

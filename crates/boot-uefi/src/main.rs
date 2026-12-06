@@ -38,12 +38,13 @@ use baseos_boot_info::{
     rsdp_from_config_tables, write_boot_summary, write_str, write_u64_dec, write_u64_hex, BootInfo,
     CONFIG_TABLE_ENTRY_SIZE,
 };
-use baseos_kernel::block::BlockProof;
 #[cfg(not(test))]
 use baseos_kernel::block::{
-    run_block_proof, run_block_proof_with, write_block_lat_line, write_block_line,
-    write_block_thru_line, BlockError, RamDisk, RequestOp, BLOCK_SIZE, PROOF_BLOCKS,
+    bench_random_reads_with, run_block_proof, run_block_proof_with, write_block_lat_line,
+    write_block_line, write_block_thru_line, BlockError, RamDisk, RequestOp, BLOCK_SIZE,
+    PROOF_BLOCKS, RANDOM_BENCH_READS, RANDOM_LBA_SEED,
 };
+use baseos_kernel::block::{BlockProof, RandomReadBench};
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
     read_efer, write_cr3, IrqGuard,
@@ -5570,6 +5571,10 @@ struct LiveNvme {
     /// I/O queue instead of the RAM disk. Same shape/counts as `BLOCK`, but
     /// every transfer is a real NVMe command on the created queue.
     block: BlockProof,
+    /// S13 slice10: deterministic pseudo-random LBA read burst, separate from
+    /// the sequential `NVME-THRU` and block-proof benches. `None` when the
+    /// burst refused, so the `NVME-RAND` line fails closed.
+    random: Option<RandomReadBench>,
 }
 
 /// Evidence that the live I/O queue performed a real Read of LBA 0.
@@ -5631,6 +5636,10 @@ enum LiveNvmeError {
     /// [`LiveNvmeError::Nvme`] instead, preserving the controller root cause.
     /// Fails closed so a green `NVME-HW` cannot hide a broken live block path.
     IoBlock,
+    /// S13 slice10: the random-LBA read burst could not produce a measured
+    /// population (zero iterations / empty geometry). A refused submit maps to
+    /// [`LiveNvmeError::Nvme`] to preserve the controller root cause.
+    IoRand,
     /// No NVMe function was found *although* the ECAM window enumerated config
     /// space (`probe` is the host-bridge vendor read through that window). This
     /// distinguishes an absent controller from an unreadable window.
@@ -5653,6 +5662,7 @@ impl LiveNvmeError {
             Self::IoWrite => "io-write",
             Self::FrameRelease => "frame-release",
             Self::IoBlock => "io-block",
+            Self::IoRand => "io-rand",
             Self::NoController { .. } => "no-controller",
             Self::Nvme(e) => match e {
                 NvmeError::NoController => "no-controller",
@@ -5771,6 +5781,37 @@ fn write_live_nvme_line<E>(
                 None => {
                     write_u64_dec(emit, 0)?;
                     write_str(emit, " n=0 min=0 med=0 max=0")?;
+                }
+            }
+            // S13 slice10: a deterministic pseudo-random LBA read burst over
+            // the same live queue, distinct from the sequential block/THRU
+            // benches. `ok=1` requires both a defined IOPS rate and a reduced
+            // population whose count matches the fixed work, so a refused or
+            // zero-tick run fails closed instead of claiming random I/O.
+            write_str(emit, "\nNVME-RAND ok=")?;
+            match nvme.random {
+                Some(rand) => {
+                    let rate = rand.iops_per_1e6_ticks();
+                    let ok = rate > 0 && rand.latency.count as u64 == rand.iterations;
+                    write_u64_dec(emit, u64::from(ok))?;
+                    write_str(emit, " n=")?;
+                    write_u64_dec(emit, rand.iterations)?;
+                    write_str(emit, " bytes=")?;
+                    write_u64_dec(emit, rand.bytes)?;
+                    write_str(emit, " ticks=")?;
+                    write_u64_dec(emit, rand.elapsed)?;
+                    write_str(emit, " rate=")?;
+                    write_u64_dec(emit, rate)?;
+                    write_str(emit, " min=")?;
+                    write_u64_dec(emit, rand.latency.min)?;
+                    write_str(emit, " med=")?;
+                    write_u64_dec(emit, rand.latency.median)?;
+                    write_str(emit, " max=")?;
+                    write_u64_dec(emit, rand.latency.max)?;
+                }
+                None => {
+                    write_u64_dec(emit, 0)?;
+                    write_str(emit, " n=0 bytes=0 ticks=0 rate=0 min=0 med=0 max=0")?;
                 }
             }
             write_str(emit, "\n")
@@ -6161,6 +6202,9 @@ unsafe fn live_nvme_enable(
         latency: None,
         bench: None,
     };
+    // S13 slice10: random-read burst witness. Stays `None` on any refusal so
+    // the `NVME-RAND` line fails closed rather than printing a stale shape.
+    let mut random_bench: Option<RandomReadBench> = None;
     // Namespace geometry is only needed for the live block proof. `nsze` is the
     // addressable block count; a failed Identify leaves it 0 and skips the I/O
     // path entirely (the error is propagated after teardown below).
@@ -6297,6 +6341,47 @@ unsafe fn live_nvme_enable(
                 return Err(LiveNvmeError::IoBlock);
             }
             block_proof = proof;
+
+            // S13 slice10: a deterministic pseudo-random LBA burst on the same
+            // live queue, kept separate from the sequential block proof above.
+            // Each read is a real command whose DMA is copied back through the
+            // identity-mapped data frame; cids start at 128 so they cannot
+            // collide with the block proof's 64.. range. The first submit error
+            // is preserved as the controller root cause.
+            let mut rand_err: Option<NvmeError> = None;
+            let mut rand_cid: u16 = 128;
+            let random = bench_random_reads_with(
+                BLOCK_SIZE,
+                live_block_count,
+                RANDOM_BENCH_READS,
+                RANDOM_LBA_SEED,
+                &mut [0u8; BLOCK_SIZE],
+                |lba, buf| {
+                    let cid = rand_cid;
+                    rand_cid = rand_cid.wrapping_add(1);
+                    let sqe = read_sqe(cid, NamespaceId::FIRST, lba, 0, io_data_phys);
+                    match io.submit(&mut mmio, &sqe, cid, NVME_IO_POLLS) {
+                        Ok(_) => {
+                            let n = buf.len().min(io_data.len());
+                            buf[..n].copy_from_slice(&io_data[..n]);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            if rand_err.is_none() {
+                                rand_err = Some(err);
+                            }
+                            Err(BlockError::Device)
+                        }
+                    }
+                },
+                // SAFETY: post-EBS single-threaded boot path; same fenced clock
+                // as the block proof above.
+                || unsafe { read_tsc_fenced() },
+            );
+            if let Some(err) = rand_err {
+                return Err(LiveNvmeError::Nvme(err));
+            }
+            random_bench = Some(random.map_err(|_| LiveNvmeError::IoRand)?);
             Ok(())
         })
     } else {
@@ -6324,6 +6409,7 @@ unsafe fn live_nvme_enable(
         io_write: io_write_witness,
         thru: io_bench,
         block: block_proof,
+        random: random_bench,
     })
 }
 
@@ -10104,6 +10190,20 @@ mod tests {
                 }),
                 bench: None,
             },
+            random: Some(RandomReadBench {
+                iterations: 16,
+                bytes: 8192,
+                elapsed: 12_345,
+                latency: LatencyStats {
+                    count: 16,
+                    dropped: 0,
+                    min: 90,
+                    median: 130,
+                    p99: 210,
+                    max: 250,
+                    p99_valid: false,
+                },
+            }),
         });
         let mut out = Vec::new();
         write_live_nvme_line::<core::convert::Infallible>(result, &mut |b| {
@@ -10119,7 +10219,8 @@ mod tests {
              NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!\n\
              NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n\
              BLOCK-LIVE ok=1 rd=25 wr=1 q=8\n\
-             BLOCK-LIVE-LAT ok=1 n=16 min=100 med=140 max=220\n"
+             BLOCK-LIVE-LAT ok=1 n=16 min=100 med=140 max=220\n\
+             NVME-RAND ok=1 n=16 bytes=8192 ticks=12345 rate=1296 min=90 med=130 max=250\n"
         );
     }
 
@@ -10165,6 +10266,7 @@ mod tests {
                 latency: None,
                 bench: None,
             },
+            random: None,
         };
         let render = |thru: IoBench| {
             let mut out = Vec::new();
@@ -10189,6 +10291,11 @@ mod tests {
         assert!(
             zero.contains("BLOCK-LIVE-LAT ok=0 n=0 min=0 med=0 max=0\n"),
             "missing latency population must fail closed: {zero}"
+        );
+        // S13 slice10: no random burst witness (refused) must also fail closed.
+        assert!(
+            zero.contains("NVME-RAND ok=0 n=0 bytes=0 ticks=0 rate=0 min=0 med=0 max=0\n"),
+            "missing random bench must fail closed: {zero}"
         );
         // bytes=1, elapsed huge -> rate truncates to 0, so ok=0 and slow=1.
         let slow = render(IoBench {
@@ -10479,6 +10586,67 @@ mod tests {
         assert!(
             write < copy_in && copy_in < submit && submit < copy_out,
             "Write copy-in must precede submit, and Read copy-out must follow a successful submit"
+        );
+    }
+
+    #[test]
+    fn live_nvme_enable_runs_random_read_bench_over_io_queue() {
+        // S13 slice10: the cfg(not(test)) live path cannot execute in host
+        // tests, so a dropped random-read call would leave every host and gate
+        // test green. Pin the wiring source-side: the random bench runs after
+        // the block proof and before the controller is disabled, encodes
+        // read_sqe against the identity data frame, copies the frame back, and
+        // the witness carries the result.
+        // NOTE: needles via concat so this test's own source cannot self-match.
+        const SRC: &str = include_str!("main.rs");
+        let proof = SRC
+            .find(concat!("run_block_", "proof_with("))
+            .expect("the live path must run the block proof");
+        let assign = SRC
+            .find(concat!("block_", "proof = proof;"))
+            .expect("the live path must store the block proof");
+        let random = SRC
+            .find(concat!("bench_random_", "reads_with("))
+            .expect("the live path must run the random-LBA bench over the live queue");
+        let random_assign = SRC
+            .find(concat!("random_bench", " = Some("))
+            .expect("the live path must store the random bench into the witness");
+        let disable = SRC
+            .find(concat!("disable_", "controller(&mut mmio"))
+            .expect("the live path must disable the controller");
+        let witness = SRC
+            .find(concat!("random: ", "random_bench,"))
+            .expect("the live witness must carry the random bench");
+        assert!(
+            proof < assign && assign < random && random < random_assign,
+            "the random bench must run after the block proof and be assigned before disable"
+        );
+        assert!(
+            random_assign < disable && disable < witness,
+            "the random bench must be assigned before disable and be witnessed"
+        );
+
+        // Scope the accessor checks to the random call so the block-proof
+        // needles cannot satisfy them.
+        let accessor = &SRC[random..];
+        let read = accessor
+            .find(concat!(
+                "read_sqe(cid, NamespaceId::FIRST, lba, 0, ",
+                "io_data_phys)"
+            ))
+            .expect("the random accessor must encode read_sqe against the data frame");
+        let submit = accessor
+            .find(concat!(
+                "io.submit(&mut mmio, &sqe, cid, ",
+                "NVME_IO_POLLS)"
+            ))
+            .expect("the random accessor must submit the encoded command");
+        let copy_out = accessor
+            .find(concat!("buf[..n].copy_from_slice(", "&io_data[..n])"))
+            .expect("the random Read must copy the data frame back into the buffer");
+        assert!(
+            read < submit && submit < copy_out,
+            "the random Read must submit then copy the data frame back"
         );
     }
 

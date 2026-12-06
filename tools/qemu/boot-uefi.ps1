@@ -523,6 +523,16 @@ if ($serialText -and $serialText.Contains($marker)) {
   # the tick count; a >~2.5x slower host can flip a valid run to ok=0 (slow
   # host, not an I/O fault), which the guest labels with `slow=1`.
   $nvmeThruPat = "NVME-THRU ok=1 n=32[ \t]bytes=16384[ \t]ticks=\d+[ \t]rate=[1-9]\d*(\s|$)"
+  # S13 slice10 (roadmap Random I/O + IOPS): a deterministic pseudo-random LBA
+  # read burst on the same live I/O queue, separate from the sequential
+  # `NVME-THRU`/block benches. `n=16[ \t]bytes=8192` is the fixed work
+  # (`RANDOM_BENCH_READS * 512`); `ticks` and the per-read `min/med/max` are
+  # guest-`rdtsc`-dependent so only shape is pinned. `rate` is IOPS scaled by
+  # 1e6 (`iterations * 1e6 / ticks`) and must be non-zero, so a refused or
+  # zero-tick run fails closed. Literal space after `ok=1` stops `ok=10`,
+  # `[ \t]` keeps a newline-split pair from passing, and `(\s|$)` terminates
+  # the line.
+  $nvmeRandPat = "NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
   # S13 slice7 (board #100): after the probe disables the controller it must
   # return every DMA frame (ASQ/ACQ/Identify/Namespace/I/O SQ/I/O CQ/data) to
   # the threaded allocator. `ok=1` folds "every free accepted" AND the exact
@@ -680,7 +690,8 @@ if ($serialText -and $serialText.Contains($marker)) {
      $hasNvmeHw = [regex]::IsMatch($serialText, $nvmeHwPat)
       $hasNvmeIo = [regex]::IsMatch($serialText, $nvmeIoPat)
       $hasNvmeWrite = [regex]::IsMatch($serialText, $nvmeWritePat)
-      $hasNvmeThru = [regex]::IsMatch($serialText, $nvmeThruPat)
+       $hasNvmeThru = [regex]::IsMatch($serialText, $nvmeThruPat)
+       $hasNvmeRand = [regex]::IsMatch($serialText, $nvmeRandPat)
       $hasNvmeFree = [regex]::IsMatch($serialText, $nvmeFreePat)
       $hasBlockLive = [regex]::IsMatch($serialText, $blockLivePat)
       $hasBlockLiveLat = [regex]::IsMatch($serialText, $blockLiveLatPat)
@@ -732,6 +743,7 @@ if ($serialText -and $serialText.Contains($marker)) {
     @("RSDP", $hasRsdp), @("MCFG", $hasMcfg), @("NVME-HW", $hasNvmeHw),
     @("NVME-IO", $hasNvmeIo),
     @("NVME-WRITE", $hasNvmeWrite), @("NVME-THRU", $hasNvmeThru),
+    @("NVME-RAND", $hasNvmeRand),
     @("NVME-FREE", $hasNvmeFree), @("BLOCK-LIVE", $hasBlockLive),
     @("BLOCK-LIVE-LAT", $hasBlockLiveLat),
     @("TR", $hasTr),
@@ -750,7 +762,7 @@ if ($serialText -and $serialText.Contains($marker)) {
    $missingGates = @($gateChecks | Where-Object { -not $_[1] } | ForEach-Object { $_[0] })
    if ($missingGates.Count -eq 0) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-RAND ok=1 n=16 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -820,6 +832,7 @@ if ($serialText -and $serialText.Contains($marker)) {
        "NVME-IO ok=1 qid=1 lba=0 magic-shape present=$hasNvmeIo, " +
        "NVME-WRITE ok=1 lba=1 magic-shape present=$hasNvmeWrite, " +
        "NVME-THRU ok=1 n=32 bytes=16384-shape present=$hasNvmeThru, " +
+       "NVME-RAND ok=1 n=16 bytes=8192-shape present=$hasNvmeRand, " +
        "NVME-FREE ok=1 before/after/frames-shape present=$hasNvmeFree, " +
        "BLOCK-LIVE ok=1 rd=25 wr=1 q=8-shape present=$hasBlockLive, " +
        "BLOCK-LIVE-LAT ok=1 n=16-shape present=$hasBlockLiveLat, " +

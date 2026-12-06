@@ -62,6 +62,9 @@ pub enum BlockError {
     /// queue submit/timeout). The proof treats it as a device failure and
     /// fails closed; the transport keeps the precise error.
     Device,
+    /// A benchmark run asked for zero operations, so it produced no latency
+    /// population to reduce. Reported instead of fabricating an empty result.
+    EmptyRun,
 }
 
 /// Read or write request kind.
@@ -475,6 +478,140 @@ where
         elapsed,
         bytes_per_tick: bytes.checked_div(elapsed),
         latency: samples.reduce(),
+    })
+}
+
+/// Deterministic seed for the random-read LBA generator (S13 slice10). Fixed so
+/// the same boot always issues the same LBA sequence, keeping the run
+/// reproducible; zero is remapped by [`RandomLba::new`] because xorshift is
+/// stuck at zero.
+pub const RANDOM_LBA_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Reads in the live random-read burst (S13 slice10). Deliberately separate
+/// from the sequential [`PROOF_BENCH_READS`] so the two measurements do not
+/// share a code path or a gate.
+pub const RANDOM_BENCH_READS: u64 = 16;
+
+/// Deterministic pseudo-random LBA generator for the random-read bench.
+///
+/// xorshift64* with a fixed seed: reproducible across boots and host-testable
+/// without a device. `next_below(bound)` is uniform enough for a harness
+/// measurement (it is not a cryptographic RNG) and always returns a value in
+/// `[0, bound)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomLba {
+    state: u64,
+}
+
+impl RandomLba {
+    /// Seed the generator. A zero seed is remapped to [`RANDOM_LBA_SEED`]
+    /// because xorshift64 stays zero forever from a zero state.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { RANDOM_LBA_SEED } else { seed },
+        }
+    }
+
+    /// Next value in `[0, bound)`, or `None` for a zero bound (no valid LBA).
+    pub fn next_below(&mut self, bound: u64) -> Option<u64> {
+        if bound == 0 {
+            return None;
+        }
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        Some(x.wrapping_mul(0x2545_F491_4F6C_DD1D) % bound)
+    }
+}
+
+/// Result of a random-read burst (S13 slice10).
+///
+/// Mirrors [`BenchResult`] but always carries a reduced latency population
+/// (the random gate requires both an IOPS rate and per-read timing), so a
+/// zero-operation run refuses instead of yielding `latency: None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomReadBench {
+    /// Reads attempted and completed.
+    pub iterations: u64,
+    /// Bytes transferred (`iterations * block_size`).
+    pub bytes: u64,
+    /// Caller-clock units elapsed across the whole run.
+    pub elapsed: u64,
+    /// Per-read latency reduction (never empty: a zero run refuses).
+    pub latency: LatencyStats,
+}
+
+impl RandomReadBench {
+    /// Operations scaled by `1_000_000` (`iterations * 1e6 / elapsed`), or `0`
+    /// when `elapsed == 0` (undefined). The `1e6` scale keeps a sub-one IOPS
+    /// result visible rather than truncating to zero, matching the rationale
+    /// of [`BenchResult::rate_per_1000_ticks`].
+    #[must_use]
+    pub fn iops_per_1e6_ticks(&self) -> u64 {
+        (u128::from(self.iterations) * 1_000_000)
+            .checked_div(u128::from(self.elapsed))
+            .unwrap_or(0) as u64
+    }
+}
+
+/// Read `iterations` blocks at deterministic pseudo-random LBAs in
+/// `[0, block_count)`, measuring per-read latency plus total elapsed.
+///
+/// `buf` must be exactly one block (`block_size` bytes). The first device error
+/// aborts the run (harness integrity over partial data). Unlike
+/// [`bench_reads_with`], a zero-iteration run refuses with
+/// [`BlockError::EmptyRun`] because the random gate requires a latency
+/// population. `seed` feeds [`RandomLba`]; the LBAs are reproducible.
+pub fn bench_random_reads_with<F, C>(
+    block_size: usize,
+    block_count: u64,
+    iterations: u64,
+    seed: u64,
+    buf: &mut [u8],
+    mut read: F,
+    mut clock: C,
+) -> Result<RandomReadBench, BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+    C: FnMut() -> u64,
+{
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf.len() != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    if iterations == 0 {
+        return Err(BlockError::EmptyRun);
+    }
+
+    let mut rng = RandomLba::new(seed);
+    let mut samples = LatencySamples::new();
+    let run_start = clock();
+    let mut i = 0u64;
+    while i < iterations {
+        let lba = rng.next_below(block_count).ok_or(BlockError::OutOfRange)?;
+        let op_start = clock();
+        read(lba, buf)?;
+        let op_end = clock();
+        samples.record(op_end.saturating_sub(op_start));
+        i += 1;
+    }
+    let elapsed = clock().saturating_sub(run_start);
+    let bytes = iterations.saturating_mul(block_size as u64);
+    let latency = samples.reduce().ok_or(BlockError::EmptyRun)?;
+
+    Ok(RandomReadBench {
+        iterations,
+        bytes,
+        elapsed,
+        latency,
     })
 }
 
@@ -1449,5 +1586,141 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "BLOCK-THRU ok=0 n=0 bytes=0 ticks=0 rate=0\n"
         );
+    }
+
+    #[test]
+    fn random_lba_is_deterministic_and_bounded() {
+        let mut a = RandomLba::new(RANDOM_LBA_SEED);
+        let mut b = RandomLba::new(RANDOM_LBA_SEED);
+        let mut distinct = [false; 8];
+        for _ in 0..64 {
+            let x = a.next_below(8).unwrap();
+            let y = b.next_below(8).unwrap();
+            assert_eq!(x, y, "same seed must replay the same LBA sequence");
+            assert!(x < 8, "LBA must stay inside [0, bound)");
+            distinct[x as usize] = true;
+        }
+        assert!(
+            distinct.iter().filter(|&&hit| hit).count() > 1,
+            "the generator must not degenerate to a fixed LBA"
+        );
+    }
+
+    #[test]
+    fn random_lba_zero_bound_and_zero_seed_fail_closed() {
+        let mut rng = RandomLba::new(RANDOM_LBA_SEED);
+        assert_eq!(rng.next_below(0), None);
+        // A zero seed is remapped so xorshift cannot stay stuck at zero.
+        let mut zero = RandomLba::new(0);
+        let mut nonzero = RandomLba::new(RANDOM_LBA_SEED);
+        assert_eq!(zero.next_below(u64::MAX), nonzero.next_below(u64::MAX));
+    }
+
+    #[test]
+    fn random_lba_different_seeds_diverge() {
+        let mut a = RandomLba::new(0x1234_5678_9ABC_DEF0);
+        let mut b = RandomLba::new(0x0FED_CBA9_8765_4321);
+        let mut diverged = false;
+        for _ in 0..16 {
+            if a.next_below(1024) != b.next_below(1024) {
+                diverged = true;
+            }
+        }
+        assert!(diverged, "different seeds must produce different LBAs");
+    }
+
+    #[test]
+    fn bench_random_reads_counts_bytes_and_latency() {
+        let disk: RamDisk<16> = RamDisk::new();
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut tick = 0u64;
+        let mut seen = [false; 16];
+        let result = bench_random_reads_with(
+            BLOCK_SIZE,
+            16,
+            16,
+            RANDOM_LBA_SEED,
+            &mut buf,
+            |lba, out| {
+                seen[lba as usize] = true;
+                disk.read_block(lba, out)
+            },
+            || {
+                tick += 7;
+                tick
+            },
+        )
+        .unwrap();
+        assert_eq!(result.iterations, 16);
+        assert_eq!(result.bytes, 16 * BLOCK_SIZE as u64);
+        assert_eq!(result.latency.count, 16);
+        assert!(result.elapsed > 0);
+        assert_eq!(result.iops_per_1e6_ticks(), 16 * 1_000_000 / result.elapsed);
+        assert!(
+            seen.iter().filter(|&&hit| hit).count() > 1,
+            "the bench must touch more than one LBA"
+        );
+    }
+
+    #[test]
+    fn bench_random_reads_refuses_empty_and_bad_geometry() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let clock = || 0u64;
+        assert_eq!(
+            bench_random_reads_with(BLOCK_SIZE, 0, 16, 1, &mut buf, |_, _| Ok(()), clock),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            bench_random_reads_with(0, 16, 16, 1, &mut buf, |_, _| Ok(()), clock),
+            Err(BlockError::InvalidGeometry)
+        );
+        let mut small = [0u8; 1];
+        assert_eq!(
+            bench_random_reads_with(BLOCK_SIZE, 16, 16, 1, &mut small, |_, _| Ok(()), clock),
+            Err(BlockError::BufferSize)
+        );
+        assert_eq!(
+            bench_random_reads_with(BLOCK_SIZE, 16, 0, 1, &mut buf, |_, _| Ok(()), clock),
+            Err(BlockError::EmptyRun)
+        );
+    }
+
+    #[test]
+    fn bench_random_reads_aborts_on_first_device_error() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        let result = bench_random_reads_with(
+            BLOCK_SIZE,
+            16,
+            16,
+            RANDOM_LBA_SEED,
+            &mut buf,
+            |_, _| {
+                calls += 1;
+                Err(BlockError::Device)
+            },
+            || 1,
+        );
+        assert_eq!(result, Err(BlockError::Device));
+        assert_eq!(calls, 1, "the first device error must abort the run");
+    }
+
+    #[test]
+    fn random_bench_zero_ticks_has_no_invented_rate() {
+        let bench = RandomReadBench {
+            iterations: 16,
+            bytes: 8192,
+            elapsed: 0,
+            latency: LatencyStats {
+                count: 16,
+                dropped: 0,
+                min: 1,
+                median: 1,
+                p99: 1,
+                max: 1,
+                p99_valid: false,
+            },
+        };
+        assert_eq!(bench.iops_per_1e6_ticks(), 0);
     }
 }
