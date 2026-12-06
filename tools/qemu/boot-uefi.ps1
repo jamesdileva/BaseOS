@@ -459,11 +459,12 @@ if ($serialText -and $serialText.Contains($marker)) {
   # S12 slice3: measured throughput over the same bench. `n=16 bytes=8192` is
   # the fixed work (`PROOF_BENCH_READS * BLOCK_SIZE`); `ticks`/`rate` are
   # guest-`rdtsc`-dependent so only `\d+` shape is pinned. `ok=1` requires a
-  # defined non-zero rate (`rate>0`), so a refused or zero-tick bench fails.
-  # Accepted risk (REVIEW #1040): the reference TCG run has ~9x headroom
-  # (ticks ~= 890k vs bytes*1000 = 8.19M); a >~9x slower host can flip a valid
-  # measurement to ok=0 (slow host, not a block fault). S13 replaces this line.
-  $blockThruPat = "BLOCK-THRU ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=[1-9]\d*(\s|$)"
+  # full measured run (`bytes>0`, `elapsed>0`), NOT `rate>0`: a slow host that
+  # truncates the rate to 0 keeps `ok=1` and appends `slow=1`, and the pattern
+  # accepts that labelled line (`rate=0[ \t]slow=1`) so a valid run is not
+  # false-failed (REVIEW #1231 F2). A refusal or zero-tick run prints `ok=0`.
+  # S13 replaces this line.
+  $blockThruPat = "BLOCK-THRU ok=1 n=16[ \t]bytes=8192[ \t]ticks=\d+[ \t]rate=(?:[1-9]\d*|0[ \t]slow=1)(\s|$)"
   # S13 slice1 (board #75): host-first NVMe discovery over the fake ECAM /
   # register / identify shims. `ok=1` means the PCIe class scan found the
   # 0x0108 function, BAR0/CC/VS/CSTS read back, and the Identify Controller
@@ -517,12 +518,12 @@ if ($serialText -and $serialText.Contains($marker)) {
   $nvmeWritePat = "NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!(\s|$)"
   # S13 slice6 timed burst over the same queue. `n=32[ \t]bytes=16384` is the
   # fixed work (`NVME_IO_BENCH_READS * 512`); `ticks` is guest-`rdtsc`-
-  # dependent so only shape is pinned, and `rate=[1-9]\d*` requires a defined
-  # non-zero measurement (a refused or zero-tick burst fails). Measured
-  # reference TCG run: ticks=6511680 rate=2, so `bytes*1000` (16.384M) is ~2.5x
-  # the tick count; a >~2.5x slower host can flip a valid run to ok=0 (slow
-  # host, not an I/O fault), which the guest labels with `slow=1`.
-  $nvmeThruPat = "NVME-THRU ok=1 n=32[ \t]bytes=16384[ \t]ticks=\d+[ \t]rate=[1-9]\d*(\s|$)"
+  # dependent so only shape is pinned. `ok=1` requires a full measured burst
+  # (`bytes>0`, `elapsed>0`), NOT `rate>0` (REVIEW #1231 F2): a slow host that
+  # truncates the rate to 0 keeps `ok=1` and appends `slow=1`, which the
+  # pattern accepts via `rate=0[ \t]slow=1`. A refusal or zero-tick burst
+  # prints `ok=0`.
+  $nvmeThruPat = "NVME-THRU ok=1 n=32[ \t]bytes=16384[ \t]ticks=\d+[ \t]rate=(?:[1-9]\d*|0[ \t]slow=1)(\s|$)"
   # S13 slice10 (roadmap Random I/O + IOPS): a deterministic pseudo-random LBA
   # read burst on the same live I/O queue, separate from the sequential
   # `NVME-THRU`/block benches. `n=16[ \t]bytes=8192` is the fixed work
@@ -531,10 +532,12 @@ if ($serialText -and $serialText.Contains($marker)) {
   # alias). `ticks` and the per-read `min/med/max` are guest-`rdtsc`-dependent
   # so only shape is pinned. `rate` is IOPS scaled by 1e6
   # (`iterations * 1e6 / ticks`) and must be non-zero, so a refused or
-  # zero-tick run fails closed. Literal space after `ok=1` stops `ok=10`,
-  # `[ \t]` keeps a newline-split pair from passing, and `(\s|$)` terminates
-  # the line.
-  $nvmeRandPat = "NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]distinct=16[ \t]ticks=\d+[ \t]rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
+  # zero-tick run fails closed. Because `ok` is a scatter/shape proof (not a
+  # speed proof), a slow host keeps `ok=1` and appends `slow=1`; the pattern
+  # accepts that labelled line via `rate=0[ \t]slow=1` (REVIEW #1231 F2).
+  # Literal space after `ok=1` stops `ok=10`, `[ \t]` keeps a newline-split
+  # pair from passing, and `(\s|$)` terminates the line.
+  $nvmeRandPat = "NVME-RAND ok=1 n=16[ \t]bytes=8192[ \t]distinct=16[ \t]ticks=\d+[ \t]rate=(?:[1-9]\d*|0[ \t]slow=1)[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
   # S13 slice7 (board #100): after the probe disables the controller it must
   # return every DMA frame (ASQ/ACQ/Identify/Namespace/I/O SQ/I/O CQ/data) to
   # the threaded allocator. `ok=1` folds "every free accepted" AND the exact

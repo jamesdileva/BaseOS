@@ -5737,7 +5737,12 @@ fn write_live_nvme_line<E>(
             write_u64_dec(emit, u64::from(nvme.io_write.nlb))?;
             write_str(emit, " magic=BASEOS-NVME-WR!\nNVME-THRU ok=")?;
             let rate = nvme.thru.rate_per_1000_ticks();
-            write_u64_dec(emit, u64::from(rate > 0))?;
+            // `ok` is a work-completion proof, not a speed proof (REVIEW #1231
+            // F2): a full measured burst keeps `ok=1` even when a slow host
+            // truncates the rate to zero, and is labelled `slow=1` below. A
+            // refusal or zero-tick burst has `elapsed == 0`, so `ok=0`.
+            let ok = nvme.thru.bytes > 0 && nvme.thru.elapsed > 0;
+            write_u64_dec(emit, u64::from(ok))?;
             write_str(emit, " n=")?;
             write_u64_dec(emit, nvme.thru.iterations)?;
             write_str(emit, " bytes=")?;
@@ -10313,15 +10318,16 @@ mod tests {
             ),
             "missing random bench must fail closed: {zero}"
         );
-        // bytes=1, elapsed huge -> rate truncates to 0, so ok=0 and slow=1.
+        // bytes=1, elapsed huge -> rate truncates to 0 but the work completed,
+        // so ok=1 and slow=1 (REVIEW #1231 F2).
         let slow = render(IoBench {
             iterations: 1,
             bytes: 1,
             elapsed: 10_000,
         });
         assert!(
-            slow.contains("NVME-THRU ok=0 n=1 bytes=1 ticks=10000 rate=0 slow=1\n"),
-            "measured slow run must be labelled: {slow}"
+            slow.contains("NVME-THRU ok=1 n=1 bytes=1 ticks=10000 rate=0 slow=1\n"),
+            "measured slow run must stay ok=1 and be labelled: {slow}"
         );
     }
 

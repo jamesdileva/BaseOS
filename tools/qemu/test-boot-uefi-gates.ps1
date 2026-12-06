@@ -46,12 +46,11 @@
   BLOCK (S12 slice2 guest block device): ok=1 rd=25 wr=1 q=8 passes; ok=0 /
   short/wrong read/write counts / q=7 / q=80 / missing q / ok=10 /
   newline-split fail. BLOCK-LAT pins the bench shape (ok=1 n=16 min/med/max).
-  BLOCK-THRU (S12 slice3 throughput) pins fixed work `n=16 bytes=8192` and a
-  defined non-zero `rate=[1-9]\d*`; ok=0 / zero-rate / short bytes / newline-split
-  fail. Accepted risk (REVIEW #1040): the reference TCG run leaves ~9x headroom
-  (ticks ~= 890k vs bytes*1000 = 8.19M), so a host >~9x slower can flip a valid
-  measurement to ok=0; that is a slow host, not a block fault. A real S13 device
-  measurement replaces this RAM-disk line.
+  BLOCK-THRU (S12 slice3 throughput) pins fixed work `n=16 bytes=8192`; a
+  positive `rate` or a full measured `rate=0 slow=1` run passes (a slow host is
+  not a block fault, REVIEW #1231 F2); ok=0 / zero-tick-rate-without-slow /
+  short bytes / newline-split fail. A real S13 device measurement replaces this
+  RAM-disk line.
   NVME (S13 slice1 #75 + #76 prereq board #78 / mail #1095): ok=1 src=fixture
   full fixture line passes; src=hw paired with fixture identity (BASEOFAKE
   sn/vid/vs/cc) fails so token and data cannot diverge; missing src / wrong
@@ -71,8 +70,9 @@
   of LBA 0 with the seeded magic and a Write of LBA 1 read back with the
   written magic; ok=0 / wrong qid/lba/nlb / missing or wrong magic /
   ok=10 / newline-split fail.
-  NVME-THRU (S13 slice6): timed burst pins fixed work n=32 bytes=16384 and a
-  defined non-zero rate; ok=0 / zero-rate / short count / wrong bytes /
+  NVME-THRU (S13 slice6): timed burst pins fixed work n=32 bytes=16384; a
+  positive rate or a full measured `rate=0 slow=1` burst passes (REVIEW #1231
+  F2); ok=0 / zero-tick-rate-without-slow / short count / wrong bytes /
   missing ticks / ok=10 / newline-split fail.
   Exits 0 on PASS, 1 on FAIL.
 #>
@@ -311,11 +311,12 @@ if (($bll -notlike '*BLOCK-LAT ok=1 *') -or (-not $bll.Contains('n=16[ \t]min=')
   exit 1
 }
 # S12 slice3 measured throughput. Fixed work `n=16[ \t]bytes=8192` is exact;
-# `ticks` is guest-clock dependent so only `\d+`; `rate=[1-9]\d*[ \t]...` plus
-# `(\s|$)` pins a defined non-zero rate so ok=0 / rate=0 / a long-but-wrong
-# `bytes=` / newline-split all fail.
-if (($blt -notlike '*BLOCK-THRU ok=1 *') -or (-not $blt.Contains('n=16[ \t]bytes=8192[ \t]ticks=\d+')) -or (-not $blt.Contains('rate=[1-9]\d*(\s|$)')) -or (-not $blt.Contains('(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (BLOCK-THRU pattern missing ok=1/n=16/bytes=8192/rate tightening: $blt)"
+# `ticks` is guest-clock dependent so only `\d+`. `ok=1` requires a full
+# measured run, not a non-zero rate: the rate clause accepts either a defined
+# positive rate or `0 slow=1` (a slow host that did the work but truncated to
+# zero, REVIEW #1231 F2). A zero-tick / refused run still has `ok=0` and fails.
+if (($blt -notlike '*BLOCK-THRU ok=1 *') -or (-not $blt.Contains('n=16[ \t]bytes=8192[ \t]ticks=\d+')) -or (-not $blt.Contains('rate=(?:[1-9]\d*|0[ \t]slow=1)(\s|$)')) -or (-not $blt.Contains('(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (BLOCK-THRU pattern missing ok=1/n=16/bytes=8192/rate-slack tightening: $blt)"
   exit 1
 }
 # S13 slice1 (board #75) host-first NVMe discovery. Every parsed field is
@@ -367,19 +368,22 @@ if ((-not $nw.Contains('NVME-WRITE ok=1 ')) -or (-not $nw.Contains('qid=1 lba=1 
   Write-Output "GATE TEST FAIL (NVME-WRITE pattern missing ok=1/qid=1/lba=1/nlb=1/magic tightening: $nw)"
   exit 1
 }
-# S13 slice6 timed burst: fixed work `n=32[ \t]bytes=16384` and a defined
-# non-zero `rate=[1-9]\d*`; `ticks` is guest-clock dependent so shape only.
-if (($nt -notlike '*NVME-THRU ok=1 *') -or (-not $nt.Contains('n=32[ \t]bytes=16384[ \t]ticks=\d+')) -or (-not $nt.Contains('rate=[1-9]\d*(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NVME-THRU pattern missing ok=1/n=32/bytes=16384/rate tightening: $nt)"
+# S13 slice6 timed burst: fixed work `n=32[ \t]bytes=16384`; `ticks` is
+# guest-clock dependent so shape only. The rate clause accepts a positive rate
+# or `0 slow=1` (full measured run on a slow host, REVIEW #1231 F2); a
+# zero-tick/refused burst is `ok=0` and fails.
+if (($nt -notlike '*NVME-THRU ok=1 *') -or (-not $nt.Contains('n=32[ \t]bytes=16384[ \t]ticks=\d+')) -or (-not $nt.Contains('rate=(?:[1-9]\d*|0[ \t]slow=1)(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-THRU pattern missing ok=1/n=32/bytes=16384/rate-slack tightening: $nt)"
   exit 1
 }
 # S13 slice10 random-read burst: fixed work `n=16[ \t]bytes=8192`, a pinned
-# `distinct=16` (REVIEW #1229 F3: every read at a different LBA), a defined
-# non-zero IOPS `rate=[1-9]\d*`, and per-read `min/med/max` shape; literal space
-# after `ok=1` and `(\s|$)` termination keep ok=0 / short work / newline-split
-# and `ok=10` from false-passing.
-if (($nr -notlike '*NVME-RAND ok=1 *') -or (-not $nr.Contains('n=16[ \t]bytes=8192[ \t]distinct=16[ \t]ticks=\d+')) -or (-not $nr.Contains('rate=[1-9]\d*[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NVME-RAND pattern missing ok=1/n=16/bytes=8192/distinct=16/rate/min/med/max tightening: $nr)"
+# `distinct=16` (REVIEW #1229 F3: every read at a different LBA), and per-read
+# `min/med/max` shape. The rate clause accepts a positive IOPS rate or
+# `0 slow=1` (a full measured scatter on a slow host, REVIEW #1231 F2). Literal
+# space after `ok=1` and `(\s|$)` termination keep ok=0 / short work /
+# newline-split and `ok=10` from false-passing.
+if (($nr -notlike '*NVME-RAND ok=1 *') -or (-not $nr.Contains('n=16[ \t]bytes=8192[ \t]distinct=16[ \t]ticks=\d+')) -or (-not $nr.Contains('rate=(?:[1-9]\d*|0[ \t]slow=1)[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NVME-RAND pattern missing ok=1/n=16/bytes=8192/distinct=16/rate-slack/min/med/max tightening: $nr)"
   exit 1
 }
 # S13 slice7 (board #100) DMA-frame teardown. `NVME-FREE ok=1` folds the
@@ -597,8 +601,9 @@ $cases = @(
   @("BL-nomax", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n", $false, "missing max fails"),
   @("BL-split", $bll, "BLOCK-LAT ok=1 n=16 min=120 med=140`n max=200`n", $false, "newline-split fails"),
   @("BT-good", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=1234 rate=6`n", $true, "ok=1 n=16 bytes=8192 rate=6 passes"),
+  @("BT-slow", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=20000000 rate=0 slow=1`n", $true, "full measured slow run (rate=0 slow=1) passes"),
   @("BT-ok0", $blt, "BLOCK-THRU ok=0 n=0 bytes=0 ticks=0 rate=0`n", $false, "ok=0 fails fail-closed"),
-  @("BT-rate0", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=0 rate=0`n", $false, "zero rate fails"),
+  @("BT-rate0", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=0 rate=0`n", $false, "zero-tick/zero-rate without slow fails"),
   @("BT-n15", $blt, "BLOCK-THRU ok=1 n=15 bytes=8192 ticks=1234 rate=6`n", $false, "short read count fails"),
   @("BT-bytes0", $blt, "BLOCK-THRU ok=1 n=16 bytes=0 ticks=1234 rate=6`n", $false, "wrong byte count fails"),
   @("BT-noticks", $blt, "BLOCK-THRU ok=1 n=16 bytes=8192 rate=6`n", $false, "missing ticks fails"),
@@ -664,24 +669,26 @@ $cases = @(
   @("NW-ten", $nw, "NVME-WRITE ok=10 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!`n", $false, "ok=10 fails"),
   @("NW-split", $nw, "NVME-WRITE ok=1 qid=1 lba=1`n nlb=1 magic=BASEOS-NVME-WR!`n", $false, "newline-split fails"),
   @("NT-good", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=1234 rate=6`n", $true, "ok=1 n=32 bytes=16384 rate=6 passes"),
+  @("NT-slow", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=20000000 rate=0 slow=1`n", $true, "full measured slow burst passes"),
   @("NT-ok0", $nt, "NVME-THRU ok=0 n=0 bytes=0 ticks=0 rate=0`n", $false, "ok=0 fails fail-closed"),
-  @("NT-rate0", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=0 rate=0`n", $false, "zero rate fails"),
+  @("NT-rate0", $nt, "NVME-THRU ok=1 n=32 bytes=16384 ticks=0 rate=0`n", $false, "zero-tick/zero-rate without slow fails"),
   @("NT-n31", $nt, "NVME-THRU ok=1 n=31 bytes=16384 ticks=1234 rate=6`n", $false, "short read count fails"),
   @("NT-bytes0", $nt, "NVME-THRU ok=1 n=32 bytes=0 ticks=1234 rate=6`n", $false, "wrong byte count fails"),
   @("NT-noticks", $nt, "NVME-THRU ok=1 n=32 bytes=16384 rate=6`n", $false, "missing ticks fails"),
   @("NT-ten", $nt, "NVME-THRU ok=10 n=32 bytes=16384 ticks=1234 rate=6`n", $false, "ok=10 fails"),
   @("NT-split", $nt, "NVME-THRU ok=1 n=32 bytes=16384`n ticks=1234 rate=6`n", $false, "newline-split fails"),
   @("NR-good", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=1234 rate=5 min=90 med=130 max=250`n", $true, "ok=1 random I/O shape passes"),
+  @("NR-slow", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=20000000 rate=0 slow=1 min=90 med=130 max=250`n", $true, "full measured slow scatter (rate=0 slow=1) passes"),
   @("NR-distinct1", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=1 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "aliased burst (distinct=1) fails"),
   @("NR-distinct15", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=15 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "one repeated LBA fails"),
   @("NR-nodistinct", $nr, "NVME-RAND ok=1 n=16 bytes=8192 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "missing distinct fails"),
   @("NR-ok0", $nr, "NVME-RAND ok=0 n=0 bytes=0 ticks=0 rate=0 min=0 med=0 max=0`n", $false, "ok=0 fails fail-closed"),
-  @("NR-rate0", $nr, "NVME-RAND ok=1 n=16 bytes=8192 ticks=0 rate=0 min=90 med=130 max=250`n", $false, "zero IOPS rate fails"),
-  @("NR-n15", $nr, "NVME-RAND ok=1 n=15 bytes=8192 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "short read count fails"),
-  @("NR-bytes0", $nr, "NVME-RAND ok=1 n=16 bytes=0 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "wrong byte count fails"),
-  @("NR-nomax", $nr, "NVME-RAND ok=1 n=16 bytes=8192 ticks=1234 rate=5 min=90 med=130`n", $false, "missing max fails"),
-  @("NR-ten", $nr, "NVME-RAND ok=10 n=16 bytes=8192 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "ok=10 fails"),
-  @("NR-split", $nr, "NVME-RAND ok=1 n=16 bytes=8192 ticks=1234`n rate=5 min=90 med=130 max=250`n", $false, "newline-split fails"),
+  @("NR-rate0", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=0 rate=0 min=90 med=130 max=250`n", $false, "zero-tick/zero-rate without slow fails"),
+  @("NR-n15", $nr, "NVME-RAND ok=1 n=15 bytes=8192 distinct=16 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "short read count fails"),
+  @("NR-bytes0", $nr, "NVME-RAND ok=1 n=16 bytes=0 distinct=16 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "wrong byte count fails"),
+  @("NR-nomax", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=1234 rate=5 min=90 med=130`n", $false, "missing max fails"),
+  @("NR-ten", $nr, "NVME-RAND ok=10 n=16 bytes=8192 distinct=16 ticks=1234 rate=5 min=90 med=130 max=250`n", $false, "ok=10 fails"),
+  @("NR-split", $nr, "NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=1234`n rate=5 min=90 med=130 max=250`n", $false, "newline-split fails"),
   @("NF-good", $nf, "NVME-FREE ok=1 before=100 after=100 frames=7`n", $true, "ok=1 before/after/frames passes"),
   @("NF-ok0", $nf, "NVME-FREE ok=0 before=100 after=93 frames=7`n", $false, "leaked/refused free fails fail-closed"),
   @("NF-frames0", $nf, "NVME-FREE ok=1 before=100 after=100 frames=0`n", $false, "no freed frames fails"),

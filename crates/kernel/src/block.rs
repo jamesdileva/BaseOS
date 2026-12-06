@@ -848,17 +848,16 @@ pub fn write_block_lat_line<E>(
 /// `rate` is scaled by 1000 so a sub-byte-per-tick result stays visible
 /// instead of truncating to zero (a raw `bytes / ticks` is `0` for the TCG
 /// RAM-disk run). It is `0` when the benchmark refused or `ticks == 0`, so the
-/// line never fabricates a rate; `ok=1` requires a defined non-zero rate.
+/// line never fabricates a rate.
 ///
-/// Accepted risk (REVIEW #1040): the guest proof measures ~9 bytes/1000 ticks
-/// (`ticks` ≈ 890k for 8192 bytes), so `ok`'s `rate > 0` test has ~9x headroom.
-/// A host more than ~9x slower than the reference TCG run could exceed
-/// `bytes * 1000` ticks and flip a valid measurement to `ok=0`; that is a slow
-/// host, not a block-layer fault. To keep the runbook able to tell those
-/// apart, a *measured* run whose rate truncates to zero (`bytes > 0`,
-/// `elapsed > 0`, `rate == 0`) appends ` slow=1`; a refusal or zero-tick run
-/// never does (REVIEW #1043 nit 2). This RAM-disk line is replaced by a real
-/// device measurement in S13.
+/// `ok` is a work-completion proof, not a speed proof: it requires a full
+/// measured run (`bytes > 0 && elapsed > 0`), NOT `rate > 0` (REVIEW #1231
+/// F2). A host slow enough to truncate the rate to zero still did the reads,
+/// so it keeps `ok=1` and appends ` slow=1`; the gate accepts that labelled
+/// line (mirrors `NVME-RAND`/`NVME-THRU`). This avoids false-failing a valid
+/// run on a ~9x slower host (REVIEW #1040). A refusal or zero-tick run has
+/// `elapsed == 0`, so it still prints `ok=0`. This RAM-disk line is replaced
+/// by a real device measurement in S13.
 pub fn write_block_thru_line<E>(
     bench: Option<BenchResult>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
@@ -867,7 +866,7 @@ pub fn write_block_thru_line<E>(
     match bench {
         Some(b) => {
             let rate = b.rate_per_1000_ticks();
-            write_u64_dec(emit, u64::from(rate > 0))?;
+            write_u64_dec(emit, u64::from(b.bytes > 0 && b.elapsed > 0))?;
             write_str(emit, " n=")?;
             write_u64_dec(emit, b.iterations)?;
             write_str(emit, " bytes=")?;
@@ -1579,8 +1578,8 @@ mod tests {
         );
 
         // A measured run slower than `bytes * 1000` ticks truncates the rate to
-        // zero; the line must carry `slow=1` so this is distinguishable from a
-        // refusal (REVIEW #1043 nit 2).
+        // zero; the work still completed, so `ok=1` and the line carries
+        // `slow=1` so this is distinguishable from a refusal (REVIEW #1231 F2).
         let mut out = Vec::new();
         write_block_thru_line(
             Some(BenchResult {
@@ -1598,7 +1597,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "BLOCK-THRU ok=0 n=16 bytes=8192 ticks=20000000 rate=0 slow=1\n"
+            "BLOCK-THRU ok=1 n=16 bytes=8192 ticks=20000000 rate=0 slow=1\n"
         );
 
         let mut out = Vec::new();

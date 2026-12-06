@@ -9929,3 +9929,36 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** the roadmap Random I/O witness is now a scatter proof, measured on
   the live queue; REVIEW #1229 F1 (worklog self-contradiction), F2 (slow=1), and
   F3 (distinct==n) are addressed.
+
+## S13 #106: slow-host gate acceptance for THRU/RAND benches (2026-12-05)
+
+- **Decision:** make `slow=1` actually pass the boot gate, and align all three
+  timed benches on the same `ok` semantics. `BLOCK-THRU`, `NVME-THRU`, and
+  `NVME-RAND` now treat `ok` as a work-completion/shape proof, not a speed
+  proof: `ok=1` requires a full measured run (`bytes > 0 && elapsed > 0`) and
+  no longer `rate > 0`. A host slow enough to truncate the scaled rate to zero
+  keeps `ok=1` and appends `slow=1`; a refusal or zero-tick run has
+  `elapsed == 0` and still prints `ok=0`.
+- **Why:** REVIEW #1231 F2 (/mail #1232) showed the gate hard-required
+  `rate=[1-9]\d*`, so the new `NVME-RAND ok=1 ... rate=0 slow=1` line failed the
+  gate; the live capture ticks=5,825,880 gives rate=2, so a ~2.75x slower host
+  would false-fail the whole UEFI gate. The guest also diverged:
+  `NVME-RAND` printed `ok=1` on slow while `NVME-THRU`/`BLOCK-THRU` printed
+  `ok=0`. Both are now uniform.
+- **Gate:** each `rate` clause accepts `(?:[1-9]\d*|0[ \t]slow=1)`, and the
+  harness adds PASS cases `BT-slow`/`NT-slow`/`NR-slow` plus pattern locks for
+  the new clause. A `rate=0` line without `slow=1` (e.g. zero-tick) still
+  fails, so refusal cannot masquerade as a slow host.
+- **NR negatives de-degenerified (REVIEW #1231 NIT):** `NR-n15`, `NR-bytes0`,
+  `NR-nomax`, `NR-rate0`, `NR-ten`, and `NR-split` now carry `distinct=16` so
+  each fails on the field it claims to test, not on "missing distinct".
+- **Expected / Measured (2026-12-05, Win11):** kernel block 37/37, boot-uefi
+  host 87/87, gate control 293/293 (+3 slow PASS cases), `fmt --check` clean,
+  kernel all-targets + UEFI clippy `-D warnings` clean.
+- **Alternatives:** drop the guest `slow=1` label and document the accepted
+  ~2.75x-slower-host false-fail (rejected: leaves a valid run failing the whole
+  gate); keep `NVME-RAND` ok=1-only and gate only that line (rejected: leaves
+  `NVME-THRU`/`BLOCK-THRU` diverging and false-failing).
+- **Final:** slow hosts no longer false-fail the UEFI gate; the three timed
+  benches share one `ok`/`slow` contract, and the NR negative controls each
+  isolate their intended field.
