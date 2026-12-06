@@ -9820,8 +9820,9 @@ Format per entry (per `implementation-guide.md` §31):
   NVMe I/O queue as a distinct `NVME-RAND ok=<0|1> n=<n> bytes=<n> ticks=<n>
   rate=<n> min=<t> med=<t> max=<t>` witness, separate from the sequential
   `NVME-THRU` and block-proof benches. `rate` is IOPS scaled by 1e6
-  (`iterations * 1e6 / ticks`) so a sub-one IOPS/1000-tick result stays visible,
-  mirroring the existing rate-scaling rationale.
+  (`iterations * 1e6 / ticks`) so a sub-1 IOPS result stays visible at the 1e6
+  scale, mirroring the existing rate-scaling rationale (REVIEW #1226 nit:
+  the earlier "sub-one IOPS/1000-tick" phrasing did not match the 1e6 scale).
 - **Why:** S13's roadmap verification list calls out Random I/O and IOPS
   explicitly. The device path so far only proved sequential reads/writes plus
   the block proof's sequential bench; nothing exercised scattered LBAs or
@@ -9867,3 +9868,33 @@ Format per entry (per `implementation-guide.md` §31):
   witnesses over the live NVMe queue, covering the roadmap Random I/O + IOPS
   items (live-boot capture still owed, same class as the BLOCK-LIVE-LAT
   residual).
+
+## S13 slice9/slice10 live capture: BLOCK-LIVE-LAT + NVME-RAND on `-device nvme` (2026-12-05)
+
+- **Decision:** close the last owed S13 verification step (board #104) by
+  running the real `tools/qemu/boot-uefi.ps1` boot (q35, OVMF, TCG) with the
+  attached `-device nvme,serial=baseos` namespace and capturing the two
+  previously-pending live witnesses from serial. Slice9 (live latency) and
+  slice10 (random IOPS) move from impl+host-only to measured/reproducible.
+- **Why:** both slices landed with gated lines but the measurement was owed: the
+  lines only emit on the live NVMe path, so host tests alone could not prove the
+  device ran the timed reduction. This run is that witness.
+- **Measured (2026-12-05, Win11, TCG, q35):** full boot gate `UEFI BOOT PASS`.
+  - `BLOCK-LIVE-LAT ok=1 n=16 min=249876 med=292392 max=574722`
+  - `NVME-RAND ok=1 n=16 bytes=8192 ticks=6357849 rate=2 min=231049 med=295920 max=884124`
+  - No regression in the live chain: `NVME-HW ok=1 stage=identify bdf=24
+    bar0=0xc000000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=2047 mdts=7
+    nsze=2048 ncap=2048 sn=baseos`; `NVME-IO ok=1 qid=1 lba=0 nlb=1
+    magic=BASEOS-NVME-IO!`; `NVME-WRITE ok=1 qid=1 lba=1 nlb=1
+    magic=BASEOS-NVME-WR!`; `NVME-THRU ok=1 n=32 bytes=16384 ticks=11077992
+    rate=1`; `NVME-FREE ok=1 before=51945 after=51945 frames=7`;
+    `BLOCK-LIVE ok=1 rd=25 wr=1 q=8`.
+- **Alternatives:** instrument a dedicated capture script only (rejected: the
+  existing boot gate already hard-requires both lines, so a green boot is the
+  reproducible proof); accept the host-only split (rejected: the roadmap
+  verification item is about the live device).
+- **Final:** S13 slice9 and slice10 are measured and reproducible on the live
+  `-device nvme` boot. Residual follow-up (REVIEW #1226): `NVME-RAND ok` is
+  shape-only and does not prove the LBAs were actually scattered; a `distinct`
+  LBA count on `RandomReadBench` would harden the "Random I/O" claim — tracked
+  separately, not blocking this capture.
