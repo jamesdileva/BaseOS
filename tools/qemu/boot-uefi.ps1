@@ -539,6 +539,14 @@ if ($serialText -and $serialText.Contains($marker)) {
   # transfer is a real command on qid 1. Literal space after `ok=1` and `(\s|$)`
   # termination keep ok=0 / short counts / q=80 from false-passing.
   $blockLivePat = "BLOCK-LIVE ok=1 rd=25[ \t]wr=1[ \t]q=8(\s|$)"
+  # S13 slice9: the live block proof already times every read with guest
+  # `rdtsc`; expose that reduction as its own value gate. `n=16` is the fixed
+  # `PROOF_BENCH_READS` population (BLOCK-LIVE rd=25 = 1 + 8 + 16); the timing
+  # values are host-dependent so only `\d+` shape is pinned. Literal space
+  # after `ok=1` stops `ok=10`, `[ \t]` keeps a newline-split from satisfying a
+  # pair, and `ok=1` requires a reduced population so a refused bench
+  # (`ok=0 n=0`) fails closed.
+  $blockLiveLatPat = "BLOCK-LIVE-LAT ok=1 n=16[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)"
   $syscallSendPat = "SYSCALL ok=1 n=3[ \t]ret=5(\s|$)"
   $syscallRecvPat = "SYSCALL ok=1 n=4[ \t]ret=5(\s|$)"
   # S09 slice2l (REVIEW #648 risk 1 load-bearing gate gap: TR liveness was
@@ -675,6 +683,7 @@ if ($serialText -and $serialText.Contains($marker)) {
       $hasNvmeThru = [regex]::IsMatch($serialText, $nvmeThruPat)
       $hasNvmeFree = [regex]::IsMatch($serialText, $nvmeFreePat)
       $hasBlockLive = [regex]::IsMatch($serialText, $blockLivePat)
+      $hasBlockLiveLat = [regex]::IsMatch($serialText, $blockLiveLatPat)
    $hasSyscallSend = [regex]::IsMatch($serialText, $syscallSendPat)
    $hasSyscallRecv = [regex]::IsMatch($serialText, $syscallRecvPat)
    $hasTr = [regex]::IsMatch($serialText, $trPat)
@@ -724,6 +733,7 @@ if ($serialText -and $serialText.Contains($marker)) {
     @("NVME-IO", $hasNvmeIo),
     @("NVME-WRITE", $hasNvmeWrite), @("NVME-THRU", $hasNvmeThru),
     @("NVME-FREE", $hasNvmeFree), @("BLOCK-LIVE", $hasBlockLive),
+    @("BLOCK-LIVE-LAT", $hasBlockLiveLat),
     @("TR", $hasTr),
     @("no-TR-ok=0", $noTrFail), @("EXC", $hasExc)
   )
@@ -740,7 +750,7 @@ if ($serialText -and $serialText.Contains($marker)) {
    $missingGates = @($gateChecks | Where-Object { -not $_[1] } | ForEach-Object { $_[0] })
    if ($missingGates.Count -eq 0) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -811,6 +821,8 @@ if ($serialText -and $serialText.Contains($marker)) {
        "NVME-WRITE ok=1 lba=1 magic-shape present=$hasNvmeWrite, " +
        "NVME-THRU ok=1 n=32 bytes=16384-shape present=$hasNvmeThru, " +
        "NVME-FREE ok=1 before/after/frames-shape present=$hasNvmeFree, " +
+       "BLOCK-LIVE ok=1 rd=25 wr=1 q=8-shape present=$hasBlockLive, " +
+       "BLOCK-LIVE-LAT ok=1 n=16-shape present=$hasBlockLiveLat, " +
       "TR ok=1 sel=0x28-shape present=$hasTr, " +
       "no TR ok=0 present=$noTrFail, " +
       "EXC ok=1 vector=0 present=$hasExc")

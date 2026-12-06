@@ -9771,3 +9771,45 @@ Format per entry (per `implementation-guide.md` §31):
   behavior, only a source pin and an error-path/root-cause fix.
 - **Final:** the live block-proof wiring is now guarded by a host test, so the
   slice8 regression is caught without a QEMU run.
+
+
+## S13 slice9: emit + gate live per-read latency (2026-12-05)
+
+- **Decision:** surface the per-read latency the live block proof already
+  reduces from guest `rdtsc` around each real NVMe command as its own
+  `BLOCK-LIVE-LAT ok=<0|1> n=<count> min=<t> med=<t> max=<t>` witness, in the
+  same shape as the RAM-disk `BLOCK-LAT` line. The value existed in
+  `nvme.block.latency` but was never emitted, so S13's "Latency" verification
+  item was measured-but-invisible for the live device.
+- **Why:** S13 slice8 ran the block proof over the live I/O queue, and that
+  proof records a `LatencyStats` for its `PROOF_BENCH_READS` (16) timed reads,
+  but `write_live_nvme_line` only printed `BLOCK-LIVE ok/rd/wr/q`. The roadmap
+  verification list calls out latency explicitly; without a line (and a gate)
+  a regression that dropped or zeroed the live latency reduction could not be
+  seen on serial.
+- **What landed:**
+  - `write_live_nvme_line` appends `BLOCK-LIVE-LAT` after `BLOCK-LIVE`. `Some`
+    prints `ok=1 n=<count> min=<t> med=<t> max=<t>`; a refused bench
+    (`latency: None`) prints `ok=0 n=0 min=0 med=0 max=0`, so the line never
+    claims timing it did not measure (mirrors `write_block_lat_line`).
+  - Host tests: the success-shape test now supplies a measured population and
+    pins `BLOCK-LIVE-LAT ok=1 n=16 min=100 med=140 max=220`; the zero-tick/thru
+    test asserts the `None` path emits the fail-closed `ok=0` shape.
+  - Gates: `boot-uefi.ps1` adds `blockLiveLatPat`
+    (`ok=1 n=16[ \t]min=\d+[ \t]med=\d+[ \t]max=\d+(\s|$)`) to the derived
+    gate list and the summary; the gate control adds the pattern-lock plus 7
+    accept/reject cases (ok=0, short/long population, missing max, ok=10,
+    newline-split).
+- **Alternatives:** fold latency fields into the existing `BLOCK-LIVE` line
+  (rejected: widens the already-pinned line and mixes two concerns); add a
+  separate random-read/IOPS bench now (deferred: a distinct, larger slice, kept
+  out of this cycle to hold one committable segment).
+- **Expected / Measured (2026-12-05, Win11):** boot-uefi host 85/85 (success
+  and None-path assertions added to existing tests); gate control 279/279
+  (7 new); `fmt --check` clean; `clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -D warnings` clean. No kernel crate change. Live QEMU not
+  rerun this cycle: the line is only emitted on the `-device nvme` boot, so the
+  live `BLOCK-LIVE-LAT ok=1 n=16 ...` line is the next QEMU-run witness.
+- **Final:** the live NVMe per-read latency is now a gated, fail-closed
+  witness, closing the "Latency" half of S13 verification for the live queue.
+  Random I/O + IOPS remains the next S13 slice.

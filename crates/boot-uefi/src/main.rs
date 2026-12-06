@@ -5749,6 +5749,30 @@ fn write_live_nvme_line<E>(
             write_u64_dec(emit, nvme.block.writes)?;
             write_str(emit, " q=")?;
             write_u64_dec(emit, nvme.block.depth)?;
+            // S13 slice9: expose the per-read latency the live block proof
+            // already reduces from guest `rdtsc` around each real NVMe command,
+            // in the same shape as the RAM-disk `BLOCK-LAT` line. `ok=1`
+            // requires a reduced population; a refused bench prints
+            // `ok=0 n=0 min=0 med=0 max=0` so it cannot claim timing it did
+            // not measure.
+            write_str(emit, "\nBLOCK-LIVE-LAT ok=")?;
+            match nvme.block.latency {
+                Some(lat) => {
+                    write_u64_dec(emit, 1)?;
+                    write_str(emit, " n=")?;
+                    write_u64_dec(emit, lat.count as u64)?;
+                    write_str(emit, " min=")?;
+                    write_u64_dec(emit, lat.min)?;
+                    write_str(emit, " med=")?;
+                    write_u64_dec(emit, lat.median)?;
+                    write_str(emit, " max=")?;
+                    write_u64_dec(emit, lat.max)?;
+                }
+                None => {
+                    write_u64_dec(emit, 0)?;
+                    write_str(emit, " n=0 min=0 med=0 max=0")?;
+                }
+            }
             write_str(emit, "\n")
         }
         Err(LiveNvmeError::NoController { probe }) => {
@@ -10069,7 +10093,15 @@ mod tests {
                 reads: 25,
                 writes: 1,
                 depth: 8,
-                latency: None,
+                latency: Some(LatencyStats {
+                    count: 16,
+                    dropped: 0,
+                    min: 100,
+                    median: 140,
+                    p99: 200,
+                    max: 220,
+                    p99_valid: false,
+                }),
                 bench: None,
             },
         });
@@ -10086,7 +10118,8 @@ mod tests {
              NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!\n\
              NVME-WRITE ok=1 qid=1 lba=1 nlb=1 magic=BASEOS-NVME-WR!\n\
              NVME-THRU ok=1 n=32 bytes=16384 ticks=12345 rate=1327\n\
-             BLOCK-LIVE ok=1 rd=25 wr=1 q=8\n"
+             BLOCK-LIVE ok=1 rd=25 wr=1 q=8\n\
+             BLOCK-LIVE-LAT ok=1 n=16 min=100 med=140 max=220\n"
         );
     }
 
@@ -10150,6 +10183,12 @@ mod tests {
         assert!(
             zero.contains("NVME-THRU ok=0 n=32 bytes=16384 ticks=0 rate=0\n"),
             "zero-tick burst must fail closed: {zero}"
+        );
+        // S13 slice9: a refused live block bench carries no latency population,
+        // so the latency line must fail closed rather than print a stale shape.
+        assert!(
+            zero.contains("BLOCK-LIVE-LAT ok=0 n=0 min=0 med=0 max=0\n"),
+            "missing latency population must fail closed: {zero}"
         );
         // bytes=1, elapsed huge -> rate truncates to 0, so ok=0 and slow=1.
         let slow = render(IoBench {

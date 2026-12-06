@@ -136,6 +136,7 @@ $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
 $nf = Get-Pat "nvmeFreePat"
 $bllive = Get-Pat "blockLivePat"
+$bllat = Get-Pat "blockLiveLatPat"
 $um = Get-Pat "umapPat"
 
 # Finding-1 lock: both patterns must carry the literal `w=1(\s|$)` tightening
@@ -386,6 +387,15 @@ if (($nf -notlike '*NVME-FREE ok=1 *') -or (-not $nf.Contains('before=\d+[ \t]')
 # ok=0 / short counts / q=80 from false-passing.
 if (($bllive -notlike '*BLOCK-LIVE ok=1 *') -or (-not $bllive.Contains('rd=25[ \t]wr=1')) -or (-not $bllive.Contains('q=8(\s|$)'))) {
   Write-Output "GATE TEST FAIL (BLOCK-LIVE pattern missing ok=1/rd=25/wr=1/q=8 tightening: $bllive)"
+  exit 1
+}
+# S13 slice9 live-queue per-read latency. `n=16` pins the fixed
+# `PROOF_BENCH_READS` population; `min`/`med`/`max` are host-dependent so only
+# `\d+` shape is pinned. Literal space after `ok=1`, mid-line `[ \t]`, and
+# `max=\d+(\s|$)` termination keep ok=0 / short population / newline-split from
+# false-passing.
+if (($bllat -notlike '*BLOCK-LIVE-LAT ok=1 *') -or (-not $bllat.Contains('n=16[ \t]min=')) -or (-not $bllat.Contains('[ \t]med=\d+[ \t]max=\d+(\s|$)')) ) {
+  Write-Output "GATE TEST FAIL (BLOCK-LIVE-LAT pattern missing ok=1/n=16/min/med/max tightening: $bllat)"
   exit 1
 }
 # S10 slices 2-3 (board #49/#50) live process lifecycle: pattern must carry
@@ -666,6 +676,13 @@ $cases = @(
   @("BLV-q80", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1 q=80`n", $false, "q=80 fails end-anchor"),
   @("BLV-ten", $bllive, "BLOCK-LIVE ok=10 rd=25 wr=1 q=8`n", $false, "ok=10 fails"),
   @("BLV-split", $bllive, "BLOCK-LIVE ok=1 rd=25 wr=1`n q=8`n", $false, "newline-split fails"),
+  @("BLL-good", $bllat, "BLOCK-LIVE-LAT ok=1 n=16 min=120 med=140 max=200`n", $true, "live latency shape passes"),
+  @("BLL-ok0", $bllat, "BLOCK-LIVE-LAT ok=0 n=0 min=0 med=0 max=0`n", $false, "ok=0 fails fail-closed"),
+  @("BLL-n15", $bllat, "BLOCK-LIVE-LAT ok=1 n=15 min=120 med=140 max=200`n", $false, "short population fails"),
+  @("BLL-n160", $bllat, "BLOCK-LIVE-LAT ok=1 n=160 min=120 med=140 max=200`n", $false, "n=160 fails suffix"),
+  @("BLL-nomax", $bllat, "BLOCK-LIVE-LAT ok=1 n=16 min=120 med=140`n", $false, "missing max fails"),
+  @("BLL-ten", $bllat, "BLOCK-LIVE-LAT ok=10 n=16 min=120 med=140 max=200`n", $false, "ok=10 fails"),
+  @("BLL-split", $bllat, "BLOCK-LIVE-LAT ok=1 n=16 min=120 med=140`n max=200`n", $false, "newline-split fails"),
   @("P-good", $pr, "PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2`n", $true, "live lifecycle counts pass"),
   @("P-ok0", $pr, "PROC ok=0 spawned=0 terminated=0 released=0 freed=0 roots=0`n", $false, "ok=0 fails fail-closed"),
   @("P-spawn1", $pr, "PROC ok=1 spawned=1 terminated=2 released=4 freed=5 roots=2`n", $false, "short spawn count fails"),
