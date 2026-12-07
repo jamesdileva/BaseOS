@@ -10040,3 +10040,33 @@ Format per entry (per `implementation-guide.md` §31):
   stdout, not a guest serial line).
 - **Final:** the gate capture's boot-PASS claim is now internally checked, not
   inferred from an exit code.
+
+## S14 slice 1: minimal native filesystem skeleton (#108) (2026-12-07)
+
+- **Decision:** add `crates/kernel/src/fs.rs`: a block-0 superblock (magic
+  `"BSFS"`, layout version 1, FNV-1a checksum over the header) plus one data
+  block, mounted over the existing `block::BlockDevice` trait. Exposes a
+  `FileSystem` trait + `Filesystem<D>` with `format`, `mount`, single-file
+  `create_file`/`write_file`/`read_file`. 12 host unit tests; no QEMU needed
+  this slice.
+- **Why:** S14 needs the on-disk framing and fail-closed mount rules pinned
+  before directories/allocation/crash-consistency can depend on them. Booting
+  a real device is premature for a single-file skeleton.
+- **Review #1245 folded in:** mount/format query `BlockDevice::block_size()`
+  and reject anything but 512 (`UnsupportedBlockSize`) so a 4 KiB-LBA device
+  fails loud instead of silently mis-framing metadata; host tests drive the FS
+  through the `BlockDevice` contract (a non-RamDisk test device proves it is
+  not fixture-only).
+- **Failure model:** mount fails closed (returns `FsError`, never panics, no
+  partial mount) on truncated device, bad magic, unknown layout version, or
+  checksum mismatch; writes > one block and short read buffers are refused
+  without mutation; all on-disk integers are LE (`*_to/from_le_bytes`).
+- **Expected / Measured (2026-12-07, Win11):** `cargo test --workspace` ->
+  kernel 513 passed / 1 ignored (12 new `fs::` tests); `cargo clippy
+  --all-targets -D warnings` and `cargo fmt --check` clean.
+- **Alternatives:** bespoke byte-array mock over an ad-hoc interface (rejected:
+  would not exercise the real block contract, REVIEW #1245); 4 KiB-tolerant
+  framing now (deferred: no real 4K device yet, fail loud is the honest
+  choice).
+- **Final:** single-file filesystem skeleton round-trips on the host over the
+  real block device contract; dirs/allocation/crash-consistency remain slice-2+.
