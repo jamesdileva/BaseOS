@@ -17,16 +17,20 @@
 //! - A device too small for `superblock + one data block` → [`FsError::Truncated`].
 //! - Bad magic → [`FsError::BadMagic`]; unknown layout version →
 //!   [`FsError::UnsupportedVersion`]; checksum mismatch → [`FsError::BadChecksum`].
-//! - A `file_start_lba` other than the fixed [`FILE_DATA_LBA`] → [`FsError::BadFileStart`]
-//!   (I/O targets the field, so a valid-checksum wrong start is rejected, not ignored).
+//! - A `file_start_lba` other than the fixed [`FILE_DATA_LBA`] → [`FsError::BadFileStart`].
+//!   I/O uses the fixed [`FILE_DATA_LBA`]; decode pins the field to it so on-disk
+//!   metadata cannot silently disagree, and a checksum-valid wrong start is
+//!   rejected rather than ignored.
 //! - A file larger than one block → [`FsError::FileTooLarge`] (no mutation);
 //!   a read buffer shorter than the file → [`FsError::BufferTooSmall`].
 //!
 //! Write atomicity: [`FileSystem::write_file`] overwrites the data block and
 //! then flushes the superblock. It is explicitly **non-atomic** in slice 1 —
-//! a flush failure after the data write can leave new bytes on disk with the
-//! old in-memory/on-disk length. Crash consistency is out of scope until a
-//! later slice; the only no-mutation guarantee here is for `FileTooLarge`.
+//! a flush failure after the data write can leave the new bytes in the data
+//! block (and the in-memory length already updated) while the on-disk
+//! superblock still holds the old length. Crash consistency is out of scope
+//! until a later slice; the only no-mutation guarantee here is for
+//! `FileTooLarge`.
 //!
 //! All on-disk integers are little-endian (`*_to/from_le_bytes`) so the
 //! layout is endianness-pinned, not host-dependent.
@@ -67,7 +71,8 @@ pub enum FsError {
     /// Superblock checksum does not match its header bytes.
     BadChecksum,
     /// Superblock `file_start_lba` is not the fixed [`FILE_DATA_LBA`] this
-    /// layout pins (I/O targets the field, not a hardcoded LBA).
+    /// layout pins. I/O uses the fixed [`FILE_DATA_LBA`]; the decode pin keeps
+    /// on-disk metadata from silently disagreeing with which block I/O touches.
     BadFileStart,
     /// A write larger than one file block was requested (no mutation).
     FileTooLarge,
