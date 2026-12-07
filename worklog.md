@@ -10070,3 +10070,23 @@ Format per entry (per `implementation-guide.md` §31):
   choice).
 - **Final:** single-file filesystem skeleton round-trips on the host over the
   real block device contract; dirs/allocation/crash-consistency remain slice-2+.
+
+## S14 slice 1 follow-up: file_start_lba contract + write atomicity note (#109) (2026-12-07)
+
+- **Decision:** `Superblock::decode` now rejects any `file_start_lba` other
+  than the fixed `FILE_DATA_LBA` with a new `FsError::BadFileStart`, so a
+  checksum-valid image with an in-range-but-wrong start (0 or 2) fails closed
+  instead of mounting and silently ignoring on-disk metadata. Documented
+  `write_file` as explicitly non-atomic in slice 1 (data block overwritten
+  before the superblock flush; a flush failure leaves new bytes with old
+  metadata) — crash consistency stays deferred.
+- **Why:** REVIEW #1247 finding 1 (fail-closed gap: field decoded/validated
+  but I/O hardcoded `FILE_DATA_LBA`) and finding 2 (atomicity note) — both are
+  cheap and must land before slice 2 builds on the superblock field.
+- **Tests:** replaced the past-end test (now unreachable via a wrong start)
+  with `mount_rejects_wrong_file_start_lba`, covering both 0 and 2.
+- **Expected / Measured (2026-12-07, Win11):** `cargo test -p baseos-kernel
+  --lib` -> 513 passed / 1 ignored; `cargo clippy --all-targets -D warnings`
+  and `cargo fmt --check` clean.
+- **Final:** `file_start_lba` contract enforced at decode; write atomicity
+  honestly documented. No dirs/allocation/crash-consistency creep.

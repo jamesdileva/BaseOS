@@ -17,8 +17,16 @@
 //! - A device too small for `superblock + one data block` → [`FsError::Truncated`].
 //! - Bad magic → [`FsError::BadMagic`]; unknown layout version →
 //!   [`FsError::UnsupportedVersion`]; checksum mismatch → [`FsError::BadChecksum`].
+//! - A `file_start_lba` other than the fixed [`FILE_DATA_LBA`] → [`FsError::BadFileStart`]
+//!   (I/O targets the field, so a valid-checksum wrong start is rejected, not ignored).
 //! - A file larger than one block → [`FsError::FileTooLarge`] (no mutation);
 //!   a read buffer shorter than the file → [`FsError::BufferTooSmall`].
+//!
+//! Write atomicity: [`FileSystem::write_file`] overwrites the data block and
+//! then flushes the superblock. It is explicitly **non-atomic** in slice 1 —
+//! a flush failure after the data write can leave new bytes on disk with the
+//! old in-memory/on-disk length. Crash consistency is out of scope until a
+//! later slice; the only no-mutation guarantee here is for `FileTooLarge`.
 //!
 //! All on-disk integers are little-endian (`*_to/from_le_bytes`) so the
 //! layout is endianness-pinned, not host-dependent.
@@ -58,6 +66,9 @@ pub enum FsError {
     UnsupportedVersion,
     /// Superblock checksum does not match its header bytes.
     BadChecksum,
+    /// Superblock `file_start_lba` is not the fixed [`FILE_DATA_LBA`] this
+    /// layout pins (I/O targets the field, not a hardcoded LBA).
+    BadFileStart,
     /// A write larger than one file block was requested (no mutation).
     FileTooLarge,
     /// The caller's read buffer is smaller than the file.
@@ -154,6 +165,10 @@ impl Superblock {
         if usize::from(block_size) != BLOCK_SIZE {
             return Err(FsError::UnsupportedBlockSize);
         }
+        let file_start_lba = read_u32(raw, OFF_FILE_START);
+        if file_start_lba != FILE_DATA_LBA as u32 {
+            return Err(FsError::BadFileStart);
+        }
         let file_len = read_u32(raw, OFF_FILE_LEN);
         if file_len as usize > BLOCK_SIZE {
             return Err(FsError::Truncated);
@@ -161,7 +176,7 @@ impl Superblock {
         Ok(Self {
             version: read_u16(raw, OFF_VERSION),
             block_size,
-            file_start_lba: read_u32(raw, OFF_FILE_START),
+            file_start_lba,
             file_len,
         })
     }
@@ -185,6 +200,10 @@ pub trait FileSystem {
     fn create_file(&mut self, data: &[u8]) -> Result<(), FsError>;
 
     /// Write the file contents (alias of [`Self::create_file`] semantics).
+    ///
+    /// Non-atomic in slice 1: the data block is overwritten before the
+    /// superblock is flushed, so a flush failure can leave the new bytes on
+    /// disk while metadata lags. See the module-level atomicity note.
     fn write_file(&mut self, data: &[u8]) -> Result<(), FsError>;
 
     /// Copy the file into `buf`, returning the number of bytes written.
@@ -280,6 +299,11 @@ impl<D: BlockDevice> FileSystem for Filesystem<D> {
         self.write_file(data)
     }
 
+    /// Write the file contents. Non-atomic in slice 1: the data block is
+    /// overwritten, then `file_len` updated in memory, then the superblock
+    /// flushed. If the flush fails, disk keeps the old metadata while the
+    /// data block already holds the new bytes (partial mutation). Crash
+    /// consistency is deferred; only `FileTooLarge` guarantees no mutation.
     fn write_file(&mut self, data: &[u8]) -> Result<(), FsError> {
         if data.len() > BLOCK_SIZE {
             return Err(FsError::FileTooLarge);
@@ -454,14 +478,23 @@ mod tests {
     }
 
     #[test]
-    fn mount_rejects_metadata_past_device_end() {
-        let disk = format(RamDisk::<4>::new()).unwrap().into_device();
-        let mut sb = Superblock::decode(disk.block(SUPERBLOCK_LBA).unwrap()).unwrap();
-        sb.file_start_lba = 99;
-        let raw = sb.encode();
-        let mut disk = disk;
-        disk.write_block(SUPERBLOCK_LBA, &raw).unwrap();
-        assert_eq!(mount(disk).err(), Some(FsError::Truncated));
+    fn mount_rejects_wrong_file_start_lba() {
+        // A checksum-valid, in-range but wrong start must fail closed rather
+        // than mount and silently ignore on-disk metadata (the field is what
+        // I/O targets). Both an under- and over-shoot of FILE_DATA_LBA.
+        for wrong in [0u32, 2u32] {
+            let disk = format(RamDisk::<4>::new()).unwrap().into_device();
+            let mut sb = Superblock::decode(disk.block(SUPERBLOCK_LBA).unwrap()).unwrap();
+            sb.file_start_lba = wrong;
+            let raw = sb.encode();
+            let mut disk = disk;
+            disk.write_block(SUPERBLOCK_LBA, &raw).unwrap();
+            assert_eq!(
+                mount(disk).err(),
+                Some(FsError::BadFileStart),
+                "file_start_lba={wrong} must be rejected, not ignored"
+            );
+        }
     }
 
     #[test]
