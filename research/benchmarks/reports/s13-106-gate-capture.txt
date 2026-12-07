@@ -1,0 +1,40 @@
+S13 #106 gate evidence capture
+
+Provenance
+- base commit: e628dedca1c56bbdfb929d24b2f4131bdfabf31c (this capture committed by the #106 follow-up commit)
+- capture host: Windows, QEMU q35 + TCG (no acceleration)
+- toolchain: rustc 1.98.0 (88d9e12ae 2026-08-18) / cargo 1.98.0 (797e8a9bc 2026-08-05) / QEMU 11.1.1
+- commands:
+    cargo build -p baseos-boot-uefi --target x86_64-unknown-uefi
+    powershell -File tools/qemu/boot-uefi.ps1
+    powershell -File tools/qemu/test-boot-uefi-gates.ps1
+
+Live guest serial lines (target/qemu-uefi-serial.log)
+BLOCK-THRU ok=1 n=16 bytes=8192 ticks=1067904 rate=7
+NVME-THRU ok=1 n=32 bytes=16384 ticks=10410553 rate=1
+NVME-RAND ok=1 n=16 bytes=8192 distinct=16 ticks=6380638 rate=2 min=241162 med=279972 max=1152610
+BLOCK-LIVE-LAT ok=1 n=16 min=221762 med=297882 max=659700
+NVME-FREE ok=1 before=51944 after=51944 frames=7
+Boot summary: UEFI BOOT PASS
+
+Note: this host run did not hit the rate=0 truncation branch (all observed
+rates > 0), so the rate=0 slow=1 acceptance and its boundaries are pinned by
+the host gate control cases below rather than by this live line.
+
+Host gate control (tools/qemu/test-boot-uefi-gates.ps1) - relevant lines
+GATE OK BT-slow full measured slow run (rate=0 slow=1) passes
+GATE OK BT-slow-bytes0 slow=1 cannot mask zero work (bytes=0 fails)
+GATE OK BT-ok0 ok=0 fails fail-closed
+GATE OK BT-ok0-iso ok=0 with all-valid fields fails on ok alone
+GATE OK BT-rate0 zero-tick/zero-rate without slow fails
+GATE OK NT-slow full measured slow burst passes
+GATE OK NT-slow-bytes0 slow=1 cannot mask zero work (bytes=0 fails)
+GATE OK NT-ok0 ok=0 fails fail-closed
+GATE OK NT-ok0-iso ok=0 with all-valid fields fails on ok alone
+GATE OK NT-rate0 zero-tick/zero-rate without slow fails
+GATE OK NR-slow full measured slow scatter (rate=0 slow=1) passes
+GATE OK NR-slow-bytes0 slow=1 cannot mask zero work (bytes=0 fails)
+GATE OK NR-ok0 ok=0 fails fail-closed
+GATE OK NR-ok0-iso ok=0 with all-valid fields (incl distinct=16) fails on ok alone
+GATE OK NR-rate0 zero-tick/zero-rate without slow fails
+GATE TEST PASS (299/299)

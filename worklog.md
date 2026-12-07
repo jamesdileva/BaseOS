@@ -9962,3 +9962,30 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** slow hosts no longer false-fail the UEFI gate; the three timed
   benches share one `ok`/`slow` contract, and the NR negative controls each
   isolate their intended field.
+
+## S13 #106 follow-up: slow=1 zero-work isolation + committed capture (REVIEW #1234/#1235) (2026-12-07)
+
+- **Decision:** prove the `rate=0 slow=1` slack cannot mask a stall, and commit
+  a reproducible run artifact instead of asserting numbers in STATUS.
+- **Why:** REVIEW #1234 asked (1) whether `NR-ok0` fails on `ok=0` or
+  incidentally on a missing field, and (2) whether `slow=1` can hide a real
+  zero-throughput stall; #1235 asked for a captured run (tick counts +
+  PASS/FAIL lines) so DoD reproducibility is evidence, not trust.
+- **Gate:** added `BT/NT/NR-slow-bytes0` (ok=1, full ticks, `slow=1`, but
+  `bytes=0`) — each fails, so `slow=1` cannot mask zero work. Added
+  `BT/NT/NR-ok0-iso` (every field valid, only `ok=0`), so `ok=0` alone is the
+  failing clause, not an incidental missing-field/distinct failure. `NR-ok0`
+  keeps the realistic refused shape (`n=0 bytes=0 ...`) as the fail-closed line.
+- **Capture:** committed `research/benchmarks/reports/s13-106-gate-capture.txt`
+  with the live q35 TCG serial lines (`BLOCK-THRU ticks=1067904 rate=7`,
+  `NVME-THRU ticks=10410553 rate=1`, `NVME-RAND ticks=6380638 rate=2
+  distinct=16`, `BLOCK-LIVE-LAT`, `NVME-FREE`) plus the targeted gate
+  PASS/FAIL lines. This host produced no `rate=0` line (all rates > 0), so the
+  slow=1 branch is proven by the gate control, and the capture says so.
+- **Expected / Measured (2026-12-07, Win11):** live `UEFI BOOT PASS` on q35
+  TCG; gate control `GATE TEST PASS (299/299)` (+6 cases); `fmt` unaffected.
+- **Alternatives:** rely on the guest `ok=1` gate (`bytes>0 && elapsed>0`) and
+  add no gate cases (rejected: reviewer cannot see the zero-work boundary);
+  commit only a STATUS number (rejected: #1235's reproducibility gap).
+- **Final:** `slow=1` is a work-completion label, not a blank check — zero
+  bytes, zero ticks, or `ok=0` all still fail — and the run is captured in-tree.
