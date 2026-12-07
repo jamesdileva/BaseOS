@@ -9989,3 +9989,30 @@ Format per entry (per `implementation-guide.md` §31):
   commit only a STATUS number (rejected: #1235's reproducibility gap).
 - **Final:** `slow=1` is a work-completion label, not a blank check — zero
   bytes, zero ticks, or `ok=0` all still fail — and the run is captured in-tree.
+
+## S13 #107: auto-generate the S13 gate capture artifact (REVIEW #1238) (2026-12-07)
+
+- **Decision:** replace the hand-authored
+  `research/benchmarks/reports/s13-106-gate-capture.txt` with output from a
+  checked-in generator, `tools/qemu/gen-s13-capture.ps1`.
+- **Why:** REVIEW #1237 residual (b) / TASK #1238: the committed capture was
+  hand-transcribed, so its "reproducible" evidence could drift from what the
+  tools actually print. A reviewer could reproduce the gate half but could not
+  trust the serial half.
+- **What it does:** records HEAD/host/rustc/cargo/QEMU, runs `boot-uefi.ps1`
+  (build + OVMF/QEMU q35 boot), greps `target/qemu-uefi-serial.log` for the
+  gated lines (BLOCK-THRU/NVME-THRU/NVME-RAND/BLOCK-LIVE-LAT/NVME-FREE + Boot
+  summary), embeds a SHA-256 of the whole log, and embeds
+  `test-boot-uefi-gates.ps1` stdout verbatim (full 299-case output, no filtered
+  subset to drift). The rate=0 note is derived from the captured lines, not
+  asserted.
+- **Expected / Measured (2026-12-07, Win11):** generator exits 0; the artifact
+  reports `boot result: exit=0`, `verdict=PASS`, `GATE TEST PASS (299/299)`,
+  live `UEFI BOOT PASS`, and a real serial-log hash. Re-running the helper
+  refreshes it with no manual edits.
+- **Alternatives:** keep the hand-authored file and add a hash only (rejected:
+  still hand-copied); emit a separate companion file beside the canonical one
+  (rejected: two sources, same drift).
+- **Final:** the S13 capture is now tool-generated; re-running the helper
+  refreshes it from real output, closing the "trusting a captured line" gap for
+  the serial half.
