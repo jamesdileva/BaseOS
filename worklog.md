@@ -10090,3 +10090,25 @@ Format per entry (per `implementation-guide.md` §31):
   and `cargo fmt --check` clean.
 - **Final:** `file_start_lba` contract enforced at decode; write atomicity
   honestly documented. No dirs/allocation/crash-consistency creep.
+
+## S14 slice 1 follow-up: fs.rs doc-truth on hardcoded FILE_DATA_LBA (#110/#111) (2026-12-07)
+
+- **Decision:** correct the `fs.rs` prose that claimed I/O *targets* the
+  `file_start_lba` field. In fact `read_file`/`write_file` hardcode
+  `FILE_DATA_LBA`; decode only *pins* the field to it so on-disk metadata
+  cannot silently disagree. Fixed the module doc, the `BadFileStart` variant
+  doc, and the `mount_rejects_wrong_file_start_lba` test comment (which still
+  said "the field is what I/O targets"). Behavior unchanged — comments only.
+- **Why:** the #109 work added the fail-closed `BadFileStart` gate but left
+  three comments asserting the opposite implementation detail. A future reader
+  would believe I/O follows the field and mis-reason about a wrong-start image.
+  This is a DoD "documented" gap: the stale-comment class was found and closed
+  (#110 `824ac42`, residual test comment #111 `0f2aa8b`) but never recorded.
+- **Expected / Measured (2026-12-07, Win11):** comment-only edits; no logic
+  changed. Prior `cargo test -p baseos-kernel --lib` -> 513 passed / 1 ignored
+  still holds; `cargo clippy --all-targets -D warnings` and `cargo fmt --check`
+  clean.
+- **Final:** module doc, `BadFileStart` doc, and the wrong-start test comment
+  all now agree that I/O hardcodes `FILE_DATA_LBA` and decode pins the field.
+  Slice-2 action noted for next start: `fs.rs:248-251` is a redundant
+  always-true check (not a dead binding) — wire or delete it.
