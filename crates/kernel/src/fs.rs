@@ -484,9 +484,10 @@ mod tests {
 
     #[test]
     fn mount_rejects_wrong_file_start_lba() {
-        // A checksum-valid, in-range but wrong start must fail closed rather
-        // than mount and silently ignore on-disk metadata (the field is what
-        // I/O targets). Both an under- and over-shoot of FILE_DATA_LBA.
+        // I/O hardcodes FILE_DATA_LBA (see read_file/write_file), so decode
+        // pins file_start_lba to it. A checksum-valid but mismatched start must
+        // therefore fail closed rather than mount with a metadata field that
+        // I/O ignores. Both an under- and over-shoot of FILE_DATA_LBA.
         for wrong in [0u32, 2u32] {
             let disk = format(RamDisk::<4>::new()).unwrap().into_device();
             let mut sb = Superblock::decode(disk.block(SUPERBLOCK_LBA).unwrap()).unwrap();
