@@ -10016,3 +10016,27 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** the S13 capture is now tool-generated; re-running the helper
   refreshes it from real output, closing the "trusting a captured line" gap for
   the serial half.
+
+## S13 #107 follow-up: self-check the boot-PASS claim (REVIEW #1240 nit) (2026-12-07)
+
+- **Decision:** the generator now asserts `UEFI BOOT PASS` is present (and
+  `UEFI BOOT FAIL` absent) in the captured `boot-uefi.ps1` stdout before writing
+  `CAPTURE OK`, instead of trusting the child exit code alone.
+- **Why:** REVIEW #1240 (approved #107) raised a non-blocking coupling nit: the
+  artifact's "boot PASS" claim rested solely on `boot-uefi.ps1`'s exit
+  contract. Asserting the printed verdict makes the artifact self-checking.
+- **Behaviour:** on a live run, `bootSelfCheckOk` folds the stdout assertion
+  into the final `CAPTURE FAIL` decision and is recorded as
+  `- boot self-check: UEFI BOOT PASS present ...`. `-SkipBoot` cannot re-verify
+  a boot, so it records `skipped (-SkipBoot, boot not re-verified)` and the
+  artifact still says `boot result: skipped`, never claiming a live boot.
+- **Expected / Measured (2026-12-07, Win11):** full generator run exits 0 with
+  `CAPTURE OK (boot PASS, gate PASS)`, artifact shows `boot result: exit=0`,
+  `boot self-check: UEFI BOOT PASS present in boot stdout (UEFI BOOT FAIL
+  absent)`, `GATE TEST PASS (299/299)`, real serial hash; `-SkipBoot` path exits
+  0 and records the honest skipped self-check.
+- **Alternatives:** keep exit-code-only trust (rejected: the exact nit);
+  require the line in the serial log (rejected: `UEFI BOOT PASS` is boot-script
+  stdout, not a guest serial line).
+- **Final:** the gate capture's boot-PASS claim is now internally checked, not
+  inferred from an exit code.

@@ -11,7 +11,9 @@
   It:
     1. records the current HEAD, host OS, and rustc/cargo/QEMU versions;
     2. runs tools/qemu/boot-uefi.ps1 (unless -SkipBoot), which builds the guest,
-       boots OVMF/QEMU q35, and writes target/qemu-uefi-serial.log;
+       boots OVMF/QEMU q35, and writes target/qemu-uefi-serial.log; the boot
+       stdout is also asserted to carry the `UEFI BOOT PASS` line (and no
+       `UEFI BOOT FAIL`) so the boot-PASS claim does not rest on exit code alone;
     3. greps that serial log for the gated lines
        (BLOCK-THRU/NVME-THRU/NVME-RAND/BLOCK-LIVE-LAT/NVME-FREE + Boot summary)
        and embeds a SHA-256 of the whole log;
@@ -90,6 +92,24 @@ if ($SkipBoot) {
   $bootExit = $bootRun.ExitCode
 }
 
+# Self-check the boot-PASS claim from boot-uefi.ps1's stdout, not its exit code
+# alone (REVIEW #1240 nit): exit 0 with no `UEFI BOOT PASS` line would otherwise
+# be accepted on trust. -SkipBoot cannot re-verify a boot, so it stays explicit.
+$bootPassMarker = "UEFI BOOT PASS"
+$bootFailMarker = "UEFI BOOT FAIL"
+$bootSelfCheck = "skipped (-SkipBoot, boot not re-verified)"
+$bootSelfCheckOk = $true
+if (-not $SkipBoot) {
+  $bootPassedStdout = @($bootOut | Where-Object { $_.Trim() -eq $bootPassMarker }).Count -gt 0
+  $bootFailedStdout = @($bootOut | Where-Object { $_.Trim() -eq $bootFailMarker }).Count -gt 0
+  $bootSelfCheckOk = $bootPassedStdout -and (-not $bootFailedStdout)
+  $bootSelfCheck = if ($bootSelfCheckOk) {
+    "$bootPassMarker present in boot stdout ($bootFailMarker absent)"
+  } else {
+    "MISSING ($bootPassMarker present=$bootPassedStdout, $bootFailMarker present=$bootFailedStdout)"
+  }
+}
+
 # --- 2. Serial gated lines + hash -------------------------------------------
 $serialLines = @()
 $serialHash = "missing"
@@ -139,6 +159,7 @@ $lines += "    powershell -File tools/qemu/test-boot-uefi-gates.ps1"
 $lines += "- serial log: target/qemu-uefi-serial.log sha256=$serialHash"
 $bootResultText = if ($SkipBoot) { "skipped (-SkipBoot, reused serial log)" } else { "exit=$bootExit" }
 $lines += "- boot result: $bootResultText"
+$lines += "- boot self-check: $bootSelfCheck"
 $lines += ""
 $lines += "Live guest serial lines (target/qemu-uefi-serial.log)"
 if ($serialLines.Count -gt 0) { $lines += $serialLines }
@@ -168,8 +189,8 @@ $content = ($lines -join "`n") + "`n"
 [System.IO.File]::WriteAllText($outFile, $content, (New-Object System.Text.UTF8Encoding($false)))
 Write-Output "Wrote $outFile"
 
-if ($bootExit -ne 0 -or $gateExit -ne 0) {
-  Write-Output "CAPTURE FAIL (boot exit=$bootExit, gate verdict=$gateVerdict)"
+if ($bootExit -ne 0 -or $gateExit -ne 0 -or -not $bootSelfCheckOk) {
+  Write-Output "CAPTURE FAIL (boot exit=$bootExit, boot self-check=$bootSelfCheck, gate verdict=$gateVerdict)"
   exit 1
 }
 if ($SkipBoot) {
