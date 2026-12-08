@@ -1142,6 +1142,150 @@ pub fn compare_direct_io<S: DirectSource>(
     })
 }
 
+/// One queue depth's row in an S15 slice4 queue-depth sweep.
+///
+/// Every field is an exact mechanics count at that depth over the same read
+/// workload: no timing is measured and no speedup is claimed. `peak_in_flight`
+/// is read from the live [`RequestQueue`] rather than recomputed, so a depth
+/// that failed to fill would show up as a short peak instead of being papered
+/// over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthSweepEntry {
+    /// Queue depth for this row (`1..=MAX_REQUESTS`).
+    pub depth: u64,
+    /// Submission batches issued (`ceil(iterations / depth)`).
+    pub batches: u64,
+    /// Reads in the final partial batch (`iterations % depth`; `0` = exact).
+    pub tail: u64,
+    /// Largest number of requests the queue held at once.
+    pub peak_in_flight: u64,
+    /// Reads executed (identical across every depth).
+    pub reads: u64,
+    /// Bytes transferred (identical across every depth).
+    pub bytes: u64,
+}
+
+/// Result of a queue-depth sweep (S15 slice4).
+///
+/// Runs the identical read workload once per legal depth `1..=MAX_REQUESTS` and
+/// reports the queue-mechanics cost of each. `entries[d]` is depth `d + 1`;
+/// every depth issues the same LBA sequence and byte count, so the only thing
+/// that changes across rows is how many batches the work splits into and how
+/// deep the queue gets. This is a harness, not a performance claim: the host
+/// models no device latency or overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthSweep {
+    /// Reads issued at every depth.
+    pub iterations: u64,
+    /// Bytes transferred at every depth.
+    pub bytes: u64,
+    /// One entry per index `0..MAX_REQUESTS`, where index `d` is depth `d + 1`.
+    pub entries: [DepthSweepEntry; MAX_REQUESTS],
+}
+
+/// Sweep queue depths `1..=MAX_REQUESTS` over one identical read workload
+/// (S15 slice4, host-verifiable).
+///
+/// For each depth the harness fills a [`RequestQueue`] with up to `depth` reads,
+/// drains them FIFO (each `read` performs one whole-block transfer into `buf`),
+/// then repeats until `iterations` reads have run. Every depth issues the same
+/// LBA sequence and byte count; only the batching changes. Because execution is
+/// synchronous, reusing ids `0..batch` after a drain is legal (the previous
+/// batch is fully popped first).
+///
+/// Refusals mirror [`bench_reads_with`]: `block_size == 0` →
+/// [`BlockError::InvalidGeometry`], `buf.len() != block_size` →
+/// [`BlockError::BufferSize`], zero geometry → [`BlockError::OutOfRange`]. A
+/// zero-iteration run issues no read (and does not validate `start_lba`),
+/// mirroring [`compare_io_schedule`]. The first device error aborts
+/// fail-closed, so no later read is issued.
+pub fn compare_queue_depth<F>(
+    block_size: usize,
+    block_count: u64,
+    start_lba: u64,
+    iterations: u64,
+    buf: &mut [u8],
+    mut read: F,
+) -> Result<DepthSweep, BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+{
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf.len() != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    // Empty load precedes the start bounds check exactly as in
+    // `compare_io_schedule`: with no read issued `start_lba` is never
+    // dereferenced, so an out-of-range start is accepted.
+    if iterations != 0 && start_lba >= block_count {
+        return Err(BlockError::OutOfRange);
+    }
+
+    let bytes = iterations.saturating_mul(block_size as u64);
+    let empty = DepthSweepEntry {
+        depth: 0,
+        batches: 0,
+        tail: 0,
+        peak_in_flight: 0,
+        reads: 0,
+        bytes: 0,
+    };
+    let mut entries = [empty; MAX_REQUESTS];
+
+    let mut depth = 1u64;
+    while depth <= MAX_REQUESTS as u64 {
+        let mut queue = RequestQueue::new();
+        let mut done = 0u64;
+        let mut batches = 0u64;
+        let mut peak_in_flight = 0u64;
+        while done < iterations {
+            let batch = core::cmp::min(depth, iterations - done);
+            let mut k = 0u64;
+            while k < batch {
+                let offset = done.checked_add(k).ok_or(BlockError::OutOfRange)?;
+                let lba = workload_lba(start_lba, offset, block_count)?;
+                queue.submit(Request {
+                    id: k,
+                    op: RequestOp::Read,
+                    lba,
+                })?;
+                k += 1;
+            }
+            peak_in_flight = core::cmp::max(peak_in_flight, queue.len() as u64);
+            let mut drained = 0u64;
+            while drained < batch {
+                let completion = queue
+                    .execute_next_with(buf, |_, lba, b| read(lba, b))
+                    .ok_or(BlockError::OutOfRange)?;
+                completion.result?;
+                drained += 1;
+            }
+            batches += 1;
+            done += batch;
+        }
+        entries[(depth - 1) as usize] = DepthSweepEntry {
+            depth,
+            batches,
+            tail: iterations % depth,
+            peak_in_flight,
+            reads: iterations,
+            bytes,
+        };
+        depth += 1;
+    }
+
+    Ok(DepthSweep {
+        iterations,
+        bytes,
+        entries,
+    })
+}
+
 /// Deterministic seed for the random-read LBA generator (S13 slice10). Fixed so
 /// the same boot always issues the same LBA sequence, keeping the run
 /// reproducible; zero is remapped by [`RandomLba::new`] because xorshift is
@@ -2347,6 +2491,116 @@ mod tests {
             Err(BlockError::Device)
         );
         assert_eq!(src.calls(), 5, "direct arm stops on its first error");
+    }
+
+    #[test]
+    fn compare_queue_depth_sweep_reports_batches_and_peak() {
+        // S15 slice4: every depth reads the same workload; only the batch split
+        // and the observed queue fill change. `peak_in_flight` comes from the
+        // live queue, so a depth that failed to fill would fail this assertion.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let iterations = 10u64;
+        let result =
+            compare_queue_depth(BLOCK_SIZE, 4, 3, iterations, &mut buf, |_, _| Ok(())).unwrap();
+
+        assert_eq!(result.iterations, iterations);
+        assert_eq!(result.bytes, iterations * BLOCK_SIZE as u64);
+        for (i, entry) in result.entries.iter().enumerate() {
+            let depth = i as u64 + 1;
+            assert_eq!(entry.depth, depth);
+            assert_eq!(
+                entry.peak_in_flight,
+                core::cmp::min(depth, iterations),
+                "depth {depth} fills to min(depth, iterations)"
+            );
+            assert_eq!(entry.batches, iterations.div_ceil(depth));
+            assert_eq!(entry.tail, iterations % depth);
+            assert_eq!(entry.reads, iterations);
+            assert_eq!(entry.bytes, result.bytes);
+        }
+    }
+
+    #[test]
+    fn compare_queue_depth_issues_identical_lbas_at_every_depth() {
+        // Same LBA sequence at every depth: batching must not change the work.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let iterations = 10usize;
+        let mut lbas = [0u64; 10 * MAX_REQUESTS];
+        let mut calls = 0usize;
+        compare_queue_depth(BLOCK_SIZE, 4, 3, iterations as u64, &mut buf, |lba, _| {
+            lbas[calls] = lba;
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(calls, iterations * MAX_REQUESTS);
+        let first = &lbas[..iterations];
+        for row in 0..MAX_REQUESTS {
+            assert_eq!(
+                &lbas[row * iterations..(row + 1) * iterations],
+                first,
+                "depth {} issues the same LBA sequence",
+                row + 1
+            );
+        }
+    }
+
+    #[test]
+    fn compare_queue_depth_zero_iterations_is_empty_and_skips_start_check() {
+        // `start_lba = 99` on a 4-block device is accepted: an empty load reads
+        // nothing, mirroring compare_io_schedule.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        let result = compare_queue_depth(BLOCK_SIZE, 4, 99, 0, &mut buf, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.bytes, 0);
+        for (i, entry) in result.entries.iter().enumerate() {
+            assert_eq!(entry.depth, i as u64 + 1);
+            assert_eq!(entry.reads, 0);
+            assert_eq!(entry.batches, 0);
+            assert_eq!(entry.peak_in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn compare_queue_depth_refuses_bad_geometry_buffer_and_start() {
+        let mut short = [0u8; BLOCK_SIZE - 1];
+        assert_eq!(
+            compare_queue_depth(0, 4, 0, 1, &mut [0u8; BLOCK_SIZE], |_, _| Ok(())),
+            Err(BlockError::InvalidGeometry)
+        );
+        assert_eq!(
+            compare_queue_depth(BLOCK_SIZE, 4, 0, 1, &mut short, |_, _| Ok(())),
+            Err(BlockError::BufferSize)
+        );
+        assert_eq!(
+            compare_queue_depth(BLOCK_SIZE, 0, 0, 1, &mut [0u8; BLOCK_SIZE], |_, _| Ok(())),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_queue_depth(BLOCK_SIZE, 4, 4, 1, &mut [0u8; BLOCK_SIZE], |_, _| Ok(())),
+            Err(BlockError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn compare_queue_depth_first_error_aborts_sweep() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        assert_eq!(
+            compare_queue_depth(BLOCK_SIZE, 4, 0, 4, &mut buf, |_, _| {
+                calls += 1;
+                Err(BlockError::Device)
+            }),
+            Err(BlockError::Device)
+        );
+        assert_eq!(calls, 1, "the first device error aborts before more work");
     }
 
     #[test]

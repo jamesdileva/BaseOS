@@ -10275,3 +10275,52 @@ Format per entry (per `implementation-guide.md` §31):
   the host over the real block geometry. Live direct-I/O measurement, guest DMA
   wiring, and the remaining S15 depth items stay open. Also fixed the
   pre-existing missing trailing newline in this file while editing.
+
+## S15 slice 4: queue-depth sweep harness (2026-12-07)
+
+- **Decision:** add `compare_queue_depth` plus `DepthSweepEntry`/`DepthSweep` to
+  `block.rs` (host-only, no guest wiring). It sweeps every legal depth
+  `1..=MAX_REQUESTS` over one identical read workload, filling a `RequestQueue`
+  to `depth`, draining it FIFO, then repeating. `entries[d]` is depth `d + 1`.
+- **Why:** S15 lists queue depth after interrupts/polling/batching/direct I/O.
+  Running the same LBA sequence at every depth makes "identical issued work" a
+  structural property and isolates the only thing depth changes: the batch split
+  and how deep the queue gets.
+- **Evidence, not tautology:** `peak_in_flight` is observed from the live
+  `queue.len()` after each submit batch, not recomputed from the requested
+  depth, so a depth that failed to fill would report a short peak and fail the
+  tests. `batches` is loop-counted and `tail = iterations % depth` is reported
+  separately, making the batching trade-off falsifiable on the host. No
+  tick/wall-clock is measured and no speedup is claimed (the host models no
+  device latency or overlap).
+- **Refusals:** `block_size == 0` -> `InvalidGeometry`, `buf.len() != block_size`
+  -> `BufferSize`, zero geometry -> `OutOfRange`. The `iterations == 0` early
+  path precedes the `start_lba` bounds check exactly as in
+  `compare_io_schedule`, so an out-of-range start is accepted on an empty load.
+  The first device error aborts fail-closed (`calls == 1`).
+- **Alternatives:** sweep a caller-supplied subset of depths (rejected: the full
+  `1..=MAX_REQUESTS` range is bounded and is the honest "depth evidence" the
+  roadmap asks for); reuse `compare_completion_delivery` (rejected: that compares
+  delivery cadence at one depth, not depth scaling); report a fabricated
+  bytes/tick at each depth (rejected: no device cost on the host, so it would be
+  a fake speedup).
+- **Tests (5 new):** `compare_queue_depth_sweep_reports_batches_and_peak`
+  (iterations=10; each depth's `peak_in_flight == min(depth, iterations)`,
+  `batches == iterations.div_ceil(depth)`, `tail == iterations % depth`, equal
+  reads/bytes); `compare_queue_depth_issues_identical_lbas_at_every_depth`
+  (recording accessor: `calls == iterations * MAX_REQUESTS` and every depth's
+  LBA slice equals depth 1's); `compare_queue_depth_zero_iterations_is_empty_
+  and_skips_start_check` (no call, out-of-range start accepted);
+  `compare_queue_depth_refuses_bad_geometry_buffer_and_start` (zero block size,
+  short buffer, zero block count, out-of-range start);
+  `compare_queue_depth_first_error_aborts_sweep` (`calls == 1`).
+- **Expected / Measured (2026-12-07, Win11):** `cargo test -p baseos-kernel
+  --lib` -> 533 passed / 0 failed / 1 ignored (was 528, +5); `cargo fmt --all --
+  --check` clean; `cargo clippy -p baseos-kernel --all-targets -- -D warnings`
+  clean. Host-only slice: no guest/QEMU change.
+- **Final:** queue depth is now a reproducible mechanics harness on the host,
+  completing the S15 ``Work`` list (interrupts/polling, batching, direct I/O,
+  zero-copy, queue depth). Remaining S15 depth is live measurement + guest DMA
+  wiring, which stays open for a later slice. Non-blocking REVIEW #1275 note
+  (zero-copy `direct_copied_bytes` is "0 by construction, not measured") is
+  recorded for when live direct-I/O lands; not changed here.
