@@ -488,6 +488,13 @@ where
 /// submission/execution interleaving differs. The harness reports both
 /// [`BenchResult`]s so a caller can compare depth trade-offs on measured
 /// ticks. It is a harness, not a performance claim.
+///
+/// Timing caveat: the batched arm is fully synchronous — it submits up to
+/// `depth` requests, then drains them with no overlap — so its `elapsed` and
+/// `bytes_per_tick` include submission and extra clock calls. The two arms are
+/// therefore NOT comparable field-by-field (the batched arm reads slower by
+/// construction); only the issued work (LBA sequence, byte count, per-op
+/// latency count) is comparable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleCompare {
     /// One read issued and completed before the next (`bench_reads_with`).
@@ -1455,6 +1462,40 @@ mod tests {
             Err(BlockError::Device)
         );
         assert_eq!(calls, 1, "the first device error aborts the sequential arm");
+    }
+
+    #[test]
+    fn compare_io_schedule_propagates_error_during_batched_drain() {
+        // REVIEW #1262 F1: the sequential arm succeeds so control reaches the
+        // batched arm; the next read fails mid-drain, exercising the
+        // `completion.result?` path and proving the drain stops immediately
+        // instead of running the rest of the batch.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        let iterations = 4u64;
+        let result = compare_io_schedule(
+            BLOCK_SIZE,
+            4,
+            0,
+            iterations,
+            2,
+            &mut buf,
+            |_, _| {
+                calls += 1;
+                if u64::from(calls) > iterations {
+                    Err(BlockError::Device)
+                } else {
+                    Ok(())
+                }
+            },
+            || 0,
+        );
+        assert_eq!(result, Err(BlockError::Device));
+        assert_eq!(
+            calls,
+            iterations as u32 + 1,
+            "batched drain stops on the first errored completion"
+        );
     }
 
     #[test]
