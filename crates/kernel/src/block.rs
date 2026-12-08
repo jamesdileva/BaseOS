@@ -956,6 +956,192 @@ where
     })
 }
 
+/// Zero-copy read source for the S15 slice3 direct-I/O harness.
+///
+/// Unlike [`BlockDevice::read_block`], which copies a block into a caller buffer,
+/// [`Self::direct_block`] hands back a borrowed view of the device's bytes so a
+/// consumer can process them in place with no intermediate copy. It is
+/// deliberately separate from [`BlockDevice`] so the copy-vs-direct comparison
+/// can drive both arms over the *same* underlying source and prove they issue
+/// identical reads.
+///
+/// `direct_block` must validate its own bounds and return
+/// [`BlockError::OutOfRange`] rather than panicking (the [`RamDisk`] impl does).
+/// The harness additionally refuses a view whose length is not the device block
+/// size.
+pub trait DirectSource {
+    /// Block size in bytes (must be > 0 for any read to succeed).
+    fn direct_block_size(&self) -> usize;
+
+    /// Total addressable blocks.
+    fn direct_block_count(&self) -> u64;
+
+    /// Borrow block `lba` in place (no copy).
+    fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError>;
+}
+
+impl<const BLOCKS: usize> DirectSource for RamDisk<BLOCKS> {
+    fn direct_block_size(&self) -> usize {
+        BLOCK_SIZE
+    }
+
+    fn direct_block_count(&self) -> u64 {
+        BLOCKS as u64
+    }
+
+    fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError> {
+        if BLOCK_SIZE == 0 {
+            return Err(BlockError::InvalidGeometry);
+        }
+        if lba >= self.direct_block_count() {
+            return Err(BlockError::OutOfRange);
+        }
+        RamDisk::block(self, lba).ok_or(BlockError::OutOfRange)
+    }
+}
+
+/// Copies the zero-copy direct-I/O arm performs per block.
+///
+/// This is a **declared model property, not a measurement**: the host does not
+/// instrument `memcpy`, so the zero-copy claim is that the direct arm hands the
+/// device bytes to the consumer by reference and, by construction, performs no
+/// per-block copy. The harness tests pin it through
+/// [`DirectIoCompare::direct_copied_bytes`].
+pub const ZERO_COPY_COPIES_PER_BLOCK: u64 = 0;
+
+/// Result of a copy-vs-direct (zero-copy) I/O comparison (S15 slice3).
+///
+/// Both arms issue the identical read workload (same LBA sequence, same byte
+/// count) over the same [`DirectSource`]; only copy mechanics differ. Every field
+/// is an exact mechanics count — no timing is measured and no speedup is claimed
+/// (the host models no device latency or transfer cost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectIoCompare {
+    /// Reads issued (same in both arms).
+    pub iterations: u64,
+    /// Block bytes delivered (same in both arms).
+    pub bytes: u64,
+    /// Device block size in bytes.
+    pub block_size: usize,
+    /// Whole-block copies performed by the copy arm (`== iterations`).
+    pub copies: u64,
+    /// Bytes copied by the copy arm (`== bytes`).
+    pub copied_bytes: u64,
+    /// Reads served by reference in the direct arm (`== iterations`).
+    pub direct_reads: u64,
+    /// Bytes observed by reference in the direct arm (`== bytes`).
+    pub direct_bytes: u64,
+    /// Bytes the direct arm copied (`== 0`, see [`ZERO_COPY_COPIES_PER_BLOCK`]).
+    pub direct_copied_bytes: u64,
+}
+
+/// Workload LBA for read `offset`, wrapping within `[0, block_count)` and
+/// refusing an overflowing `start_lba + offset` (no silent wrap).
+fn workload_lba(start_lba: u64, offset: u64, block_count: u64) -> Result<u64, BlockError> {
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    Ok(start_lba
+        .checked_add(offset)
+        .ok_or(BlockError::OutOfRange)?
+        % block_count)
+}
+
+/// Compare a copy-based read path against a direct-I/O / zero-copy candidate
+/// over the same workload (S15 slice3, host-verifiable).
+///
+/// The copy arm reads each block via [`DirectSource::direct_block`] and copies it into
+/// `buf` (a whole-block transfer into the caller buffer). The direct arm reads
+/// the same blocks in the same order via [`DirectSource::direct_block`] but consumes the
+/// borrowed bytes in place, copying nothing. Because both arms drive the same
+/// source with the same LBA sequence, they issue identical reads; only the copy
+/// mechanics differ.
+///
+/// Refusals mirror [`bench_reads_with`]: `block_size == 0` →
+/// [`BlockError::InvalidGeometry`], `buf.len() != block_size` →
+/// [`BlockError::BufferSize`], zero geometry → [`BlockError::OutOfRange`]. A
+/// zero-iteration run is empty in both arms and accepts an out-of-range
+/// `start_lba` (nothing is read), mirroring [`compare_io_schedule`]. The first
+/// source error aborts fail-closed, so no later read is issued.
+pub fn compare_direct_io<S: DirectSource>(
+    source: &S,
+    start_lba: u64,
+    iterations: u64,
+    buf: &mut [u8],
+) -> Result<DirectIoCompare, BlockError> {
+    let block_size = source.direct_block_size();
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf.len() != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    let block_count = source.direct_block_count();
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    // Empty load precedes the start bounds check exactly as in
+    // `compare_io_schedule` -> `bench_reads_with`: with no read issued
+    // `start_lba` is never dereferenced, so an out-of-range start is accepted.
+    if iterations == 0 {
+        return Ok(DirectIoCompare {
+            iterations: 0,
+            bytes: 0,
+            block_size,
+            copies: 0,
+            copied_bytes: 0,
+            direct_reads: 0,
+            direct_bytes: 0,
+            direct_copied_bytes: 0,
+        });
+    }
+    if start_lba >= block_count {
+        return Err(BlockError::OutOfRange);
+    }
+
+    // Copy arm: device bytes -> caller buffer, one copy per block.
+    let mut i = 0u64;
+    while i < iterations {
+        let lba = workload_lba(start_lba, i, block_count)?;
+        let block = source.direct_block(lba)?;
+        if block.len() != block_size {
+            return Err(BlockError::BufferSize);
+        }
+        buf.copy_from_slice(block);
+        i += 1;
+    }
+
+    // Direct arm: the same blocks consumed by reference, no copy.
+    let mut direct_reads = 0u64;
+    let mut direct_bytes = 0u64;
+    let mut direct_copied_bytes = 0u64;
+    let mut i = 0u64;
+    while i < iterations {
+        let lba = workload_lba(start_lba, i, block_count)?;
+        let block = source.direct_block(lba)?;
+        if block.len() != block_size {
+            return Err(BlockError::BufferSize);
+        }
+        direct_reads += 1;
+        direct_bytes = direct_bytes.saturating_add(block.len() as u64);
+        direct_copied_bytes = direct_copied_bytes
+            .saturating_add((block.len() as u64).saturating_mul(ZERO_COPY_COPIES_PER_BLOCK));
+        i += 1;
+    }
+
+    let bytes = iterations.saturating_mul(block_size as u64);
+    Ok(DirectIoCompare {
+        iterations,
+        bytes,
+        block_size,
+        copies: iterations,
+        copied_bytes: bytes,
+        direct_reads,
+        direct_bytes,
+        direct_copied_bytes,
+    })
+}
+
 /// Deterministic seed for the random-read LBA generator (S13 slice10). Fixed so
 /// the same boot always issues the same LBA sequence, keeping the run
 /// reproducible; zero is remapped by [`RandomLba::new`] because xorshift is
@@ -1993,6 +2179,174 @@ mod tests {
         assert_eq!(result.bytes, 0);
         assert_eq!(result.polling_polls, 0);
         assert_eq!(result.deferred_releases, 0);
+    }
+
+    struct RecordingSource {
+        data: [[u8; BLOCK_SIZE]; 8],
+        calls: core::cell::Cell<u64>,
+        lbas: core::cell::RefCell<[u64; 40]>,
+        fail_from: Option<u64>,
+    }
+
+    impl RecordingSource {
+        fn new(fail_from: Option<u64>) -> Self {
+            let mut data = [[0u8; BLOCK_SIZE]; 8];
+            let mut b = 0usize;
+            while b < data.len() {
+                data[b][0] = b as u8;
+                b += 1;
+            }
+            Self {
+                data,
+                calls: core::cell::Cell::new(0),
+                lbas: core::cell::RefCell::new([0u64; 40]),
+                fail_from,
+            }
+        }
+
+        fn calls(&self) -> u64 {
+            self.calls.get()
+        }
+    }
+
+    impl DirectSource for RecordingSource {
+        fn direct_block_size(&self) -> usize {
+            BLOCK_SIZE
+        }
+
+        fn direct_block_count(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if let Some(fail_from) = self.fail_from {
+                if n >= fail_from {
+                    return Err(BlockError::Device);
+                }
+            }
+            let idx = usize::try_from(lba).map_err(|_| BlockError::OutOfRange)?;
+            let block = self.data.get(idx).ok_or(BlockError::OutOfRange)?;
+            self.lbas.borrow_mut()[n as usize] = lba;
+            Ok(block.as_slice())
+        }
+    }
+
+    #[test]
+    fn compare_direct_io_issues_identical_work_in_both_arms() {
+        // S15 slice3: the direct/zero-copy arm must read the exact same LBA
+        // sequence and byte count as the copy arm; only copy mechanics differ.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let src = RecordingSource::new(None);
+        let result = compare_direct_io(&src, 3, 10, &mut buf).unwrap();
+
+        assert_eq!(src.calls(), 20, "both arms read ten blocks");
+        let lbas = src.lbas.borrow();
+        assert_eq!(&lbas[..10], &lbas[10..20], "identical LBA sequence");
+        assert_eq!(result.iterations, 10);
+        assert_eq!(result.bytes, 10 * BLOCK_SIZE as u64);
+        assert_eq!(result.block_size, BLOCK_SIZE);
+        assert_eq!(result.copies, 10, "one copy per block in the copy arm");
+        assert_eq!(result.copied_bytes, result.bytes);
+        assert_eq!(result.direct_reads, 10, "one read per block in direct arm");
+        assert_eq!(result.direct_bytes, result.bytes);
+        assert_eq!(ZERO_COPY_COPIES_PER_BLOCK, 0);
+        assert_eq!(
+            result.direct_copied_bytes, 0,
+            "zero-copy arm copies nothing"
+        );
+        // The copy arm really moved the last block's bytes into `buf`
+        // (start 3, ten reads over an 8-block device -> last lba 4).
+        assert_eq!(buf[0], 4);
+    }
+
+    #[test]
+    fn compare_direct_io_zero_iterations_is_empty() {
+        // `start_lba = 99` out of an 8-block device is accepted on purpose:
+        // with zero iterations no read is issued, mirroring compare_io_schedule.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let src = RecordingSource::new(None);
+        let result = compare_direct_io(&src, 99, 0, &mut buf).unwrap();
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.bytes, 0);
+        assert_eq!(result.copies, 0);
+        assert_eq!(result.direct_reads, 0);
+        assert_eq!(src.calls(), 0, "no block is read");
+    }
+
+    #[test]
+    fn compare_direct_io_refuses_bad_geometry_buffer_and_start() {
+        struct ZeroBlocks;
+        impl DirectSource for ZeroBlocks {
+            fn direct_block_size(&self) -> usize {
+                BLOCK_SIZE
+            }
+            fn direct_block_count(&self) -> u64 {
+                0
+            }
+            fn direct_block(&self, _lba: u64) -> Result<&[u8], BlockError> {
+                Ok(&[])
+            }
+        }
+        struct ZeroBlockSize;
+        impl DirectSource for ZeroBlockSize {
+            fn direct_block_size(&self) -> usize {
+                0
+            }
+            fn direct_block_count(&self) -> u64 {
+                8
+            }
+            fn direct_block(&self, _lba: u64) -> Result<&[u8], BlockError> {
+                Ok(&[])
+            }
+        }
+
+        let mut short = [0u8; BLOCK_SIZE - 1];
+        assert_eq!(
+            compare_direct_io(&RamDisk::<4>::new(), 0, 4, &mut short),
+            Err(BlockError::BufferSize)
+        );
+        assert_eq!(
+            compare_direct_io(&RamDisk::<4>::new(), 4, 4, &mut [0u8; BLOCK_SIZE]),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_direct_io(&ZeroBlocks, 0, 0, &mut [0u8; BLOCK_SIZE]),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_direct_io(&ZeroBlockSize, 0, 1, &mut [0u8; BLOCK_SIZE]),
+            Err(BlockError::InvalidGeometry)
+        );
+    }
+
+    #[test]
+    fn compare_direct_io_first_error_aborts_copy_arm() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let src = RecordingSource::new(Some(0));
+        assert_eq!(
+            compare_direct_io(&src, 0, 4, &mut buf),
+            Err(BlockError::Device)
+        );
+        assert_eq!(
+            src.calls(),
+            1,
+            "the first source error aborts before more work is issued"
+        );
+    }
+
+    #[test]
+    fn compare_direct_io_propagates_error_in_direct_arm() {
+        // Copy arm reads four blocks (calls 0..4); the direct arm's first call
+        // (n == 4) fails, proving the direct arm aborts on its first error too.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let src = RecordingSource::new(Some(4));
+        assert_eq!(
+            compare_direct_io(&src, 0, 4, &mut buf),
+            Err(BlockError::Device)
+        );
+        assert_eq!(src.calls(), 5, "direct arm stops on its first error");
     }
 
     #[test]

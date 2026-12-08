@@ -10220,3 +10220,58 @@ Format per entry (per `implementation-guide.md` §31):
   const is now test-pinned and no longer described as an API default, and the
   empty-load `start_lba` precedence is documented as an intentional mirror of
   `compare_io_schedule`. No behavior change.
+
+## S15 slice 3: direct-I/O / zero-copy candidate harness (2026-12-07)
+
+- **Decision:** add `DirectSource` + `compare_direct_io` to `block.rs` (host-only,
+  no guest wiring). `DirectSource::direct_block(lba) -> Result<&[u8]>` hands back
+  a borrowed view of a block (no copy), deliberately separate from
+  `BlockDevice::read_block` (which copies into a caller buffer). The methods are
+  named `direct_*` rather than `block_size`/`block_count`/`block` so the two
+  traits can be implemented on `RamDisk` without making every existing
+  `disk.block_count()` call site ambiguous. `compare_direct_io` runs the same
+  read workload through two consumers of one source: the copy arm copies each
+  block into `buf`, the direct arm observes the same bytes by reference and
+  copies nothing.
+- **Why:** S15 asks for direct I/O and zero-copy candidates after
+  interrupts/polling/batching/depth. Driving both arms from the *same*
+  `DirectSource` with the same LBA sequence makes "identical issued work" a
+  structural property, not just a test observation. All reported counts
+  (`copies`, `copied_bytes`, `direct_reads`, `direct_bytes`,
+  `direct_copied_bytes`) are exact mechanics; no tick/wall-clock is measured and
+  no speedup is claimed (the host models no device latency/transfer cost).
+  `ZERO_COPY_COPIES_PER_BLOCK = 0` is a declared model property (the host does
+  not instrument `memcpy`), test-pinned via `direct_copied_bytes == 0`.
+- **Refusals:** `block_size == 0` -> `InvalidGeometry`, `buf.len() != block_size`
+  -> `BufferSize`, zero geometry -> `OutOfRange`. The `iterations == 0` early
+  return precedes the `start_lba` bounds check exactly as in
+  `compare_io_schedule`/`compare_completion_delivery`: with no read issued
+  `start_lba` is never dereferenced, so an out-of-range start is accepted on an
+  empty load. The first source error aborts fail-closed (`calls == 1` in the copy
+  arm, `iterations + 1` when only the direct arm errors), so no later read is
+  issued.
+- **Alternatives:** implement `DirectSource` with the same method names as
+  `BlockDevice` (rejected: E0034 ambiguity at every existing `RamDisk`
+  call site); a cached two-copy buffered model (rejected: not what this layer
+  does - `read_block` is a single copy, so the copy arm copies once and this is
+  stated rather than inflated); compare arm tick counts as a speedup (rejected:
+  host has no device cost to measure); wire the live NVMe queue (rejected:
+  S14/S15 harnesses stay host-only).
+- **Tests (5 new):** `compare_direct_io_issues_identical_work_in_both_arms`
+  (identical 10-LBA sequence via a recording source, `calls == 20`,
+  `copies == direct_reads == iterations`, `copied_bytes == direct_bytes ==
+  bytes`, `direct_copied_bytes == 0`, and `buf` really received the last block);
+  `compare_direct_io_zero_iterations_is_empty` (no source call on an empty load,
+  out-of-range start accepted); `compare_direct_io_refuses_bad_geometry_buffer_
+  and_start` (short buffer, out-of-range start, zero block count, zero block
+  size); `compare_direct_io_first_error_aborts_copy_arm` (`calls == 1`);
+  `compare_direct_io_propagates_error_in_direct_arm` (copy arm succeeds, direct
+  arm aborts on its first error, `calls == iterations + 1`).
+- **Expected / Measured (2026-12-07, Win11):** `cargo test -p baseos-kernel
+  --lib` -> 528 passed / 0 failed / 1 ignored (was 523, +5); `cargo fmt --all --
+  --check` clean; `cargo clippy -p baseos-kernel --all-targets -- -D warnings`
+  clean. Host-only slice: no guest/QEMU change.
+- **Final:** copy vs direct/zero-copy is now a reproducible mechanics harness on
+  the host over the real block geometry. Live direct-I/O measurement, guest DMA
+  wiring, and the remaining S15 depth items stay open. Also fixed the
+  pre-existing missing trailing newline in this file while editing.
