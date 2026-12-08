@@ -613,13 +613,16 @@ where
     })
 }
 
-/// Declared per-tick completion budget `K` for the S15 slice2 deferred arm.
+/// Reference per-tick completion budget `K` for the S15 slice2 deferred arm.
 ///
 /// The deferred arm releases at most this many completions per explicit
 /// tick-boundary [`CompletionQueue::release`] call. It is an injected, declared
 /// harness constant, not a measured device property: the host has no interrupt
 /// to coalesce, so `K` is chosen, not observed (see
 /// [`compare_completion_delivery`]).
+///
+/// This is a reference value, **not** an API default: every caller passes its
+/// own `release_budget` (`K`), and the harness tests pin this constant.
 pub const DEFERRED_RELEASE_BUDGET: u64 = 2;
 
 /// Host stand-in for a device completion queue (S15 slice2).
@@ -874,6 +877,9 @@ where
     if release_budget == 0 {
         return Err(BlockError::OutOfRange);
     }
+    // Empty-load early return precedes the `start_lba` bounds check, matching
+    // `compare_io_schedule` -> `bench_reads_with` exactly: with no reads issued
+    // `start_lba` is never dereferenced, so an out-of-range start is accepted.
     if iterations == 0 {
         return Ok(CompletionCompare {
             iterations: 0,
@@ -1906,11 +1912,20 @@ mod tests {
         let mut buf = [0u8; BLOCK_SIZE];
         let mut calls = 0usize;
         let mut lbas = [0u64; 20];
-        let result = compare_completion_delivery(BLOCK_SIZE, 4, 3, 10, 3, 2, &mut buf, |lba, _| {
-            lbas[calls] = lba;
-            calls += 1;
-            Ok(())
-        })
+        let result = compare_completion_delivery(
+            BLOCK_SIZE,
+            4,
+            3,
+            10,
+            3,
+            DEFERRED_RELEASE_BUDGET,
+            &mut buf,
+            |lba, _| {
+                lbas[calls] = lba;
+                calls += 1;
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert_eq!(calls, 20, "both arms read ten blocks");
@@ -1918,7 +1933,7 @@ mod tests {
         assert_eq!(result.iterations, 10);
         assert_eq!(result.bytes, 10 * BLOCK_SIZE as u64);
         assert_eq!(result.depth, 3);
-        assert_eq!(result.release_budget, 2);
+        assert_eq!(result.release_budget, DEFERRED_RELEASE_BUDGET);
         assert_eq!(result.polling_polls, 10, "one poll per completion");
         // Batches 3,3,3,1 with K=2 -> ceil(3/2)*3 + ceil(1/2) = 7 releases.
         assert_eq!(result.deferred_releases, 7);
@@ -1968,6 +1983,8 @@ mod tests {
 
     #[test]
     fn compare_completion_delivery_zero_iterations_is_empty() {
+        // `start_lba = 99` out of a 4-block device is accepted here on purpose:
+        // with zero iterations no read is issued, mirroring compare_io_schedule.
         let mut buf = [0u8; BLOCK_SIZE];
         let result =
             compare_completion_delivery(BLOCK_SIZE, 4, 99, 0, 2, 2, &mut buf, |_, _| Ok(()))

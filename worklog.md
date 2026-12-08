@@ -10173,8 +10173,9 @@ Format per entry (per `implementation-guide.md` §31):
   wall-clock/elapsed time. `compare_completion_delivery` runs the same read
   workload (identical LBA sequence + byte count) through both arms and reports
   `polling_polls`, `deferred_releases`, `deferred_max_release`, `depth`, and
-  the declared budget `release_budget` (`K`, default `DEFERRED_RELEASE_BUDGET =
-  2`).
+  the declared budget `release_budget` (`K`). `DEFERRED_RELEASE_BUDGET = 2` is a
+  **reference value, not an API default** - every caller passes its own `K`, and
+  the harness tests pin the constant (REVIEW #1270 nit 1).
 - **Why:** S15 wants interrupts vs polling vs batching on the host before any
   live device. Slice1 covered batching; slice2 adds the polling/deferred split.
   **Not a performance claim; deferred overlap is simulated with a declared
@@ -10186,7 +10187,11 @@ Format per entry (per `implementation-guide.md` §31):
 - **Refusals:** mirror slice1's `depth == 0` / `depth > MAX_REQUESTS` ->
   `OutOfRange` (no clamping), plus `release_budget == 0` -> `OutOfRange`
   (could never drain). `block_size == 0` / buffer-size / zero-geometry /
-  `start_lba` bounds as in `bench_reads_with`. The first device error aborts
+  `start_lba` bounds as in `bench_reads_with`. The `iterations == 0` early
+  return precedes the `start_lba` bounds check exactly as in
+  `compare_io_schedule` -> `bench_reads_with`: with no read issued `start_lba`
+  is never dereferenced, so an out-of-range start is accepted on an empty load
+  (documented as intentional, REVIEW #1270 nit 2). The first device error aborts
   fail-closed at submit time (no later read issued, `calls == 1`); both arms do
   identical issued work.
 - **Alternatives:** a real interrupt/EOI model (rejected: no guest IRQ path
@@ -10210,5 +10215,8 @@ Format per entry (per `implementation-guide.md` §31):
   clean. Host-only slice: no guest/QEMU change.
 - **Final:** polling vs deferred completion delivery is now a reproducible
   queue-mechanics harness. Live interrupt/polling measurement, direct I/O,
-  zero-copy, and guest wiring remain slice-3+; board #114 ready to close pending
-  agent-b review.
+  zero-copy, and guest wiring remain slice-3+; board #114 verified done by
+  agent-b (REVIEW #1270). Both non-blocking nits addressed: the reference budget
+  const is now test-pinned and no longer described as an API default, and the
+  empty-load `start_lba` precedence is documented as an intentional mirror of
+  `compare_io_schedule`. No behavior change.
