@@ -10112,3 +10112,34 @@ Format per entry (per `implementation-guide.md` §31):
   all now agree that I/O hardcodes `FILE_DATA_LBA` and decode pins the field.
   Slice-2 action noted for next start: `fs.rs:248-251` is a redundant
   always-true check (not a dead binding) — wire or delete it.
+
+## S15 slice 1: sequential-vs-batched I/O schedule comparison harness (2026-12-07)
+
+- **Decision:** add `compare_io_schedule` to `block.rs` — a host-verifiable
+  harness that runs the *same* read workload (identical LBA sequence and byte
+  count) two ways over one caller-supplied accessor: sequential (each read
+  issued and completed before the next) and batched (up to `depth` reads
+  submitted into a `RequestQueue`, then drained FIFO). It returns both
+  `BenchResult`s plus the depth so a caller can compare on measured ticks. It
+  is a harness, not a performance claim.
+- **Why:** S15's objective is to compare traditional vs experimental I/O paths
+  (batching / queue depth first). `bench_reads_with` already measures one read
+  at a time; this adds the batched arm without duplicating the bounds/timing
+  logic (sequential arm *is* `bench_reads_with`). Refusals mirror it plus an
+  honest depth gate (`0` or `> MAX_REQUESTS` -> `OutOfRange`, no silent
+  clamping); first device error aborts. `#[allow(clippy::too_many_arguments)]`
+  follows the existing `cpu.rs`/`nvme.rs` precedent (8 params, mirrors the
+  7-param `bench_reads_with` contract).
+- **Tests (3 new):** both arms issue the exact same 10-LBA sequence and byte
+  count (asserts `lbas[..10] == lbas[10..]`); zero iterations is empty in both
+  arms; `depth==0`, `depth>MAX_REQUESTS`, and a device error are refused /
+  propagated (sequential arm aborts on first error, `calls==1`).
+- **Expected / Measured (2026-12-07, Win11):** `cargo test -p baseos-kernel
+  --lib` -> 516 passed / 0 failed / 1 ignored (was 513, +3); `cargo clippy
+  -p baseos-kernel --all-targets -- -D warnings` and `cargo fmt --check` clean.
+- **Alternatives:** a bespoke scheduler abstraction (rejected: over-scope for a
+  host harness, reuses `RequestQueue` instead); `depth` clamping (rejected:
+  silently misrepresents the requested depth).
+- **Final:** batching/queue-depth comparison is now measurable on the host over
+  the real request/queue types. Interrupts, polling, direct I/O, zero-copy and
+  live-guest measurement remain slice-2+.
