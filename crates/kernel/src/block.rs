@@ -481,6 +481,131 @@ where
     })
 }
 
+/// Result of an I/O scheduling comparison (S15 slice1).
+///
+/// Both arms issue the identical read workload (same LBA sequence, same
+/// byte count) over the same caller-supplied accessor; only the
+/// submission/execution interleaving differs. The harness reports both
+/// [`BenchResult`]s so a caller can compare depth trade-offs on measured
+/// ticks. It is a harness, not a performance claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleCompare {
+    /// One read issued and completed before the next (`bench_reads_with`).
+    pub sequential: BenchResult,
+    /// Up to `depth` reads submitted before any is executed, then drained
+    /// FIFO through a [`RequestQueue`].
+    pub batched: BenchResult,
+    /// Queue depth used for the batched arm (`1..=MAX_REQUESTS`).
+    pub depth: u64,
+}
+
+/// Compare sequential vs batched issuance of the same read workload
+/// (S15 slice1, host-verifiable).
+///
+/// The sequential arm is exactly [`bench_reads_with`]. The batched arm fills
+/// a [`RequestQueue`] with up to `depth` reads, drains them in FIFO order
+/// (each `read` still performs one whole-block transfer into `buf`), then
+/// repeats until `iterations` reads have run. Because execution is
+/// synchronous, reusing ids `0..batch` after a drain is legal (the previous
+/// batch is fully popped first).
+///
+/// Refusals mirror [`bench_reads_with`] plus a depth gate: `depth == 0` or
+/// `depth > MAX_REQUESTS` returns [`BlockError::OutOfRange`] rather than
+/// silently clamping, so a caller's requested depth is honest. The first
+/// device error aborts the run.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_io_schedule<F, C>(
+    block_size: usize,
+    block_count: u64,
+    start_lba: u64,
+    iterations: u64,
+    depth: u64,
+    buf: &mut [u8],
+    mut read: F,
+    mut clock: C,
+) -> Result<ScheduleCompare, BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+    C: FnMut() -> u64,
+{
+    if depth == 0 || depth > MAX_REQUESTS as u64 {
+        return Err(BlockError::OutOfRange);
+    }
+
+    let sequential = bench_reads_with(
+        block_size,
+        block_count,
+        start_lba,
+        iterations,
+        buf,
+        &mut read,
+        &mut clock,
+    )?;
+
+    if iterations == 0 {
+        return Ok(ScheduleCompare {
+            sequential,
+            batched: BenchResult {
+                iterations: 0,
+                bytes: 0,
+                elapsed: 0,
+                bytes_per_tick: None,
+                latency: None,
+            },
+            depth,
+        });
+    }
+
+    let mut queue = RequestQueue::new();
+    let mut samples = LatencySamples::new();
+    let run_start = clock();
+    let mut done = 0u64;
+    while done < iterations {
+        let batch = core::cmp::min(depth, iterations - done);
+        let mut k = 0u64;
+        while k < batch {
+            let offset = done.checked_add(k).ok_or(BlockError::OutOfRange)?;
+            let lba = start_lba
+                .checked_add(offset)
+                .ok_or(BlockError::OutOfRange)?
+                % block_count;
+            queue.submit(Request {
+                id: k,
+                op: RequestOp::Read,
+                lba,
+            })?;
+            k += 1;
+        }
+        let mut drained = 0u64;
+        while drained < batch {
+            let op_start = clock();
+            let completion = queue
+                .execute_next_with(buf, |_, lba, b| read(lba, b))
+                .ok_or(BlockError::OutOfRange)?;
+            let op_end = clock();
+            completion.result?;
+            samples.record(op_end.saturating_sub(op_start));
+            drained += 1;
+        }
+        done += batch;
+    }
+    let elapsed = clock().saturating_sub(run_start);
+    let bytes = iterations.saturating_mul(block_size as u64);
+    let latency = samples.reduce().ok_or(BlockError::EmptyRun)?;
+
+    Ok(ScheduleCompare {
+        sequential,
+        batched: BenchResult {
+            iterations,
+            bytes,
+            elapsed,
+            bytes_per_tick: bytes.checked_div(elapsed),
+            latency: Some(latency),
+        },
+        depth,
+    })
+}
+
 /// Deterministic seed for the random-read LBA generator (S13 slice10). Fixed so
 /// the same boot always issues the same LBA sequence, keeping the run
 /// reproducible; zero is remapped by [`RandomLba::new`] because xorshift is
@@ -1238,6 +1363,98 @@ mod tests {
             ),
             Err(BlockError::Device)
         );
+    }
+
+    #[test]
+    fn compare_io_schedule_issues_identical_work_in_both_arms() {
+        // S15 slice1: the batched arm must read the exact same LBA sequence
+        // and byte count as the sequential arm; only the submission shape
+        // differs.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut tick = 0u64;
+        let mut calls = 0usize;
+        let mut lbas = [0u64; 20];
+        let result = compare_io_schedule(
+            BLOCK_SIZE,
+            4,
+            3,
+            10,
+            3,
+            &mut buf,
+            |lba, _| {
+                lbas[calls] = lba;
+                calls += 1;
+                Ok(())
+            },
+            || {
+                tick += 1;
+                tick
+            },
+        )
+        .unwrap();
+
+        assert_eq!(calls, 20, "both arms read ten blocks");
+        assert_eq!(&lbas[..10], &lbas[10..], "identical LBA sequence");
+        assert_eq!(result.depth, 3);
+        assert_eq!(result.sequential.iterations, 10);
+        assert_eq!(result.batched.iterations, 10);
+        assert_eq!(result.sequential.bytes, result.batched.bytes);
+        assert_eq!(
+            result.sequential.latency.unwrap().count,
+            result.batched.latency.unwrap().count
+        );
+        assert_eq!(result.batched.bytes, 10 * BLOCK_SIZE as u64);
+    }
+
+    #[test]
+    fn compare_io_schedule_zero_iterations_is_empty_both_arms() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let result =
+            compare_io_schedule(BLOCK_SIZE, 4, 99, 0, 2, &mut buf, |_, _| Ok(()), || 1).unwrap();
+        assert_eq!(result.sequential.iterations, 0);
+        assert_eq!(result.batched.iterations, 0);
+        assert!(result.batched.latency.is_none());
+        assert_eq!(result.batched.bytes_per_tick, None);
+    }
+
+    #[test]
+    fn compare_io_schedule_refuses_bad_depth_and_propagates_device_error() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        assert_eq!(
+            compare_io_schedule(BLOCK_SIZE, 4, 0, 4, 0, &mut buf, |_, _| Ok(()), || 0),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_io_schedule(
+                BLOCK_SIZE,
+                4,
+                0,
+                4,
+                MAX_REQUESTS as u64 + 1,
+                &mut buf,
+                |_, _| Ok(()),
+                || 0
+            ),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_io_schedule(
+                BLOCK_SIZE,
+                4,
+                0,
+                4,
+                2,
+                &mut buf,
+                |_, _| {
+                    calls += 1;
+                    Err(BlockError::Device)
+                },
+                || 0
+            ),
+            Err(BlockError::Device)
+        );
+        assert_eq!(calls, 1, "the first device error aborts the sequential arm");
     }
 
     #[test]
