@@ -613,6 +613,343 @@ where
     })
 }
 
+/// Declared per-tick completion budget `K` for the S15 slice2 deferred arm.
+///
+/// The deferred arm releases at most this many completions per explicit
+/// tick-boundary [`CompletionQueue::release`] call. It is an injected, declared
+/// harness constant, not a measured device property: the host has no interrupt
+/// to coalesce, so `K` is chosen, not observed (see
+/// [`compare_completion_delivery`]).
+pub const DEFERRED_RELEASE_BUDGET: u64 = 2;
+
+/// Host stand-in for a device completion queue (S15 slice2).
+///
+/// Submission performs the whole-block transfer immediately (the host models no
+/// device latency) and enqueues the resulting [`Completion`]. Delivery to a
+/// consumer is decoupled from submission and happens only on an explicit drain:
+///
+/// - [`Self::poll_one`] hands back exactly one completion (the polling arm);
+/// - [`Self::release`] hands back at most a caller-declared budget `K` when the
+///   kernel processes a tick boundary (the deferred / interrupt stand-in).
+///
+/// Entries are delivered in FIFO submission order. This models queue mechanics
+/// only; it does not model overlap or latency, and is not a performance claim.
+#[derive(Debug)]
+pub struct CompletionQueue {
+    pending: [Option<Completion>; MAX_REQUESTS],
+    head: usize,
+    len: usize,
+    submitted: u64,
+    delivered: u64,
+}
+
+impl Default for CompletionQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompletionQueue {
+    /// Empty completion queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: [None; MAX_REQUESTS],
+            head: 0,
+            len: 0,
+            submitted: 0,
+            delivered: 0,
+        }
+    }
+
+    /// Completions queued but not yet delivered.
+    #[must_use]
+    pub const fn pending(&self) -> usize {
+        self.len
+    }
+
+    /// `true` when no completion is waiting.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `true` when the queue holds [`MAX_REQUESTS`] completions.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.len == MAX_REQUESTS
+    }
+
+    /// `(submitted, delivered)` lifetime counters (saturating).
+    #[must_use]
+    pub const fn counts(&self) -> (u64, u64) {
+        (self.submitted, self.delivered)
+    }
+
+    /// Perform one whole-block transfer now, then enqueue its completion.
+    ///
+    /// Only the *completion* is deferred; the device call runs at submit time.
+    /// A device error aborts fail-closed with no mutation, so no later request
+    /// is issued after the first error. Fails closed on a full queue or an id
+    /// already pending.
+    pub fn submit_with<F>(
+        &mut self,
+        req: Request,
+        buf: &mut [u8],
+        mut exec: F,
+    ) -> Result<(), BlockError>
+    where
+        F: FnMut(RequestOp, u64, &mut [u8]) -> Result<(), BlockError>,
+    {
+        if self.pending.iter().flatten().any(|c| c.id == req.id) {
+            return Err(BlockError::DuplicateId);
+        }
+        if self.len == MAX_REQUESTS {
+            return Err(BlockError::QueueFull);
+        }
+        exec(req.op, req.lba, buf)?;
+        let tail = (self.head + self.len) % MAX_REQUESTS;
+        self.pending[tail] = Some(Completion {
+            id: req.id,
+            op: req.op,
+            lba: req.lba,
+            result: Ok(()),
+        });
+        self.len += 1;
+        self.submitted = self.submitted.saturating_add(1);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Completion> {
+        if self.len == 0 {
+            return None;
+        }
+        let done = self.pending[self.head].take();
+        self.head = (self.head + 1) % MAX_REQUESTS;
+        self.len -= 1;
+        if done.is_some() {
+            self.delivered = self.delivered.saturating_add(1);
+        }
+        done
+    }
+
+    /// Deliver exactly one queued completion (the polling path).
+    #[must_use]
+    pub fn poll_one(&mut self) -> Option<Completion> {
+        self.pop()
+    }
+
+    /// Deliver up to `budget` queued completions, FIFO, to `deliver`.
+    ///
+    /// This is the explicit tick-boundary release the deferred/interrupt arm
+    /// calls; it drains exactly `min(budget, pending)` entries and never more,
+    /// and never advances on hidden wall-clock/elapsed time. `budget == 0`
+    /// drains nothing. Returns the number drained.
+    pub fn release<F>(&mut self, budget: u64, mut deliver: F) -> u64
+    where
+        F: FnMut(Completion),
+    {
+        let mut drained = 0u64;
+        while drained < budget {
+            match self.pop() {
+                Some(done) => {
+                    deliver(done);
+                    drained += 1;
+                }
+                None => break,
+            }
+        }
+        drained
+    }
+}
+
+/// Result of a polling-vs-deferred completion-delivery comparison (S15 slice2).
+///
+/// Both arms issue the identical read workload (same LBA sequence and byte
+/// count) over one caller-supplied accessor; only completion delivery differs.
+/// The deferred arm releases at most `release_budget` completions per explicit
+/// tick boundary.
+///
+/// **Not a performance claim.** The host has no device latency to hide, so the
+/// deferred arm's overlap is simulated with the declared per-tick budget
+/// `release_budget` (`K`). The only defensible claim here is queue mechanics:
+/// each tick drains `min(K, pending)`, delivery is FIFO submission order, and
+/// both arms issue the identical work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionCompare {
+    /// Reads issued (same in both arms).
+    pub iterations: u64,
+    /// Bytes transferred (same in both arms).
+    pub bytes: u64,
+    /// Queue depth used to fill each arm's queue.
+    pub depth: u64,
+    /// Declared per-tick release budget `K` for the deferred arm.
+    pub release_budget: u64,
+    /// `poll_one` calls in the polling arm.
+    pub polling_polls: u64,
+    /// `release(K)` calls in the deferred arm (tick boundaries).
+    pub deferred_releases: u64,
+    /// Largest single release drain in the deferred arm (always `<= K`).
+    pub deferred_max_release: u64,
+}
+
+/// Submit one batch of `batch` reads starting at workload offset `done`.
+fn submit_read_batch<F>(
+    queue: &mut CompletionQueue,
+    start_lba: u64,
+    block_count: u64,
+    done: u64,
+    batch: u64,
+    buf: &mut [u8],
+    read: &mut F,
+) -> Result<(), BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+{
+    let mut k = 0u64;
+    while k < batch {
+        let offset = done.checked_add(k).ok_or(BlockError::OutOfRange)?;
+        let lba = start_lba
+            .checked_add(offset)
+            .ok_or(BlockError::OutOfRange)?
+            % block_count;
+        queue.submit_with(
+            Request {
+                id: k,
+                op: RequestOp::Read,
+                lba,
+            },
+            buf,
+            |_, lba, b| read(lba, b),
+        )?;
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Compare polling vs deferred completion delivery of the same read workload
+/// (S15 slice2, host-verifiable queue-mechanics harness).
+///
+/// The polling arm submits up to `depth` reads, then drains the completion
+/// queue one entry at a time with [`CompletionQueue::poll_one`]. The deferred
+/// arm submits the same reads, then drains up to `release_budget` entries per
+/// explicit tick boundary via [`CompletionQueue::release`].
+///
+/// The transfer accessor is called exactly once per read, in the same order, in
+/// both arms, so both arms issue identical work; only delivery cadence differs.
+/// The deferred arm makes **no throughput or latency claim** — it has no real
+/// overlap on the host, only the injected budget `release_budget` (`K`).
+///
+/// Refusals mirror [`compare_io_schedule`]: `depth == 0` or `depth >
+/// MAX_REQUESTS` returns [`BlockError::OutOfRange`] (no clamping), and
+/// `release_budget == 0` is refused because it could never drain the queue.
+/// The first device error aborts fail-closed (the transfer runs at submit time,
+/// so no later read is issued).
+#[allow(clippy::too_many_arguments)]
+pub fn compare_completion_delivery<F>(
+    block_size: usize,
+    block_count: u64,
+    start_lba: u64,
+    iterations: u64,
+    depth: u64,
+    release_budget: u64,
+    buf: &mut [u8],
+    mut read: F,
+) -> Result<CompletionCompare, BlockError>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
+{
+    if block_size == 0 {
+        return Err(BlockError::InvalidGeometry);
+    }
+    if buf.len() != block_size {
+        return Err(BlockError::BufferSize);
+    }
+    if block_count == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    if depth == 0 || depth > MAX_REQUESTS as u64 {
+        return Err(BlockError::OutOfRange);
+    }
+    if release_budget == 0 {
+        return Err(BlockError::OutOfRange);
+    }
+    if iterations == 0 {
+        return Ok(CompletionCompare {
+            iterations: 0,
+            bytes: 0,
+            depth,
+            release_budget,
+            polling_polls: 0,
+            deferred_releases: 0,
+            deferred_max_release: 0,
+        });
+    }
+    if start_lba >= block_count {
+        return Err(BlockError::OutOfRange);
+    }
+
+    // Polling arm: one poll per completion.
+    let mut polls = 0u64;
+    let mut queue = CompletionQueue::new();
+    let mut done = 0u64;
+    while done < iterations {
+        let batch = core::cmp::min(depth, iterations - done);
+        submit_read_batch(
+            &mut queue,
+            start_lba,
+            block_count,
+            done,
+            batch,
+            buf,
+            &mut read,
+        )?;
+        while !queue.is_empty() {
+            let completion = queue.poll_one().ok_or(BlockError::OutOfRange)?;
+            completion.result?;
+            polls += 1;
+        }
+        done += batch;
+    }
+
+    // Deferred arm: min(K, pending) per explicit tick boundary.
+    let mut releases = 0u64;
+    let mut max_release = 0u64;
+    let mut queue = CompletionQueue::new();
+    let mut done = 0u64;
+    while done < iterations {
+        let batch = core::cmp::min(depth, iterations - done);
+        submit_read_batch(
+            &mut queue,
+            start_lba,
+            block_count,
+            done,
+            batch,
+            buf,
+            &mut read,
+        )?;
+        while !queue.is_empty() {
+            let drained = queue.release(release_budget, |completion| {
+                debug_assert!(completion.is_ok());
+            });
+            releases += 1;
+            max_release = core::cmp::max(max_release, drained);
+        }
+        done += batch;
+    }
+
+    let bytes = iterations.saturating_mul(block_size as u64);
+    Ok(CompletionCompare {
+        iterations,
+        bytes,
+        depth,
+        release_budget,
+        polling_polls: polls,
+        deferred_releases: releases,
+        deferred_max_release: max_release,
+    })
+}
+
 /// Deterministic seed for the random-read LBA generator (S13 slice10). Fixed so
 /// the same boot always issues the same LBA sequence, keeping the run
 /// reproducible; zero is remapped by [`RandomLba::new`] because xorshift is
@@ -1496,6 +1833,149 @@ mod tests {
             iterations as u32 + 1,
             "batched drain stops on the first errored completion"
         );
+    }
+
+    #[test]
+    fn completion_queue_release_drains_min_budget_in_fifo_order() {
+        // S15 slice2: an explicit release(K) drains exactly min(K, pending)
+        // completions per call, in FIFO submission order. This queue-mechanics
+        // fact is the whole polling-vs-deferred claim (no timing involved).
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut queue = CompletionQueue::new();
+        for id in 0..5u64 {
+            queue
+                .submit_with(req(id, RequestOp::Read, id), &mut buf, |_, _, _| Ok(()))
+                .expect("queue accepts five reads");
+        }
+        assert_eq!(queue.pending(), 5);
+
+        let mut delivered = [0u64; 5];
+        let mut n = 0usize;
+        let mut record = |c: Completion| {
+            delivered[n] = c.id;
+            n += 1;
+        };
+
+        assert_eq!(queue.release(2, &mut record), 2);
+        assert_eq!(queue.pending(), 3);
+        assert_eq!(queue.release(2, &mut record), 2);
+        assert_eq!(queue.pending(), 1);
+        assert_eq!(queue.release(2, &mut record), 1, "min(K, pending)");
+        assert_eq!(queue.pending(), 0);
+        assert_eq!(
+            queue.release(2, &mut record),
+            0,
+            "empty release drains none"
+        );
+        assert_eq!(&delivered, &[0, 1, 2, 3, 4], "FIFO submission order");
+        assert_eq!(queue.counts(), (5, 5));
+    }
+
+    #[test]
+    fn completion_queue_poll_one_is_fifo_and_aborts_on_device_error() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut queue = CompletionQueue::new();
+        queue
+            .submit_with(req(7, RequestOp::Read, 0), &mut buf, |_, _, _| Ok(()))
+            .expect("first read accepted");
+        queue
+            .submit_with(req(8, RequestOp::Read, 1), &mut buf, |_, _, _| Ok(()))
+            .expect("second read accepted");
+        assert_eq!(queue.poll_one().map(|c| c.id), Some(7));
+        assert_eq!(queue.poll_one().map(|c| c.id), Some(8));
+        assert_eq!(queue.poll_one().map(|c| c.id), None);
+
+        // A device error at submit aborts fail-closed with no queue mutation.
+        let mut calls = 0u32;
+        let mut one = CompletionQueue::new();
+        assert_eq!(
+            one.submit_with(req(1, RequestOp::Read, 0), &mut buf, |_, _, _| {
+                calls += 1;
+                Err(BlockError::Device)
+            }),
+            Err(BlockError::Device)
+        );
+        assert_eq!(calls, 1, "the device call ran exactly once");
+        assert!(one.is_empty(), "no completion enqueued on failure");
+    }
+
+    #[test]
+    fn compare_completion_delivery_issues_identical_work_in_both_arms() {
+        // Both arms must issue the exact same LBA sequence and byte count; only
+        // the completion-delivery cadence differs.
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0usize;
+        let mut lbas = [0u64; 20];
+        let result = compare_completion_delivery(BLOCK_SIZE, 4, 3, 10, 3, 2, &mut buf, |lba, _| {
+            lbas[calls] = lba;
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(calls, 20, "both arms read ten blocks");
+        assert_eq!(&lbas[..10], &lbas[10..], "identical LBA sequence");
+        assert_eq!(result.iterations, 10);
+        assert_eq!(result.bytes, 10 * BLOCK_SIZE as u64);
+        assert_eq!(result.depth, 3);
+        assert_eq!(result.release_budget, 2);
+        assert_eq!(result.polling_polls, 10, "one poll per completion");
+        // Batches 3,3,3,1 with K=2 -> ceil(3/2)*3 + ceil(1/2) = 7 releases.
+        assert_eq!(result.deferred_releases, 7);
+        assert_eq!(result.deferred_max_release, 2, "never exceeds K");
+    }
+
+    #[test]
+    fn compare_completion_delivery_refuses_bad_depth_and_budget() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        assert_eq!(
+            compare_completion_delivery(BLOCK_SIZE, 4, 0, 4, 0, 2, &mut buf, |_, _| Ok(())),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_completion_delivery(
+                BLOCK_SIZE,
+                4,
+                0,
+                4,
+                MAX_REQUESTS as u64 + 1,
+                2,
+                &mut buf,
+                |_, _| Ok(())
+            ),
+            Err(BlockError::OutOfRange)
+        );
+        assert_eq!(
+            compare_completion_delivery(BLOCK_SIZE, 4, 0, 4, 2, 0, &mut buf, |_, _| Ok(())),
+            Err(BlockError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn compare_completion_delivery_first_device_error_aborts() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let mut calls = 0u32;
+        let result = compare_completion_delivery(BLOCK_SIZE, 4, 0, 4, 2, 2, &mut buf, |_, _| {
+            calls += 1;
+            Err(BlockError::Device)
+        });
+        assert_eq!(result, Err(BlockError::Device));
+        assert_eq!(
+            calls, 1,
+            "the first device error aborts before more work is issued"
+        );
+    }
+
+    #[test]
+    fn compare_completion_delivery_zero_iterations_is_empty() {
+        let mut buf = [0u8; BLOCK_SIZE];
+        let result =
+            compare_completion_delivery(BLOCK_SIZE, 4, 99, 0, 2, 2, &mut buf, |_, _| Ok(()))
+                .unwrap();
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.bytes, 0);
+        assert_eq!(result.polling_polls, 0);
+        assert_eq!(result.deferred_releases, 0);
     }
 
     #[test]
