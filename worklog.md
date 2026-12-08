@@ -10143,3 +10143,21 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** batching/queue-depth comparison is now measurable on the host over
   the real request/queue types. Interrupts, polling, direct I/O, zero-copy and
   live-guest measurement remain slice-2+.
+
+## Fix pre-existing U+FFFD mojibake in kernel `block.rs` (#115, pre-c69f8609) (2026-12-07)
+
+- **Decision:** restore the 8 corrupted glyphs in `crates/kernel/src/block.rs`
+  (lines 1, 5, 10, 11, 14, 16, 17, 318) from their byte pattern: 3 em-dashes
+  (`EF BF BD 3F 22` -> `E2 80 94`) and 5 right-arrows (`EF BF BD 2B 27` ->
+  `E2 86 92`). Comments only; no code or logic touched.
+- **Why:** the corruption predates S15 (introduced by `c69f8609`) and is the
+  same class fixed in `worklog.md` under #96. It made the failure-model bullets
+  read as garbage. Intended glyphs were confirmed against a known-clean sibling
+  (`fs.rs` uses `E2 80 94` em-dash) rather than guessed, and a byte scan of all
+  repo `.rs`/`.md` files confirmed `block.rs` was the last remaining offender.
+- **Expected / Measured (2026-12-07, Win11):** byte scan -> 8 fixed, 0 remaining
+  U+FFFD in repo; `cargo test -p baseos-kernel block` -> 47 passed / 0 failed;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` and
+  `cargo fmt --check` clean.
+- **Final:** comments render correctly; no behavior change, so slice-2 work
+  (`#114`, polling vs deferred-completion) is unaffected.

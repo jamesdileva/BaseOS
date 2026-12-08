@@ -1,20 +1,20 @@
-//! S12 slice 1 �?" block device layer skeleton (host-testable, `core`-only).
+//! S12 slice 1 — block device layer skeleton (host-testable, `core`-only).
 //!
 //! The roadmap's block layer: a device contract, a bounded request queue
 //! with explicit completion/error reporting, and a basic read benchmark.
-//! No hardware backend and no guest wiring this slice �?" the point is to
+//! No hardware backend and no guest wiring this slice — the point is to
 //! pin the failure model on the host before an NVMe driver (S13) can lean
 //! on it.
 //!
 //! Failure model (fail-closed, never panics):
-//! - `block_size == 0` �+' [`BlockError::InvalidGeometry`].
-//! - Transfer buffer length `!= block_size` �+' [`BlockError::BufferSize`]
+//! - `block_size == 0` → [`BlockError::InvalidGeometry`].
+//! - Transfer buffer length `!= block_size` → [`BlockError::BufferSize`]
 //!   (whole-block transfers only this slice; partial I/O arrives with the
 //!   real driver if it is ever needed).
-//! - `lba >= block_count` or `start_lba + offset` overflow �+'
+//! - `lba >= block_count` or `start_lba + offset` overflow →
 //!   [`BlockError::OutOfRange`] (no mutation).
-//! - Queue full �+' [`BlockError::QueueFull`] (pending requests untouched).
-//! - Duplicate request id still queued �+' [`BlockError::DuplicateId`]
+//! - Queue full → [`BlockError::QueueFull`] (pending requests untouched).
+//! - Duplicate request id still queued → [`BlockError::DuplicateId`]
 //!   (pending requests untouched; ids identify completions so reuse would
 //!   make the completion stream ambiguous).
 //!
@@ -315,7 +315,7 @@ impl RequestQueue {
     /// `buf` is the caller-owned transfer buffer for this one request:
     /// reads fill it, writes copy from it. Returns `None` when the queue is
     /// empty. A device error is returned as `Some(Completion { .. })` with
-    /// `result` set and counted in [`QueueStats::failed`] �?" the request is
+    /// `result` set and counted in [`QueueStats::failed`] — the request is
     /// consumed either way.
     pub fn execute_next<D: BlockDevice>(
         &mut self,
