@@ -10420,3 +10420,33 @@ Format per entry (per `implementation-guide.md` §31):
   read in the direct arm in a later slice. With this synthesis S15's End Goal
   rests on a recorded, falsifiable decision; the sprint does not claim live or
   measured zero-copy until the three items above land.
+
+## S15 #120: direct-arm content check (REVIEW #1281 nit 2) (2026-12-08)
+
+- **Decision:** make `compare_direct_io` fold every observed byte in **both**
+  arms into a running FNV-1a checksum and fail closed with
+  `BlockError::ContentMismatch` when they differ, so the direct arm proves it
+  consumed the same *content* as the copy arm, not merely a view of the right
+  length.
+- **Why:** REVIEW #1281 nit 2 (TASK #120) flagged that the direct arm only
+  checked `block.len()`, so a source whose `as_slice()` returns correct-length
+  garbage would still pass. Length alone cannot distinguish a real zero-copy
+  read from a lying view.
+- **Alternatives:** assert a single known byte (rejected: misses corruption
+  outside that byte); retain every copy-arm block to compare per-block (rejected:
+  this `core`-only module has no allocator and `iterations` is unbounded); add an
+  external content oracle (rejected: the harness must judge the source from the
+  two arms it already drives).
+- **Expected result:** a deterministic source (RamDisk, RecordingSource,
+  CopyingSource) yields identical checksums in both arms ? `Ok`; a source that
+  returns real content to the copy arm and correct-length garbage to the direct
+  arm ? `ContentMismatch`.
+- **Measured result (2026-12-08, Win11, host):** new negative test
+  `compare_direct_io_rejects_wrong_content_in_direct_arm` (two-faced source)
+  returns `Err(ContentMismatch)` after all 8 reads; all other `compare_direct_io`
+  cases still pass; `direct_copied_bytes` semantics unchanged (still
+  source-reported `Copied` length). Full lib suite 535 passed / 0 failed /
+  1 ignored; `fmt --check` clean; `clippy --all-targets` clean.
+- **Final decision:** content assertion landed; `direct_copied_bytes` still
+  reports only source-declared copies. Live direct-I/O measurement, guest DMA,
+  and the separate live-path reconciliation (TASK #121) remain open.

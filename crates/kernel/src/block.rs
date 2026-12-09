@@ -65,6 +65,11 @@ pub enum BlockError {
     /// A benchmark run asked for zero operations, so it produced no latency
     /// population to reduce. Reported instead of fabricating an empty result.
     EmptyRun,
+    /// A [`DirectSource`] returned different bytes to the copy and direct arms
+    /// of [`compare_direct_io`] for the same LBA. The harness requires both arms
+    /// to observe identical content, so this fails closed instead of counting a
+    /// correct-length but wrong-content view as a successful direct read.
+    ContentMismatch,
 }
 
 /// Read or write request kind.
@@ -1082,6 +1087,22 @@ fn workload_lba(start_lba: u64, offset: u64, block_count: u64) -> Result<u64, Bl
         % block_count)
 }
 
+/// Fold `bytes` into a byte-order-sensitive 64-bit FNVa checksum.
+///
+/// Used by [`compare_direct_io`] to prove both arms saw the same content, not
+/// just the same length. Not cryptographic; it only needs to change when any
+/// observed byte changes.
+fn fold_checksum(mut state: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        state ^= b as u64;
+        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    state
+}
+
+/// FNV-1a 64-bit offset basis, the seed for [`fold_checksum`].
+const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// Compare a copy-based read path against a direct-I/O / zero-copy candidate
 /// over the same workload (S15 slice3, host-verifiable).
 ///
@@ -1093,6 +1114,13 @@ fn workload_lba(start_lba: u64, offset: u64, block_count: u64) -> Result<u64, Bl
 /// a source that cannot lend in place makes the direct arm's copy count
 /// non-zero. Because both arms drive the same source with the same LBA sequence,
 /// they issue identical reads; only the copy mechanics differ.
+///
+/// Both arms also fold every observed byte into a running checksum and the two
+/// checksums must match. That makes the direct arm prove it consumed the same
+/// *content* as the copy arm, not merely a view of the right length: a source
+/// that returns correct-length garbage to the direct arm fails with
+/// [`BlockError::ContentMismatch`] instead of being counted as a successful
+/// zero-copy read.
 ///
 /// Refusals mirror [`bench_reads_with`]: `block_size == 0` →
 /// [`BlockError::InvalidGeometry`], `buf.len() != block_size` →
@@ -1137,6 +1165,7 @@ pub fn compare_direct_io<S: DirectSource>(
     }
 
     // Copy arm: device bytes -> caller buffer, one copy per block.
+    let mut copy_checksum = CHECKSUM_SEED;
     let mut i = 0u64;
     while i < iterations {
         let lba = workload_lba(start_lba, i, block_count)?;
@@ -1146,11 +1175,13 @@ pub fn compare_direct_io<S: DirectSource>(
             return Err(BlockError::BufferSize);
         }
         buf.copy_from_slice(block);
+        copy_checksum = fold_checksum(copy_checksum, block);
         i += 1;
     }
 
     // Direct arm: the same blocks consumed in place. Any copy the *source* had
     // to perform to produce the view is reported in `direct_copied_bytes`.
+    let mut direct_checksum = CHECKSUM_SEED;
     let mut direct_reads = 0u64;
     let mut direct_bytes = 0u64;
     let mut direct_copied_bytes = 0u64;
@@ -1165,7 +1196,14 @@ pub fn compare_direct_io<S: DirectSource>(
         direct_reads += 1;
         direct_bytes = direct_bytes.saturating_add(block.len() as u64);
         direct_copied_bytes = direct_copied_bytes.saturating_add(view.copied_len() as u64);
+        direct_checksum = fold_checksum(direct_checksum, block);
         i += 1;
+    }
+
+    // Content assertion: the direct arm must have observed exactly the bytes the
+    // copy arm copied. A correct length alone is not enough.
+    if direct_checksum != copy_checksum {
+        return Err(BlockError::ContentMismatch);
     }
 
     let bytes = iterations.saturating_mul(block_size as u64);
@@ -2488,6 +2526,66 @@ mod tests {
         );
         // The direct arm really consumed the copied bytes.
         assert_eq!(buf[1], 0xA5);
+    }
+
+    #[test]
+    fn compare_direct_io_rejects_wrong_content_in_direct_arm() {
+        // Negative case for the direct-arm content check (#1281 nit 2): a source
+        // that serves the real block to the copy arm but correct-length garbage
+        // to the direct arm must be rejected. Length alone would let it pass.
+        struct TwoFacedSource {
+            calls: core::cell::Cell<u64>,
+            good: [[u8; BLOCK_SIZE]; 8],
+            bad: [[u8; BLOCK_SIZE]; 8],
+        }
+        impl TwoFacedSource {
+            fn new() -> Self {
+                let mut good = [[0u8; BLOCK_SIZE]; 8];
+                let mut bad = [[0u8; BLOCK_SIZE]; 8];
+                for (idx, (g, b)) in good.iter_mut().zip(bad.iter_mut()).enumerate() {
+                    g.fill(idx as u8 + 1);
+                    b.fill(0xFF);
+                }
+                Self {
+                    calls: core::cell::Cell::new(0),
+                    good,
+                    bad,
+                }
+            }
+        }
+        impl DirectSource for TwoFacedSource {
+            fn direct_block_size(&self) -> usize {
+                BLOCK_SIZE
+            }
+            fn direct_block_count(&self) -> u64 {
+                8
+            }
+            fn direct_block(&self, lba: u64) -> Result<DirectView<'_>, BlockError> {
+                if lba >= 8 {
+                    return Err(BlockError::OutOfRange);
+                }
+                let n = self.calls.get();
+                self.calls.set(n + 1);
+                let idx = lba as usize;
+                // First `iterations` calls (4) feed the copy arm real content;
+                // the following calls (the direct arm) return wrong content of
+                // the same length.
+                if n < 4 {
+                    Ok(DirectView::Borrowed(&self.good[idx]))
+                } else {
+                    Ok(DirectView::Borrowed(&self.bad[idx]))
+                }
+            }
+        }
+
+        let mut buf = [0u8; BLOCK_SIZE];
+        let src = TwoFacedSource::new();
+        assert_eq!(
+            compare_direct_io(&src, 0, 4, &mut buf),
+            Err(BlockError::ContentMismatch),
+            "the direct arm must reject correct-length but wrong-content views"
+        );
+        assert_eq!(src.calls.get(), 8, "both arms issued every read");
     }
 
     #[test]
