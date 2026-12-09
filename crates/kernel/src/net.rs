@@ -22,6 +22,22 @@
 //! link negotiation, interrupts, and polling. [`LoopbackNic`] is the
 //! in-memory reference backend the host tests drive end-to-end; a real
 //! driver implements the same [`Nic`] trait later.
+//!
+//! S16 slice 3a adds the hardware-facing discovery half: enumerate a PCIe
+//! function advertising the network-controller base class, decode its BAR0
+//! memory window, and read one status dword over that window. It reuses the
+//! already-proven [`crate::nvme::Ecam`]/[`crate::nvme::Mmio`] provider rails so
+//! the live path can be wired exactly like the NVMe ECAM/BAR0 slice. Still out
+//! of scope: DMA, descriptor rings, interrupts, polling, and link negotiation;
+//! the identity read is pure synchronous MMIO.
+
+use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
+
+use crate::nvme::{
+    pci_vendor_id, Bdf, Ecam, Mmio, PCI_BAR0_OFFSET, PCI_BAR_FLAG_MASK, PCI_BAR_IO_SPACE,
+    PCI_BAR_TYPE_64, PCI_BAR_TYPE_MASK, PCI_CLASS_OFFSET, PCI_NO_VENDOR, PCI_VENDOR_ID_MASK,
+    PCI_VENDOR_OFFSET,
+};
 
 /// Length of a MAC address in bytes.
 pub const MAC_LEN: usize = 6;
@@ -401,6 +417,188 @@ impl<const TX_DEPTH: usize, const RX_DEPTH: usize> Nic for RingNic<TX_DEPTH, RX_
     }
 }
 
+/// PCI base class for network controllers (class code `0x02`).
+pub const PCI_CLASS_NETWORK: u32 = 0x02;
+
+/// BAR-relative offset of the status dword read as the identity witness.
+///
+/// This slice reads one dword over the mapped window purely to prove the MMIO
+/// mapping is live and readable; it does not program the device. The value is
+/// reported verbatim (QEMU's e1000 keeps its STATUS register here), so a wrong
+/// or unmapped BAR0 fails closed instead of claiming an identity it never read.
+pub const NIC_STATUS_REG_OFFSET: u32 = 0x0008;
+
+/// One PCIe function located as a network controller, with the config-space
+/// identity and the decoded BAR0 MMIO base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicFunction {
+    /// Bus/device/function address the identity was read from.
+    pub bdf: Bdf,
+    /// Base of the memory-mapped register window (BAR0, flags masked).
+    pub bar0: u64,
+    /// 16-bit vendor id from the config dword.
+    pub vendor_id: u16,
+    /// 16-bit device id from the high half of the config dword.
+    pub device_id: u16,
+    /// Raw class-code dword (base class in bits 31:24).
+    pub class: u32,
+}
+
+/// Identity plus one MMIO status dword read from a located network function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicIdentity {
+    /// The located function and its config identity.
+    pub function: NicFunction,
+    /// Status dword read over the BAR0 window.
+    pub status: u32,
+}
+
+/// Fail-closed NIC discovery/identity failure (never panics; no device state is
+/// written on any path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NicDiscoveryError {
+    /// No function on the (sparse) bus advertised the network-controller class.
+    NoController,
+    /// A matching function's config dword could not be read.
+    EcamUnreadable,
+    /// BAR0 is zero, I/O-space, or a reserved BAR type (not a 32/64-bit MMIO
+    /// window this driver can map).
+    BadBar,
+    /// The status dword could not be read over the mapped window.
+    UnreadableStatus,
+}
+
+impl NicDiscoveryError {
+    /// Stable fail-closed reason token for the `NIC ok=0 reason=<token>` witness.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::NoController => "no-controller",
+            Self::EcamUnreadable => "ecam-unreadable",
+            Self::BadBar => "bad-bar",
+            Self::UnreadableStatus => "status-unreadable",
+        }
+    }
+}
+
+/// Find the first function advertising the network-controller base class.
+///
+/// Scans buses/devices/functions in ascending order. A config dword the ECAM
+/// backend cannot read is treated as "no function here" (enumeration is
+/// sparse); a matching function whose BAR0 is missing or malformed fails closed
+/// with [`NicDiscoveryError::EcamUnreadable`] / [`NicDiscoveryError::BadBar`].
+pub fn find_nic<E: Ecam>(ecam: &E) -> Result<NicFunction, NicDiscoveryError> {
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            for function in 0..8u8 {
+                let bdf = Bdf::new(bus, device, function);
+                let Some(vendor) = ecam.read_u32(bdf, PCI_VENDOR_OFFSET) else {
+                    continue;
+                };
+                if pci_vendor_id(vendor) == PCI_NO_VENDOR {
+                    continue;
+                }
+                let Some(class) = ecam.read_u32(bdf, PCI_CLASS_OFFSET) else {
+                    continue;
+                };
+                if (class >> 24) & 0xFF != PCI_CLASS_NETWORK {
+                    continue;
+                }
+                return read_nic_function(ecam, bdf, vendor, class);
+            }
+        }
+    }
+    Err(NicDiscoveryError::NoController)
+}
+
+/// Decode BAR0 for an already-classified function. A 64-bit memory BAR reads
+/// the upper address dword; a 32-bit memory BAR uses only the low dword; I/O or
+/// reserved types fail closed (the driver maps MMIO only).
+fn read_nic_function<E: Ecam>(
+    ecam: &E,
+    bdf: Bdf,
+    vendor: u32,
+    class: u32,
+) -> Result<NicFunction, NicDiscoveryError> {
+    let bar0_low = u64::from(
+        ecam.read_u32(bdf, PCI_BAR0_OFFSET)
+            .ok_or(NicDiscoveryError::EcamUnreadable)?,
+    );
+    if bar0_low & PCI_BAR_IO_SPACE != 0 {
+        return Err(NicDiscoveryError::BadBar);
+    }
+    let bar0 = if bar0_low & PCI_BAR_TYPE_MASK == PCI_BAR_TYPE_64 {
+        let high = u64::from(
+            ecam.read_u32(bdf, PCI_BAR0_OFFSET + 4)
+                .ok_or(NicDiscoveryError::EcamUnreadable)?,
+        );
+        (high << 32) | (bar0_low & !PCI_BAR_FLAG_MASK)
+    } else if bar0_low & PCI_BAR_TYPE_MASK == 0 {
+        bar0_low & !PCI_BAR_FLAG_MASK
+    } else {
+        return Err(NicDiscoveryError::BadBar);
+    };
+    if bar0 == 0 {
+        return Err(NicDiscoveryError::BadBar);
+    }
+    Ok(NicFunction {
+        bdf,
+        bar0,
+        vendor_id: (vendor & PCI_VENDOR_ID_MASK) as u16,
+        device_id: (vendor >> 16) as u16,
+        class,
+    })
+}
+
+/// Read the status dword over a located function's BAR0 MMIO window.
+///
+/// The caller must have proven the window is identity-mapped (the live path
+/// mints an [`crate::page_table::IdentityWindow`] exactly like the NVMe BAR0
+/// slice). A failed read is [`NicDiscoveryError::UnreadableStatus`], never a
+/// fabricated value.
+pub fn read_nic_identity<M: Mmio>(
+    function: NicFunction,
+    mmio: &M,
+) -> Result<NicIdentity, NicDiscoveryError> {
+    let status = mmio
+        .read_u32(NIC_STATUS_REG_OFFSET)
+        .ok_or(NicDiscoveryError::UnreadableStatus)?;
+    Ok(NicIdentity { function, status })
+}
+
+/// Emit `NIC ok=<0|1> ...` for the live discovery/identity slice.
+///
+/// Success pins `bdf`, `bar0`, `vid`, `did`, the raw `class` dword, and the
+/// status dword read over the window. A failure prints a stable
+/// `NIC ok=0 reason=<token>`.
+pub fn write_nic_line<E>(
+    result: Result<NicIdentity, NicDiscoveryError>,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    match result {
+        Ok(nic) => {
+            write_str(emit, "NIC ok=1 bdf=")?;
+            write_u64_dec(emit, u64::from(nic.function.bdf.raw()))?;
+            write_str(emit, " bar0=")?;
+            write_u64_hex(emit, nic.function.bar0)?;
+            write_str(emit, " vid=")?;
+            write_u64_hex(emit, u64::from(nic.function.vendor_id))?;
+            write_str(emit, " did=")?;
+            write_u64_hex(emit, u64::from(nic.function.device_id))?;
+            write_str(emit, " class=")?;
+            write_u64_hex(emit, u64::from(nic.function.class))?;
+            write_str(emit, " status=")?;
+            write_u64_hex(emit, u64::from(nic.status))?;
+            write_str(emit, "\n")
+        }
+        Err(err) => {
+            write_str(emit, "NIC ok=0 reason=")?;
+            write_str(emit, err.token())?;
+            write_str(emit, "\n")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +900,169 @@ mod tests {
             nic.receive(&mut buf),
             Ok(sent.len()),
             "queued frame drains even after the link drops"
+        );
+    }
+
+    /// MMIO shim for the identity read: returns `status` at the status offset
+    /// only, `None` everywhere else (and `None` for an absent status).
+    struct NicRegShim {
+        status: Option<u32>,
+    }
+
+    impl crate::nvme::provider_sealed::Sealed for NicRegShim {}
+
+    impl crate::nvme::Mmio for NicRegShim {
+        const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Fixture;
+
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            if offset == NIC_STATUS_REG_OFFSET {
+                self.status
+            } else {
+                None
+            }
+        }
+
+        fn read_u64(&self, _offset: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    /// Config dword for a matching network function: vendor 0x8086, device
+    /// 0x100e, base class 0x02, revision 0x03, 64-bit BAR0 at 0xfe000000.
+    fn nic_config() -> [u32; 6] {
+        let mut config = [0u32; 6];
+        config[0] = 0x100E_8086; // vendor | device << 16
+        config[2] = 0x0200_0003; // class 0x02, subclass 0x00, revision 0x03
+        config[4] = 0xFE00_0004; // BAR0 low: memory, 64-bit type
+        config[5] = 0; // BAR0 high
+        config
+    }
+
+    fn nic_ecam(config: [u32; 6]) -> crate::nvme::ConfigShim<6> {
+        crate::nvme::ConfigShim::new(Bdf::new(0, 0, 0), config)
+    }
+
+    #[test]
+    fn find_nic_locates_network_controller() {
+        let found = find_nic(&nic_ecam(nic_config())).unwrap();
+        assert_eq!(found.bdf, Bdf::new(0, 0, 0));
+        assert_eq!(found.bar0, 0xFE00_0000);
+        assert_eq!(found.vendor_id, 0x8086);
+        assert_eq!(found.device_id, 0x100E);
+        assert_eq!(found.class, 0x0200_0003);
+    }
+
+    #[test]
+    fn find_nic_scans_past_non_network_class() {
+        let mut config = nic_config();
+        config[2] = 0x0108_0002; // mass-storage NVMe, not a network controller
+        assert_eq!(
+            find_nic(&nic_ecam(config)),
+            Err(NicDiscoveryError::NoController)
+        );
+    }
+
+    #[test]
+    fn find_nic_accepts_32bit_memory_bar() {
+        let mut config = nic_config();
+        config[4] = 0xE000_0000; // 32-bit memory BAR (type bits 0), no high dword
+        let found = find_nic(&nic_ecam(config)).unwrap();
+        assert_eq!(found.bar0, 0xE000_0000);
+    }
+
+    #[test]
+    fn find_nic_rejects_zero_bar() {
+        let mut config = nic_config();
+        config[4] = 0;
+        config[5] = 0;
+        assert_eq!(find_nic(&nic_ecam(config)), Err(NicDiscoveryError::BadBar));
+    }
+
+    #[test]
+    fn find_nic_rejects_io_space_bar() {
+        let mut config = nic_config();
+        config[4] = 0x0000_E001; // bit 0 set: I/O space, not MMIO
+        assert_eq!(find_nic(&nic_ecam(config)), Err(NicDiscoveryError::BadBar));
+    }
+
+    #[test]
+    fn find_nic_rejects_reserved_bar_type() {
+        let mut config = nic_config();
+        config[4] = 0xFE00_0002; // 0b01 type: reserved
+        assert_eq!(find_nic(&nic_ecam(config)), Err(NicDiscoveryError::BadBar));
+    }
+
+    #[test]
+    fn find_nic_requires_high_dword_for_64bit_bar() {
+        // 64-bit type but the high dword is outside the shim array: fail closed
+        // rather than invent the upper address.
+        let mut config = [0u32; 5];
+        config[0] = 0x100E_8086;
+        config[2] = 0x0200_0003;
+        config[4] = 0xFE00_0004;
+        let ecam = crate::nvme::ConfigShim::new(Bdf::new(0, 0, 0), config);
+        assert_eq!(find_nic(&ecam), Err(NicDiscoveryError::EcamUnreadable));
+    }
+
+    #[test]
+    fn read_nic_identity_reads_status_over_window() {
+        let function = find_nic(&nic_ecam(nic_config())).unwrap();
+        let identity = read_nic_identity(
+            function,
+            &NicRegShim {
+                status: Some(0xABCD),
+            },
+        )
+        .expect("status dword readable");
+        assert_eq!(identity.function, function);
+        assert_eq!(identity.status, 0xABCD);
+    }
+
+    #[test]
+    fn read_nic_identity_fails_closed_when_status_unreadable() {
+        let function = find_nic(&nic_ecam(nic_config())).unwrap();
+        assert_eq!(
+            read_nic_identity(function, &NicRegShim { status: None }),
+            Err(NicDiscoveryError::UnreadableStatus)
+        );
+    }
+
+    fn collect_nic(result: Result<NicIdentity, NicDiscoveryError>) -> std::string::String {
+        let mut out = std::string::String::new();
+        write_nic_line::<core::convert::Infallible>(result, &mut |b| {
+            out.push(b as char);
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn write_nic_line_pins_every_field() {
+        let function = find_nic(&nic_ecam(nic_config())).unwrap();
+        let identity = NicIdentity {
+            function,
+            status: 0xABCD,
+        };
+        assert_eq!(
+            collect_nic(Ok(identity)),
+            "NIC ok=1 bdf=0 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000003 status=0xabcd\n"
+        );
+    }
+
+    #[test]
+    fn write_nic_line_fails_closed_on_error() {
+        assert_eq!(
+            collect_nic(Err(NicDiscoveryError::NoController)),
+            "NIC ok=0 reason=no-controller\n"
+        );
+        assert_eq!(
+            collect_nic(Err(NicDiscoveryError::BadBar)),
+            "NIC ok=0 reason=bad-bar\n"
+        );
+        assert_eq!(
+            collect_nic(Err(NicDiscoveryError::UnreadableStatus)),
+            "NIC ok=0 reason=status-unreadable\n"
         );
     }
 }

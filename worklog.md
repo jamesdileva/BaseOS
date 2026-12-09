@@ -10597,3 +10597,43 @@ Format per entry (per `implementation-guide.md` §31):
   baseos-kernel --lib --all-targets -- -D warnings` clean (exit 0).
 - **Final decision:** nit follow-up merged; S16 hardware-driver gate remains
   clear and unchanged.
+
+## S16 slice 3a: PCIe NIC discovery + BAR0 MMIO identity (2026-12-08)
+
+- **Decision:** add the hardware-facing discovery half to `net.rs` as a
+  host-verified slice. `find_nic` scans PCIe config space (reusing the S13
+  `nvme::Ecam`/`Bdf` rails) for the first function with base class 0x02
+  (network controller), decodes BAR0 (`read_nic_function`: 64-bit memory BAR
+  reads the high dword, 32-bit memory BAR uses the low dword, I/O-space and
+  reserved BAR types fail closed), and `read_nic_identity` reads one status
+  dword (offset 0x08) over the BAR0 window via the `nvme::Mmio` rail. New
+  fail-closed reason tokens: `no-controller`, `ecam-unreadable`, `bad-bar`,
+  `status-unreadable`. `write_nic_line` emits `NIC ok=<0|1> ...` mirroring the
+  `NVME-HW` witness. To let sibling modules build test shims without
+  re-opening the hardware seal to external crates, `nvme::provider_sealed` is
+  now `pub(crate)` (was private); the external `compile_fail` seal is intact.
+- **Why:** REVIEW TASK #1299 asked for the first NIC hardware slice and named
+  the NVMe build-up as the pattern. This slice proves enumeration + BAR0
+  identity purely synchronous MMIO, host-testable, with no DMA/IRQ/polling
+  dependency, so the later live wiring has nothing unproven beneath it. That
+  keeps the only-unproven interrupt path out of this segment.
+- **Alternatives:** go straight to live ECAM wiring + a QEMU `-device e1000`
+  in the same cycle (rejected: unverifiable here without a QEMU run and it
+  mixes the live-boot wiring into the first segment; NVMe slice1 was also
+  fixture-first); duplicate the whole `find_nvme` scanner (rejected: reuse the
+  `Ecam` trait and public PCI/BAR constants, only the class filter differs);
+  make `nvme::read_function` public and share it (rejected: it must preserve
+  the NVMe-specific `EcamUnreadable` vs `BadBar` token mapping, so a shared
+  decoder would risk the shipped NVMe gate).
+- **Expected result:** a NIC function advertising class 0x02 is found with its
+  vendor/device/class and BAR0; 32-bit and 64-bit memory BARs decode; zero,
+  I/O-space, reserved-type, missing-high-dword and absent-status paths all
+  fail closed with distinct tokens; the `NIC` line pins every field.
+- **Measured result (2026-12-08, Win11, host):** `cargo test -p baseos-kernel
+  --lib` = 563 passed / 0 failed / 1 ignored (was 552, +11); `net::` = 28
+  (was 17, +11); `cargo fmt -p baseos-kernel -- --check` clean; `cargo clippy
+  -p baseos-kernel --lib --all-targets -- -D warnings` clean (exit 0).
+- **Final decision:** host-verified discovery+identity merged. Next S16 slice:
+  wire the live ECAM window + `IdentityWindow`/`MmioWindowReader` in boot-uefi
+  and add `-device e1000` to the q35 boot so `NIC-HW ok=1` can be proven; DMA,
+  IRQ/polling, TX/RX wiring and link negotiation stay separate gated slices.

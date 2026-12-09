@@ -465,12 +465,14 @@ impl EcamWindow {
 /// Seal for the provenance-bearing reader traits ([`Ecam`], [`Mmio`],
 /// [`PhysRead`]).
 ///
-/// The module is private, so a crate outside `baseos-kernel` cannot name or
+/// The module is `pub(crate)`, so a crate outside `baseos-kernel` cannot name or
 /// implement [`Sealed`]. That is what makes [`NvmeSource::Hardware`]
 /// unreachable from a host-side backend: only readers compiled into this
 /// crate can carry the hardware token, so a fixture buffer can never declare
-/// itself hardware (REVIEW #1098 F2).
-mod provider_sealed {
+/// itself hardware (REVIEW #1098 F2). Crate-internal visibility lets sibling
+/// modules (e.g. `net`) add their own test shims without re-opening the seal
+/// to external crates.
+pub(crate) mod provider_sealed {
     /// Implemented by this crate's own reader types.
     pub trait Sealed {}
 }
