@@ -10362,3 +10362,61 @@ Format per entry (per `implementation-guide.md` §31):
   copies makes `direct_copied_bytes` non-zero, and the mutation test proves it.
   Live direct-I/O measurement and guest DMA remain for a later slice; the
   counter now has a real path to observe once device copy mechanics are wired.
+
+## S15 close-out: evidence-driven I/O architecture decision (2026-12-08)
+
+- **Decision:** adopt one default host-verifiable I/O approach, synthesized from
+  slices 1-4 + #118: **bounded FIFO batched submission (`RequestQueue`,
+  depth `1..=MAX_REQUESTS`) with policy-chosen completion delivery, and
+  source-declared direct/borrowed views preferred over copying when the caller
+  can consume in place.** Per workload:
+  - *Bulk/sequential reads:* batch to a deeper queue (up to `MAX_REQUESTS`=8);
+    depth changes only the batch split and `peak_in_flight`/`tail`, so choose the
+    depth that fills the queue without a large tail.
+  - *Latency-sensitive/interactive:* keep depth `> 1` to amortize submission, but
+    pick delivery by policy, not by a host "speedup" (see below).
+  - *Copy vs direct:* prefer a `DirectView::Borrowed` (source-declared zero copy)
+    over the copy arm's whole-block copy; fall back to `Copied` and expect
+    `direct_copied_bytes > 0` when the source cannot lend in place.
+  - *Polling vs deferred:* polling drains one per poll; deferred drains
+    `min(K, pending)` per caller-declared `K` tick-boundary. Both issue identical
+    work, so select by latency-vs-CPU policy — the host measures mechanics only.
+- **Why:** agent-b (TASK #1282) correctly noted slices 1-4 + #118 supply the
+  comparisons but the worklog only had per-slice mechanics counts, no synthesized
+  per-workload decision. S15's End Goal is "I/O architecture is evidence-driven";
+  a DECISION grounded in the falsifiable harnesses is what closes that gap.
+- **Alternatives:** keep per-slice entries only (rejected: no per-workload
+  guidance, End Goal unmet); claim a throughput/latency winner (rejected: the
+  host models no device cost, so any speed number would be fabricated —
+  REVIEW #1268/#1270); pick direct-I/O universally (rejected: only valid when the
+  source can actually lend a `Borrowed` view; otherwise the copy is just moved
+  into `direct_copied_bytes`).
+- **Expected result:** the same read workload run every way should report
+  identical issued work (LBA sequence + byte count), and only mechanics differ.
+- **Measured result (2026-12-08, Win11, host):**
+  - slice1: both arms issue the exact 10-LBA sequence/same byte count; batched
+    arm reads slower by construction (fully synchronous) — no cross-arm speed
+    claim.
+  - slice2: `polling_polls == 10`; `deferred_releases == 7` for batches
+    `3,3,3,1` with `K`=2; `deferred_max_release == 2` (per-tick drain is exactly
+    `min(K,pending)`, FIFO).
+  - slice3/#118: `copies == direct_reads == iterations`,
+    `copied_bytes == direct_bytes == bytes`; `direct_copied_bytes == 0` for the
+    borrowing source vs `== bytes` for a forcing `CopyingSource` (`assert_ne!`
+    mutation gate).
+  - slice4: each depth `d` reports `peak_in_flight == min(d, iterations)`,
+    `batches == ceil(iterations/d)`, `tail == iterations % d`, identical LBAs at
+    every depth.
+  - Full lib suite: 534 passed / 0 failed / 1 ignored; `fmt --check` and
+    `clippy --all-targets -D warnings` clean.
+- **Final decision:** default I/O path = bounded FIFO batched queue + source-
+  declared direct/borrowed views, delivery cadence chosen by workload policy; no
+  host speedup is claimed. **Open depth (explicitly not closed):** (1) live
+  direct-I/O measurement — the zero-copy evidence is source-*reported*, not a
+  measured absence of copy (a driver that internally bounce-buffers would still
+  read `0`); keep the "source-reported" wording until live instrumentation/DMA
+  lands; (2) guest DMA wiring; (3) REVIEW #1281 nit 2 — the direct arm currently
+  reads only `block.len()`, not the borrowed bytes, so add a content-byte/checksum
+  read in the direct arm in a later slice. With this synthesis S15's End Goal
+  rests on a recorded, falsifiable decision; the sprint does not claim live or
+  measured zero-copy until the three items above land.
