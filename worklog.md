@@ -10454,12 +10454,12 @@ Format per entry (per `implementation-guide.md` §31):
 ## S15 #121: reconcile the live NVMe block path with the decided default (2026-12-08)
 
 - **Decision:** reconcile the live NVMe block path (#101,
-  `boot-uefi/src/main.rs` live `run_block_proof_with` + `bench_random_reads_with`)
+  `crates/boot-uefi/src/main.rs` live `run_block_proof_with` + `bench_random_reads_with`)
   against the S15 close-out default by recording the outcome, not by changing live
   behavior this slice. Outcome: the **queue model is reconciled**; the
   **direct/borrowed view arm is a recorded divergence**.
   - *Reconciled (queue):* the live proof already runs over the same bounded-FIFO
-    `RequestQueue` used on the host: depth `MAX_REQUESTS` (=8), fail-closed
+    `RequestQueue` implementation/type used on the host: depth `MAX_REQUESTS` (=8), fail-closed
     `QueueFull` on the next submit, FIFO `execute_next_with` drain, per-request
     `Completion`/`QueueStats`. So the live path matches "bounded FIFO batched
     submission", and `BLOCK-LIVE ... q=8` is exactly that queue's depth.
@@ -10495,3 +10495,37 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** queue default RECONCILED; direct/borrowed view DIVERGENT and
   recorded. Live zero-copy stays the tracked open item, gated behind guest DMA,
   before any claim of measured zero-copy on the NVMe path.
+
+## S16 slice 1: network interface skeleton — NIC abstraction + RX/TX queues (2026-12-08)
+
+- **Decision:** open S16 with a host-verifiable `crates/kernel/src/net.rs`: a
+  `MacAddress` value type (unicast/multicast/broadcast classification), a
+  bounded FIFO `FrameQueue<FRAME, DEPTH>` (explicit `QueueFull`/`QueueEmpty`/
+  `BufferTooSmall`, no length fabrication), a `LinkState`, the `Nic` device
+  trait (`mac`/`link`/`transmit`/`receive`), and an in-memory `LoopbackNic`
+  reference backend. Registered as `pub mod net;` in `crates/kernel/src/lib.rs`.
+  No hardware, DMA, interrupts, or polling this slice.
+- **Why:** S16's work list opens with "NIC abstraction" then driver/RX-TX/
+  interrupts/polling. Pinning the failure model and ring semantics on the host
+  first keeps the later driver from defining them implicitly, the same order
+  S12 (block skeleton) and S14 (fs skeleton) used before their hardware slices.
+- **Alternatives:** start with a live e1000/RTL8139 driver (rejected: no
+  abstraction or failure contract to build on); model only the trait with no
+  queue (rejected: the roadmap names RX/TX queues, and queue-full/empty/buffer
+  behavior is exactly the part a driver leans on); store variable frames in a
+  heap buffer (rejected: this `core`-only module has no allocator).
+- **Expected result:** frame length below `MIN_FRAME_LEN` (14) →
+  `FrameTooSmall`; above `MAX_FRAME_LEN` (1514) → `FrameTooLarge`; transmit on a
+  down link → `LinkDown` with nothing queued; a full ring → `QueueFull` with
+  queued frames untouched; a short receive buffer → `BufferTooSmall` without
+  consuming; a loopback round-trip reproduces bytes in FIFO order.
+- **Measured result (2026-12-08, Win11, host):** 8 new `net` tests pass;
+  `cargo test -p baseos-kernel --lib` = 543 passed / 0 failed / 1 ignored
+  (was 535, +8). `cargo fmt --all -- --check` clean; `cargo clippy
+  -p baseos-kernel --lib --all-targets -- -D warnings` clean. This cycle also
+  fixed the two low nits from REVIEW #1290 on the S15 #121 entry
+  (`crates/boot-uefi/src/main.rs` path; "same `RequestQueue`
+  implementation/type").
+- **Final decision:** abstraction + queues pinned host-side; S16 driver,
+  interrupts, and polling remain. Next S16 slice is the reference driver over
+  this `Nic` trait.
