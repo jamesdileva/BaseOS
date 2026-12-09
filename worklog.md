@@ -10568,3 +10568,32 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** reference driver pinned host-side; the `Nic` trait is now
   driven by two backends (`LoopbackNic`, `RingNic`). Remaining S16 work: a real
   hardware driver replacing `service_tx`, interrupts, and polling.
+
+## S16 slice 2 review follow-up: REVIEW #1296 nits (2026-12-08)
+
+- **Decision:** address the three low, non-blocking nits from REVIEW #1296 on
+  `net.rs` without changing the approved contract. (1) `RingNic`'s *default*
+  const generics are now pinned by `ring_driver_default_depths_match_constants`,
+  which fills a bare `RingNic` (`TX_QUEUE_DEPTH`) to `QueueFull` and services a
+  `RingNic<64>` to exactly `RX_QUEUE_DEPTH`, so a drift to a literal default
+  fails. (2) `service_tx`'s pop-then-push branch now carries a `debug_assert!`
+  and an explicit unreachability comment (guard keeps RX non-full; frame already
+  fits), so the silent-loss path is loud in debug builds. (3) The link-before-
+  length precedence in `transmit` is documented in the module and trait docs and
+  pinned by `transmit_reports_link_down_before_length`.
+- **Why:** REVIEW #1296 approved the slice but noted the default-equals-constant
+  linkage was only compiler-visible, the completion push had a latent silent-loss
+  branch, and the error ordering was undocumented. Each is cheap to pin now and
+  prevents a future invariant drift from passing unnoticed.
+- **Alternatives:** reorder `transmit` to validate length before link state
+  (rejected: changes the approved failure model; documenting precedence is
+  sufficient); restructure `service_tx` to peek-then-push (rejected: widens the
+  `FrameQueue` API; the invariant holds with a debug assert).
+- **Expected result:** the same 552 kernel results, with the three failure modes
+  now test- or assert-pinned and the precedence documented. No behavior change.
+- **Measured result (2026-12-08, Win11, host):** `cargo test -p baseos-kernel
+  --lib` = 552 passed / 0 failed / 1 ignored (was 550, +2); `net::` = 17 (was 15,
+  +2); `cargo fmt -p baseos-kernel -- --check` clean; `cargo clippy -p
+  baseos-kernel --lib --all-targets -- -D warnings` clean (exit 0).
+- **Final decision:** nit follow-up merged; S16 hardware-driver gate remains
+  clear and unchanged.

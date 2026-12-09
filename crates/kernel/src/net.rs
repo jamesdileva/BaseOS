@@ -14,6 +14,10 @@
 //! - `receive` into a buffer shorter than the head frame →
 //!   [`NicError::BufferTooSmall`] (the frame stays queued).
 //!
+//! Precedence: `transmit` checks link state before frame length, so an invalid
+//! frame on a down link yields [`NicError::LinkDown`] (not `FrameTooSmall`/
+//! `FrameTooLarge`). Callers must bring the link up before judging length.
+//!
 //! Deliberately out of scope this slice: hardware descriptors, DMA, PHY
 //! link negotiation, interrupts, and polling. [`LoopbackNic`] is the
 //! in-memory reference backend the host tests drive end-to-end; a real
@@ -217,6 +221,9 @@ pub trait Nic {
 
     /// Queue one frame for transmission (length must be within
     /// [`MIN_FRAME_LEN`]..=[`MAX_FRAME_LEN`]).
+    ///
+    /// Link state is checked before frame length: a down link returns
+    /// [`NicError::LinkDown`] even if the frame is also invalid.
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NicError>;
 
     /// Dequeue one received frame into `buf`, returning its length.
@@ -354,7 +361,16 @@ impl<const TX_DEPTH: usize, const RX_DEPTH: usize> RingNic<TX_DEPTH, RX_DEPTH> {
             let Ok(len) = self.tx.pop(&mut buf) else {
                 break;
             };
-            if self.rx.push(&buf[..len]).is_err() {
+            // Unreachable by invariant: the loop guard keeps `rx` non-full and
+            // the popped frame is already `<= MAX_FRAME_LEN`, so the push cannot
+            // fail. If a future change breaks that, the frame is lost — make it
+            // loud in debug builds rather than silently dropping it.
+            let pushed = self.rx.push(&buf[..len]);
+            debug_assert!(
+                pushed.is_ok(),
+                "rx slot is guaranteed free by the !rx.is_full() guard"
+            );
+            if pushed.is_err() {
                 break;
             }
             moved += 1;
@@ -626,6 +642,52 @@ mod tests {
         let mut buf = [0u8; 64];
         assert_eq!(nic.receive(&mut buf), Ok(sent.len()));
         assert_eq!(&buf[..sent.len()], sent.as_slice());
+    }
+
+    #[test]
+    fn ring_driver_default_depths_match_constants() {
+        // The const-generic defaults must track the exported constants; a
+        // drift to a literal would otherwise pass every other test.
+        let mut nic: RingNic = RingNic::new(MacAddress::new([0x02, 0, 0, 0, 0, 0x0D]));
+        for i in 0..TX_QUEUE_DEPTH {
+            assert_eq!(nic.transmit(&frame_of(20, i as u8)), Ok(()));
+        }
+        assert_eq!(nic.tx_pending(), TX_QUEUE_DEPTH);
+        assert_eq!(nic.transmit(&frame_of(20, 0xFF)), Err(NicError::QueueFull));
+
+        // Pin the default RX capacity independently: a wider TX ring can
+        // enqueue more than one RX ring's worth, and service stops at exactly
+        // RX_QUEUE_DEPTH.
+        let mut wide_tx: RingNic<64> = RingNic::new(MacAddress::new([0x02, 0, 0, 0, 0, 0x0E]));
+        for i in 0..64u8 {
+            assert_eq!(wide_tx.transmit(&frame_of(20, i)), Ok(()));
+        }
+        assert_eq!(wide_tx.service_tx(), RX_QUEUE_DEPTH);
+        assert_eq!(wide_tx.rx_ready(), RX_QUEUE_DEPTH);
+        assert_eq!(wide_tx.tx_pending(), 64 - RX_QUEUE_DEPTH);
+    }
+
+    #[test]
+    fn transmit_reports_link_down_before_length() {
+        let mut nic = RingNic::<4, 4>::with_link(MacAddress::BROADCAST, LinkState::Down);
+        assert_eq!(
+            nic.transmit(&frame_of(MIN_FRAME_LEN - 1, 0)),
+            Err(NicError::LinkDown)
+        );
+        assert_eq!(
+            nic.transmit(&frame_of(MAX_FRAME_LEN + 1, 0)),
+            Err(NicError::LinkDown)
+        );
+
+        nic.set_link(LinkState::Up);
+        assert_eq!(
+            nic.transmit(&frame_of(MIN_FRAME_LEN - 1, 0)),
+            Err(NicError::FrameTooSmall)
+        );
+        assert_eq!(
+            nic.transmit(&frame_of(MAX_FRAME_LEN + 1, 0)),
+            Err(NicError::FrameTooLarge)
+        );
     }
 
     #[test]
