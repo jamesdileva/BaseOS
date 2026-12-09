@@ -10450,3 +10450,48 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** content assertion landed; `direct_copied_bytes` still
   reports only source-declared copies. Live direct-I/O measurement, guest DMA,
   and the separate live-path reconciliation (TASK #121) remain open.
+
+## S15 #121: reconcile the live NVMe block path with the decided default (2026-12-08)
+
+- **Decision:** reconcile the live NVMe block path (#101,
+  `boot-uefi/src/main.rs` live `run_block_proof_with` + `bench_random_reads_with`)
+  against the S15 close-out default by recording the outcome, not by changing live
+  behavior this slice. Outcome: the **queue model is reconciled**; the
+  **direct/borrowed view arm is a recorded divergence**.
+  - *Reconciled (queue):* the live proof already runs over the same bounded-FIFO
+    `RequestQueue` used on the host: depth `MAX_REQUESTS` (=8), fail-closed
+    `QueueFull` on the next submit, FIFO `execute_next_with` drain, per-request
+    `Completion`/`QueueStats`. So the live path matches "bounded FIFO batched
+    submission", and `BLOCK-LIVE ... q=8` is exactly that queue's depth.
+  - *Divergent (direct/borrowed):* the live accessor bounces every block through
+    the driver-owned identity-mapped `io_data` frame (`buf -> io_data` before a
+    write, `io_data -> buf` after a read). It is therefore a copy path, not the
+    decided `DirectView::Borrowed` source-declared zero-copy path.
+- **Why:** #121 is the gate before S16; the decided default must either match the
+  shipped live path or the mismatch must be explicit. Shipping a copy path while
+  the worklog prefers borrowed views would make the S15 decision untrue for the
+  only real device.
+- **Why the direct arm is not reconciled now:** NVMe moves data by DMA from a
+  physical address (PRP). The block-proof caller buffer is a stack `[u8; 4096]`
+  with no known physical address, so it cannot be lent to the controller as a
+  `Borrowed` view without either (a) DMA into a caller buffer whose physical
+  address is pinned, or (b) a fixed driver-owned shared frame. That is exactly
+  open item (2) "guest DMA wiring" in the S15 decision, so this is a deliberate
+  scope defer, not an oversight.
+- **Alternatives:** implement live DMA-to-caller-buffer now (rejected: needs a
+  physical-address pin + PRP plumbing, a separate slice, not a reconciliation);
+  drop the borrowed-view preference from the decision (rejected: still valid for
+  in-place consumers and proven falsifiable host-side); leave the live path
+  undocumented against the decision (rejected: #121 exists to prevent that).
+- **Expected result:** a reader can see the live path satisfies the queue default
+  and knows the one remaining copy is deliberate and bounded.
+- **Measured result (2026-12-08, read-only reconciliation):** no code change; no
+  test-count change (535 pass / 1 ignored). Confirmed the live proof uses the same
+  `RequestQueue` (`block.rs:1585`/`1616`) and that the copies are the `io_data`
+  bounce at `main.rs:6329-6338` (write/read). Conditions to close the divergence:
+  a pinned caller-buffer physical address (or fixed shared frame) + PRP built from
+  it; then `direct_copied_bytes == 0` becomes measurable live instead of
+  source-reported.
+- **Final decision:** queue default RECONCILED; direct/borrowed view DIVERGENT and
+  recorded. Live zero-copy stays the tracked open item, gated behind guest DMA,
+  before any claim of measured zero-copy on the NVMe path.

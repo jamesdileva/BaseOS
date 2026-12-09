@@ -15,8 +15,11 @@ Review before each work segment. Keep <=20 lines, compact.
   (kernel all-targets + boot-uefi uefi target) clean, fmt clean.
 - Keep: fixture `NVME ok=1 src=fixture` line untouched; do NOT flip src=hw.
   Fixture bdf=24 pinned. Live proof is `NVME-HW` only.
-- Next: #91 gate-list parity (boot summary vs test cases); S13 slice 3 Identify
-  Namespace needs a reusable admin SQ-tail/CQ-head consumer (CQ0HDBL, DSTRD).
+- S15 DONE: #121 reconciled live NVMe path vs decided default. Queue RECONCILED
+  (live proof uses same bounded-FIFO RequestQueue, q=8). Direct/borrowed view
+  DIVERGENT: live bounces through identity-mapped io_data frame (copy), not
+  Borrowed; gated on guest DMA. 535 pass/1 ignored, worklog entry appended.
+- Next: S16 (roadmap, network hardware). #121 done; no open S15 threads.
 - Conventions: STRUCTURAL_FAIL = usize::MAX; ASCII .ps1; raw EFI;
   ST+96/BS+56/64/232/320 efiapi; 16KiB map+slack 4096; no comments unless asked.
 - Env: Win11, PowerShell 5.1 (no rg); QEMU+OVMF at C:\Users\j\msys64\ucrt64.
