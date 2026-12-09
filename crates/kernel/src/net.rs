@@ -220,6 +220,11 @@ pub trait Nic {
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NicError>;
 
     /// Dequeue one received frame into `buf`, returning its length.
+    ///
+    /// Link-independent by contract: frames already queued on the RX ring are
+    /// still deliverable while the link is down (they arrived before the drop),
+    /// so `receive` does not consult [`Nic::link`]. A driver must not assume a
+    /// down link flushes or hides queued frames.
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NicError>;
 }
 
@@ -280,6 +285,103 @@ impl Nic for LoopbackNic {
 
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NicError> {
         self.media.pop(buf)
+    }
+}
+
+/// Reference NIC driver over the [`Nic`] trait, modelled as two descriptor
+/// rings: a TX ring the caller enqueues into and a distinct RX ring the driver
+/// dequeues from. No hardware, DMA, or interrupts are wired yet — [`Self::service_tx`]
+/// stands in for descriptor completion by moving finished TX frames onto the RX
+/// ring, so a host test drives the whole path.
+///
+/// The defaults are [`TX_QUEUE_DEPTH`] and [`RX_QUEUE_DEPTH`]; tests use
+/// shallower rings to reach the full/partial-service edges cheaply.
+#[derive(Debug)]
+pub struct RingNic<const TX_DEPTH: usize = TX_QUEUE_DEPTH, const RX_DEPTH: usize = RX_QUEUE_DEPTH> {
+    mac: MacAddress,
+    link: LinkState,
+    tx: FrameQueue<MAX_FRAME_LEN, TX_DEPTH>,
+    rx: FrameQueue<MAX_FRAME_LEN, RX_DEPTH>,
+}
+
+impl<const TX_DEPTH: usize, const RX_DEPTH: usize> RingNic<TX_DEPTH, RX_DEPTH> {
+    /// Build an up-link driver bound to `mac` with empty TX/RX rings.
+    #[must_use]
+    pub const fn new(mac: MacAddress) -> Self {
+        Self {
+            mac,
+            link: LinkState::Up,
+            tx: FrameQueue::new(),
+            rx: FrameQueue::new(),
+        }
+    }
+
+    /// Build a driver in an explicit link state.
+    #[must_use]
+    pub const fn with_link(mac: MacAddress, link: LinkState) -> Self {
+        Self {
+            mac,
+            link,
+            tx: FrameQueue::new(),
+            rx: FrameQueue::new(),
+        }
+    }
+
+    /// Set the link state (models PHY up/down).
+    pub fn set_link(&mut self, link: LinkState) {
+        self.link = link;
+    }
+
+    /// Number of frames waiting on the TX ring for completion.
+    #[must_use]
+    pub const fn tx_pending(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Number of completed frames waiting on the RX ring for delivery.
+    #[must_use]
+    pub const fn rx_ready(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Stand-in for descriptor completion: move finished TX frames onto the RX
+    /// ring, returning how many moved. Bounded and lossless — service stops as
+    /// soon as the RX ring is full, leaving the rest queued on TX.
+    pub fn service_tx(&mut self) -> usize {
+        let mut moved = 0;
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        while !self.tx.is_empty() && !self.rx.is_full() {
+            let Ok(len) = self.tx.pop(&mut buf) else {
+                break;
+            };
+            if self.rx.push(&buf[..len]).is_err() {
+                break;
+            }
+            moved += 1;
+        }
+        moved
+    }
+}
+
+impl<const TX_DEPTH: usize, const RX_DEPTH: usize> Nic for RingNic<TX_DEPTH, RX_DEPTH> {
+    fn mac(&self) -> MacAddress {
+        self.mac
+    }
+
+    fn link(&self) -> LinkState {
+        self.link
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NicError> {
+        if self.link != LinkState::Up {
+            return Err(NicError::LinkDown);
+        }
+        validate_frame_len(frame.len())?;
+        self.tx.push(frame)
+    }
+
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NicError> {
+        self.rx.pop(buf)
     }
 }
 
@@ -417,5 +519,127 @@ mod tests {
         assert_eq!(out, [1u8; 32]);
         assert!(!q.is_full());
         assert!(!q.is_empty());
+    }
+
+    fn ring_nic(mac: MacAddress) -> RingNic<4, 4> {
+        RingNic::new(mac)
+    }
+
+    #[test]
+    fn ring_driver_separates_tx_and_rx_until_service() {
+        let mut nic = ring_nic(MacAddress::new([0x02, 0, 0, 0, 0, 7]));
+        let sent = frame_of(60, 0xC3);
+        assert_eq!(nic.transmit(&sent), Ok(()));
+        assert_eq!(nic.tx_pending(), 1);
+        assert_eq!(nic.rx_ready(), 0);
+
+        let mut buf = [0u8; 64];
+        assert_eq!(nic.receive(&mut buf), Err(NicError::QueueEmpty));
+
+        assert_eq!(nic.service_tx(), 1);
+        assert_eq!(nic.tx_pending(), 0);
+        assert_eq!(nic.rx_ready(), 1);
+
+        assert_eq!(nic.receive(&mut buf), Ok(sent.len()));
+        assert_eq!(&buf[..sent.len()], sent.as_slice());
+        assert_eq!(nic.receive(&mut buf), Err(NicError::QueueEmpty));
+    }
+
+    #[test]
+    fn ring_driver_fifo_roundtrip_preserves_order() {
+        let mut nic = ring_nic(MacAddress::new([0x02, 0, 0, 0, 0, 8]));
+        for i in 0..4u8 {
+            assert_eq!(nic.transmit(&frame_of(20, i)), Ok(()));
+        }
+        assert_eq!(nic.service_tx(), 4);
+
+        let mut buf = [0u8; 32];
+        for i in 0..4u8 {
+            let len = nic.receive(&mut buf).expect("delivered frame");
+            assert_eq!(len, 20);
+            assert_eq!(buf[1], i, "FIFO TX->RX order preserved");
+        }
+        assert_eq!(nic.receive(&mut buf), Err(NicError::QueueEmpty));
+    }
+
+    #[test]
+    fn ring_driver_tx_full_refuses_without_side_effect() {
+        let mut nic = ring_nic(MacAddress::new([0x02, 0, 0, 0, 0, 9]));
+        for i in 0..4u8 {
+            assert_eq!(nic.transmit(&frame_of(20, i)), Ok(()));
+        }
+        assert_eq!(nic.tx_pending(), 4);
+        assert_eq!(nic.transmit(&frame_of(20, 0xFF)), Err(NicError::QueueFull));
+        assert_eq!(nic.tx_pending(), 4, "refused frame not queued");
+        assert_eq!(nic.rx_ready(), 0, "service not implied by transmit");
+    }
+
+    #[test]
+    fn ring_driver_service_stops_when_rx_full_then_resumes() {
+        let mut nic: RingNic<4, 2> = RingNic::new(MacAddress::new([0x02, 0, 0, 0, 0, 0x0A]));
+        for i in 0..4u8 {
+            assert_eq!(nic.transmit(&frame_of(20, i)), Ok(()));
+        }
+
+        assert_eq!(nic.service_tx(), 2, "rx ring holds only two");
+        assert_eq!(nic.rx_ready(), 2);
+        assert_eq!(nic.tx_pending(), 2, "remainder kept on tx, not dropped");
+        assert_eq!(nic.service_tx(), 0, "no room until rx drains");
+
+        let mut buf = [0u8; 32];
+        assert_eq!(nic.receive(&mut buf), Ok(20));
+        assert_eq!(buf[1], 0);
+        assert_eq!(nic.service_tx(), 1, "one slot freed, one more moves");
+        assert_eq!(nic.tx_pending(), 1);
+    }
+
+    #[test]
+    fn ring_driver_link_down_refuses_transmit_but_drains_queue() {
+        let mut nic = RingNic::<4, 4>::new(MacAddress::new([0x02, 0, 0, 0, 0, 0x0B]));
+        let sent = frame_of(64, 0x44);
+        assert_eq!(nic.transmit(&sent), Ok(()));
+        assert_eq!(nic.service_tx(), 1);
+
+        nic.set_link(LinkState::Down);
+        assert_eq!(nic.link(), LinkState::Down);
+        assert_eq!(nic.transmit(&frame_of(64, 0x55)), Err(NicError::LinkDown));
+
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            nic.receive(&mut buf),
+            Ok(sent.len()),
+            "pre-drop frame stays deliverable while link is down"
+        );
+    }
+
+    #[test]
+    fn ring_driver_short_buffer_keeps_frame() {
+        let mut nic = ring_nic(MacAddress::new([0x02, 0, 0, 0, 0, 0x0C]));
+        let sent = frame_of(60, 0x77);
+        assert_eq!(nic.transmit(&sent), Ok(()));
+        assert_eq!(nic.service_tx(), 1);
+
+        let mut small = [0u8; 10];
+        assert_eq!(nic.receive(&mut small), Err(NicError::BufferTooSmall));
+        assert_eq!(nic.rx_ready(), 1, "short buffer must not consume");
+
+        let mut buf = [0u8; 64];
+        assert_eq!(nic.receive(&mut buf), Ok(sent.len()));
+        assert_eq!(&buf[..sent.len()], sent.as_slice());
+    }
+
+    #[test]
+    fn loopback_receive_ignores_link_state_by_contract() {
+        let mut nic = LoopbackNic::with_link(MacAddress::BROADCAST, LinkState::Up);
+        let sent = frame_of(64, 0x21);
+        assert_eq!(nic.transmit(&sent), Ok(()));
+
+        nic.set_link(LinkState::Down);
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            nic.receive(&mut buf),
+            Ok(sent.len()),
+            "queued frame drains even after the link drops"
+        );
     }
 }

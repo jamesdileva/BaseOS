@@ -10529,3 +10529,42 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** abstraction + queues pinned host-side; S16 driver,
   interrupts, and polling remain. Next S16 slice is the reference driver over
   this `Nic` trait.
+
+## S16 slice 2: reference descriptor-ring NIC driver over `Nic` (2026-12-08)
+
+- **Decision:** add `RingNic<TX_DEPTH, RX_DEPTH>` to `crates/kernel/src/net.rs`
+  — a host-verifiable reference driver that implements the S16 slice1 [`Nic`]
+  trait over two distinct `FrameQueue` descriptor rings: callers `transmit` into
+  the TX ring, `service_tx` models descriptor completion / DMA by moving finished
+  frames onto the RX ring (bounded, lossless: stops when RX is full, remainder
+  stays queued on TX), and `receive` dequeues from RX. Ring depths default to
+  `TX_QUEUE_DEPTH`/`RX_QUEUE_DEPTH`, which consumes the previously-unused
+  `TX_QUEUE_DEPTH` (REVIEW #1294 F1). `Nic::receive` now documents that it is
+  link-independent — queued frames stay deliverable while the link is down
+  (REVIEW #1294 F2), pinned by a new loopback test. No hardware, DMA, or
+  interrupts wired.
+- **Why:** S16's work list is abstraction → driver → RX/TX → interrupts/polling.
+  The driver is the next vertical slice: it exercises the trait end-to-end on the
+  host and separates TX/RX ownership, so the later hardware slice only has to
+  swap `service_tx` for real descriptor completion rather than invent queue and
+  failure semantics.
+- **Alternatives:** fold the driver into the eventual live e1000/RTL8139 slice
+  (rejected: leaves the TX/RX-ring split and full/partial-service edges untested
+  until hardware exists); single `media` ring like `LoopbackNic` (rejected: that
+  is slice1's loopback, it does not model a distinct TX→RX hand-off); add a
+  `peek` to `FrameQueue` to move without a scratch buffer (rejected: checking
+  `!rx.is_full()` before pop/push makes the move provably lossless without
+  widening the queue API).
+- **Expected result:** TX and RX tracked separately (`tx_pending`/`rx_ready`);
+  FIFO TX→RX round-trip preserves bytes and order; TX full → `QueueFull` with no
+  side effect; link down → `LinkDown` on transmit but already-queued frames still
+  drain; short receive buffer → `BufferTooSmall` keeping the frame; service stops
+  at RX-full and resumes as RX drains.
+- **Measured result (2026-12-08, Win11, host):** 7 new `net` tests pass (15 total
+  in `net::`); `cargo test -p baseos-kernel --lib` = 550 passed / 0 failed / 1
+  ignored (was 543, +7); `cargo test --workspace` all suites green (kernel 550,
+  boot-uefi 87, boot-info 23, +4/+4/+2/+5); `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean.
+- **Final decision:** reference driver pinned host-side; the `Nic` trait is now
+  driven by two backends (`LoopbackNic`, `RingNic`). Remaining S16 work: a real
+  hardware driver replacing `service_tx`, interrupts, and polling.
