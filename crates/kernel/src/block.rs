@@ -956,14 +956,54 @@ where
     })
 }
 
+/// A block view returned by [`DirectSource::direct_block`].
+///
+/// The variant is the zero-copy evidence: [`DirectView::Borrowed`] means the
+/// source lent the device bytes in place and the consumer read them without a
+/// copy, while [`DirectView::Copied`] means the source could not lend in place
+/// and had to materialise a private copy first. [`compare_direct_io`] adds the
+/// length of every `Copied` view to [`DirectIoCompare::direct_copied_bytes`], so
+/// a source that copies makes the zero-copy result non-zero instead of silently
+/// reporting success. That is what makes the claim falsifiable: forcing a copy
+/// flips the counter.
+///
+/// The `Copied` variant is intentionally block-sized (the inherent cost of an
+/// owned copy) and is not boxed: this `core`-only module has no allocator yet.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+pub enum DirectView<'a> {
+    /// Device bytes lent in place; the consumer borrows them with no copy.
+    Borrowed(&'a [u8]),
+    /// The source copied the block into this owned buffer.
+    Copied([u8; BLOCK_SIZE]),
+}
+
+impl DirectView<'_> {
+    /// Bytes visible to the consumer.
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            DirectView::Borrowed(bytes) => bytes,
+            DirectView::Copied(bytes) => bytes,
+        }
+    }
+
+    /// Bytes the source copied to produce this view (`0` when borrowed).
+    fn copied_len(&self) -> usize {
+        match self {
+            DirectView::Borrowed(_) => 0,
+            DirectView::Copied(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// Zero-copy read source for the S15 slice3 direct-I/O harness.
 ///
 /// Unlike [`BlockDevice::read_block`], which copies a block into a caller buffer,
-/// [`Self::direct_block`] hands back a borrowed view of the device's bytes so a
-/// consumer can process them in place with no intermediate copy. It is
-/// deliberately separate from [`BlockDevice`] so the copy-vs-direct comparison
-/// can drive both arms over the *same* underlying source and prove they issue
-/// identical reads.
+/// [`Self::direct_block`] reports whether the device bytes were lent in place
+/// ([`DirectView::Borrowed`]) or had to be copied ([`DirectView::Copied`]). It
+/// is deliberately separate from [`BlockDevice`] so the copy-vs-direct
+/// comparison can drive both arms over the *same* underlying source and prove
+/// they issue identical reads.
 ///
 /// `direct_block` must validate its own bounds and return
 /// [`BlockError::OutOfRange`] rather than panicking (the [`RamDisk`] impl does).
@@ -976,8 +1016,8 @@ pub trait DirectSource {
     /// Total addressable blocks.
     fn direct_block_count(&self) -> u64;
 
-    /// Borrow block `lba` in place (no copy).
-    fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError>;
+    /// Read block `lba`, reporting whether it was lent in place or copied.
+    fn direct_block(&self, lba: u64) -> Result<DirectView<'_>, BlockError>;
 }
 
 impl<const BLOCKS: usize> DirectSource for RamDisk<BLOCKS> {
@@ -989,25 +1029,18 @@ impl<const BLOCKS: usize> DirectSource for RamDisk<BLOCKS> {
         BLOCKS as u64
     }
 
-    fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError> {
+    fn direct_block(&self, lba: u64) -> Result<DirectView<'_>, BlockError> {
         if BLOCK_SIZE == 0 {
             return Err(BlockError::InvalidGeometry);
         }
         if lba >= self.direct_block_count() {
             return Err(BlockError::OutOfRange);
         }
-        RamDisk::block(self, lba).ok_or(BlockError::OutOfRange)
+        RamDisk::block(self, lba)
+            .map(DirectView::Borrowed)
+            .ok_or(BlockError::OutOfRange)
     }
 }
-
-/// Copies the zero-copy direct-I/O arm performs per block.
-///
-/// This is a **declared model property, not a measurement**: the host does not
-/// instrument `memcpy`, so the zero-copy claim is that the direct arm hands the
-/// device bytes to the consumer by reference and, by construction, performs no
-/// per-block copy. The harness tests pin it through
-/// [`DirectIoCompare::direct_copied_bytes`].
-pub const ZERO_COPY_COPIES_PER_BLOCK: u64 = 0;
 
 /// Result of a copy-vs-direct (zero-copy) I/O comparison (S15 slice3).
 ///
@@ -1031,7 +1064,9 @@ pub struct DirectIoCompare {
     pub direct_reads: u64,
     /// Bytes observed by reference in the direct arm (`== bytes`).
     pub direct_bytes: u64,
-    /// Bytes the direct arm copied (`== 0`, see [`ZERO_COPY_COPIES_PER_BLOCK`]).
+    /// Bytes the direct arm copied. `0` when every view was
+    /// [`DirectView::Borrowed`]; non-zero when the source reported a copy, so
+    /// a regression to "always zero" fails against a copying source.
     pub direct_copied_bytes: u64,
 }
 
@@ -1050,12 +1085,14 @@ fn workload_lba(start_lba: u64, offset: u64, block_count: u64) -> Result<u64, Bl
 /// Compare a copy-based read path against a direct-I/O / zero-copy candidate
 /// over the same workload (S15 slice3, host-verifiable).
 ///
-/// The copy arm reads each block via [`DirectSource::direct_block`] and copies it into
-/// `buf` (a whole-block transfer into the caller buffer). The direct arm reads
-/// the same blocks in the same order via [`DirectSource::direct_block`] but consumes the
-/// borrowed bytes in place, copying nothing. Because both arms drive the same
-/// source with the same LBA sequence, they issue identical reads; only the copy
-/// mechanics differ.
+/// The copy arm reads each block via [`DirectSource::direct_block`] and copies
+/// its bytes into `buf` (a whole-block transfer into the caller buffer). The
+/// direct arm reads the same blocks in the same order and consumes each view in
+/// place, copying nothing of its own — but it adds the source-reported
+/// [`DirectView::Copied`] bytes to [`DirectIoCompare::direct_copied_bytes`], so
+/// a source that cannot lend in place makes the direct arm's copy count
+/// non-zero. Because both arms drive the same source with the same LBA sequence,
+/// they issue identical reads; only the copy mechanics differ.
 ///
 /// Refusals mirror [`bench_reads_with`]: `block_size == 0` →
 /// [`BlockError::InvalidGeometry`], `buf.len() != block_size` →
@@ -1103,7 +1140,8 @@ pub fn compare_direct_io<S: DirectSource>(
     let mut i = 0u64;
     while i < iterations {
         let lba = workload_lba(start_lba, i, block_count)?;
-        let block = source.direct_block(lba)?;
+        let view = source.direct_block(lba)?;
+        let block = view.as_slice();
         if block.len() != block_size {
             return Err(BlockError::BufferSize);
         }
@@ -1111,21 +1149,22 @@ pub fn compare_direct_io<S: DirectSource>(
         i += 1;
     }
 
-    // Direct arm: the same blocks consumed by reference, no copy.
+    // Direct arm: the same blocks consumed in place. Any copy the *source* had
+    // to perform to produce the view is reported in `direct_copied_bytes`.
     let mut direct_reads = 0u64;
     let mut direct_bytes = 0u64;
     let mut direct_copied_bytes = 0u64;
     let mut i = 0u64;
     while i < iterations {
         let lba = workload_lba(start_lba, i, block_count)?;
-        let block = source.direct_block(lba)?;
+        let view = source.direct_block(lba)?;
+        let block = view.as_slice();
         if block.len() != block_size {
             return Err(BlockError::BufferSize);
         }
         direct_reads += 1;
         direct_bytes = direct_bytes.saturating_add(block.len() as u64);
-        direct_copied_bytes = direct_copied_bytes
-            .saturating_add((block.len() as u64).saturating_mul(ZERO_COPY_COPIES_PER_BLOCK));
+        direct_copied_bytes = direct_copied_bytes.saturating_add(view.copied_len() as u64);
         i += 1;
     }
 
@@ -2362,7 +2401,7 @@ mod tests {
             self.data.len() as u64
         }
 
-        fn direct_block(&self, lba: u64) -> Result<&[u8], BlockError> {
+        fn direct_block(&self, lba: u64) -> Result<DirectView<'_>, BlockError> {
             let n = self.calls.get();
             self.calls.set(n + 1);
             if let Some(fail_from) = self.fail_from {
@@ -2373,7 +2412,7 @@ mod tests {
             let idx = usize::try_from(lba).map_err(|_| BlockError::OutOfRange)?;
             let block = self.data.get(idx).ok_or(BlockError::OutOfRange)?;
             self.lbas.borrow_mut()[n as usize] = lba;
-            Ok(block.as_slice())
+            Ok(DirectView::Borrowed(block.as_slice()))
         }
     }
 
@@ -2395,14 +2434,60 @@ mod tests {
         assert_eq!(result.copied_bytes, result.bytes);
         assert_eq!(result.direct_reads, 10, "one read per block in direct arm");
         assert_eq!(result.direct_bytes, result.bytes);
-        assert_eq!(ZERO_COPY_COPIES_PER_BLOCK, 0);
         assert_eq!(
             result.direct_copied_bytes, 0,
-            "zero-copy arm copies nothing"
+            "a borrowing source copies nothing in the direct arm"
         );
         // The copy arm really moved the last block's bytes into `buf`
         // (start 3, ten reads over an 8-block device -> last lba 4).
         assert_eq!(buf[0], 4);
+    }
+
+    #[test]
+    fn compare_direct_io_counts_copy_in_the_direct_arm() {
+        // S15 closure gate: the zero-copy counter must be driven by what the
+        // source reports, not by a constant. A borrowing source yields 0; the
+        // same workload through a source that must copy yields `bytes`. If the
+        // harness regressed to "direct_copied_bytes is always 0", this fails.
+        struct CopyingSource;
+        impl DirectSource for CopyingSource {
+            fn direct_block_size(&self) -> usize {
+                BLOCK_SIZE
+            }
+            fn direct_block_count(&self) -> u64 {
+                8
+            }
+            fn direct_block(&self, lba: u64) -> Result<DirectView<'_>, BlockError> {
+                if lba >= 8 {
+                    return Err(BlockError::OutOfRange);
+                }
+                // Force a real per-block copy into an owned buffer.
+                let mut owned = [lba as u8; BLOCK_SIZE];
+                owned[1] = 0xA5;
+                Ok(DirectView::Copied(owned))
+            }
+        }
+
+        let mut buf = [0u8; BLOCK_SIZE];
+        let borrowed = compare_direct_io(&RamDisk::<8>::new(), 0, 4, &mut buf).unwrap();
+        assert_eq!(borrowed.direct_bytes, 4 * BLOCK_SIZE as u64);
+        assert_eq!(
+            borrowed.direct_copied_bytes, 0,
+            "borrowing source performs no copy"
+        );
+
+        let copied = compare_direct_io(&CopyingSource, 0, 4, &mut buf).unwrap();
+        assert_eq!(copied.direct_bytes, 4 * BLOCK_SIZE as u64);
+        assert_eq!(
+            copied.direct_copied_bytes, copied.bytes,
+            "forcing a copy must flip direct_copied_bytes from 0 to bytes"
+        );
+        assert_ne!(
+            borrowed.direct_copied_bytes, copied.direct_copied_bytes,
+            "the counter distinguishes copied from borrowed reads"
+        );
+        // The direct arm really consumed the copied bytes.
+        assert_eq!(buf[1], 0xA5);
     }
 
     #[test]
@@ -2429,8 +2514,8 @@ mod tests {
             fn direct_block_count(&self) -> u64 {
                 0
             }
-            fn direct_block(&self, _lba: u64) -> Result<&[u8], BlockError> {
-                Ok(&[])
+            fn direct_block(&self, _lba: u64) -> Result<DirectView<'_>, BlockError> {
+                Ok(DirectView::Borrowed(&[]))
             }
         }
         struct ZeroBlockSize;
@@ -2441,8 +2526,8 @@ mod tests {
             fn direct_block_count(&self) -> u64 {
                 8
             }
-            fn direct_block(&self, _lba: u64) -> Result<&[u8], BlockError> {
-                Ok(&[])
+            fn direct_block(&self, _lba: u64) -> Result<DirectView<'_>, BlockError> {
+                Ok(DirectView::Borrowed(&[]))
             }
         }
 

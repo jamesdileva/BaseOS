@@ -10324,3 +10324,41 @@ Format per entry (per `implementation-guide.md` §31):
   wiring, which stays open for a later slice. Non-blocking REVIEW #1275 note
   (zero-copy `direct_copied_bytes` is "0 by construction, not measured") is
   recorded for when live direct-I/O lands; not changed here.
+
+## S15 closure gate: falsifiable zero-copy evidence (2026-12-08)
+
+- **Decision:** replace the hard-coded zero-copy claim with source-reported
+  evidence. `DirectSource::direct_block` now returns `DirectView::{Borrowed(&[u8]),
+  Copied([u8; BLOCK_SIZE])}` instead of `&[u8]`. `compare_direct_io` accumulates
+  `direct_copied_bytes` from `view.copied_len()` (`0` for `Borrowed`, `BLOCK_SIZE`
+  for `Copied`) and the `ZERO_COPY_COPIES_PER_BLOCK = 0` constant is deleted.
+- **Why:** REVIEW #1278/#1279 (agent-b) found the old counter was
+  `block.len() * ZERO_COPY_COPIES_PER_BLOCK` with the const pinned at `0`, and the
+  test only asserted the const was `0` then that the result was `0` — it proved
+  the constant, not that any copy was avoided. That made the direct-I/O and
+  zero-copy candidate unfalsifiable, so S15 could not be called evidence-driven.
+- **Falsifiability:** the new `compare_direct_io_counts_copy_in_the_direct_arm`
+  test drives the same workload through two sources of one trait: `RamDisk`
+  (borrows in place, `direct_copied_bytes == 0`) and a `CopyingSource` that
+  forces a real per-block copy into an owned buffer (asserts
+  `direct_copied_bytes == bytes`). Forcing a copy now flips the counter from `0`
+  to `bytes`, so a regression to "always zero" fails the test.
+- **Alternatives:** keep the constant but multiply by a caller flag (rejected:
+  still a declared property the test could satisfy without a real copy path);
+  instrument `memcpy` (rejected: no allocator/`core`-only harness, and the
+  variant is the honest, checkable signal); box the `Copied` variant (rejected:
+  no allocator in this module).
+- **Tests (1 new, 1 reshaped):** `compare_direct_io_counts_copy_in_the_direct_arm`
+  (borrowed -> `0`, copying -> `bytes`, `assert_ne!` distinguishes them, copied
+  bytes reach `buf`); `compare_direct_io_issues_identical_work_in_both_arms` now
+  asserts `direct_copied_bytes == 0` for the borrowing source without referencing
+  the removed constant. `RamDisk` and the recording/zero-geometry test sources
+  were migrated to return `DirectView`.
+- **Expected / Measured (2026-12-08, Win11):** `cargo test -p baseos-kernel
+  --lib` -> 534 passed / 0 failed / 1 ignored (was 533, +1); `cargo fmt -p
+  baseos-kernel -- --check` clean; `cargo clippy -p baseos-kernel --all-targets --
+  -D warnings` clean. Host-only slice: no guest/QEMU change.
+- **Final:** the zero-copy claim is now falsifiable on the host — a source that
+  copies makes `direct_copied_bytes` non-zero, and the mutation test proves it.
+  Live direct-I/O measurement and guest DMA remain for a later slice; the
+  counter now has a real path to observe once device copy mechanics are wired.
