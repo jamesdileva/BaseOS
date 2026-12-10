@@ -10666,7 +10666,7 @@ Format per entry (per `implementation-guide.md` §31):
   `EcamWindowReader`/`MmioWindowReader` already bound-check the whole bus scan);
   reuse `write_nic_line`'s old `NIC` tag and rename in the shell (rejected: one
   canonical witness name, `NIC-HW`, matching `NVME-HW`).
-- **Risk #1300 cross-checks:** (1) first-fault-stops is kept and documented �
+- **Risk #1300 cross-checks:** (1) first-fault-stops is kept and documented —
   `find_nic` returns the first network-class function, so a bad BAR on an
   earlier NIC still aborts; acceptable for the single-e1000 QEMU target and
   noted for multi-NIC hardware. (2) status-alone is rejected by the e1000 pin.
@@ -10720,3 +10720,14 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** merged. Next S16 slice wires these rings onto live e1000
   DMA memory + MMIO doorbells (TX/RX); link negotiation and IRQ-vs-polling
   (#114) stay separate gated slices. #122 (live NVMe zero-copy) remains backlog.
+
+## Fix: restore U+FFFD mojibake in worklog (board #127, 2026-12-10)
+
+- **Decision:** restore the em dash on the S16 slice3b "Risk #1300 cross-checks"
+  line that f50c65f had replaced with U+FFFD (EF BF BD).
+- **Why:** parent bbb8a29 had 0 U+FFFD; f50c65f reintroduced exactly one, re-breaking
+  the #96/#115 mojibake class during a non-ASCII edit.
+- **Measured result:** whole-file scan for EF BF BD = 0; file is valid UTF-8; the
+  restored character is a proper UTF-8 em dash (E2 80 94) matching the 443 already
+  present in the file.
+- **Final decision:** docs-only fix; no code, test, or gate changes.
