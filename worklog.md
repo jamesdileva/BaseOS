@@ -10731,3 +10731,26 @@ Format per entry (per `implementation-guide.md` §31):
   restored character is a proper UTF-8 em dash (E2 80 94) matching the 443 already
   present in the file.
 - **Final decision:** docs-only fix; no code, test, or gate changes.
+
+## S16 slice4 follow-up: split TX/RX descriptors (REVIEW #1309 F2, 2026-12-10)
+
+- **Decision:** replace the single `E1000Descriptor` with two distinct types,
+  `TxDescriptor` and `RxDescriptor`, each with its own `to_bytes`/`from_bytes`,
+  and give `TxDescriptorRing`/`RxDescriptorRing` their matching element type.
+- **Why:** the two legacy 16-byte descriptors are not byte-compatible past
+  `length`. TX uses offset 10=`cso`, 11=`cmd`, 13=`css`; RX uses offset
+  10..12=`checksum` and 13=`errors`. A shared struct silently mis-mapped RX
+  checksum/error words onto TX command fields, a latent bug the live DMA/RX
+  slice (#126) would have inherited. F2 was the stated gate precondition.
+- **Alternatives:** keep one struct and only document the RX offsets (rejected:
+  documentation does not stop the ring code from writing the wrong fields);
+  add a tag enum (rejected: more runtime surface for no compile-time gain).
+- **Expected result:** it is now a type error to feed an RX descriptor into a TX
+  ring or read TX `cmd` off an RX slot; the RX layout test pins offsets
+  10..12=checksum and 13=errors.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel`
+  = 574 passed / 0 failed / 1 ignored (+1 net test: `net::` 39); `cargo fmt -p
+  baseos-kernel --check` clean; `cargo clippy -p baseos-kernel --all-targets`
+  clean. Host-only; no boot/QEMU change.
+- **Final decision:** merged. Unblocks S16 slice5 (#126): wire rings onto live
+  e1000 DMA + TCTL/RCTL/TDBAL/TDBAH/TDLEN/TDH/TDT/RDBAL/RDBAH/RDLEN/RDH/RDT.

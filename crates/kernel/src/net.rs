@@ -649,23 +649,29 @@ pub const RX_DESC_STATUS_DD: u8 = 0x01;
 /// RX descriptor status: end of packet.
 pub const RX_DESC_STATUS_EOP: u8 = 0x02;
 
-/// One legacy e1000 16-byte descriptor, decoded from its on-ring byte layout.
+/// One legacy e1000 16-byte **transmit** descriptor, decoded from its on-ring
+/// byte layout.
 ///
-/// The device reads and writes these structures directly over DMA, so the byte
-/// layout is fixed: `buffer_addr` (8 bytes, little-endian), `length` (2),
-/// `cso` (1), `cmd` (1), `status` (1), `css` (1), `special` (2). The ring
-/// ownership protocol rides on `status`: a cleared [`TX_DESC_STATUS_DD`] (TX) /
-/// [`RX_DESC_STATUS_DD`] (RX) means the device owns the buffer; the device sets
-/// it to hand ownership back.
+/// The device reads and writes this structure directly over DMA, so the bytes
+/// are fixed: `buffer_addr` (8, little-endian), `length` (2), `cso` (1), `cmd`
+/// (1), `status` (1), `css` (1), `special` (2). The ring ownership protocol
+/// rides on `status`: a cleared [`TX_DESC_STATUS_DD`] means the device owns the
+/// buffer; the device sets it to hand ownership back.
+///
+/// This is a *distinct type* from [`RxDescriptor`] on purpose. The two legacy
+/// descriptors share only `buffer_addr`/`length`/`status`/`special`; past
+/// `length` they diverge (TX offset 10=`cso`, 11=`cmd`, 13=`css`; RX offset
+/// 10..12=`checksum`, 13=`errors`). Keeping them separate makes it impossible
+/// to mis-map a TX command byte onto an RX checksum word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct E1000Descriptor {
+pub struct TxDescriptor {
     /// DMA address of the frame buffer.
     pub buffer_addr: u64,
     /// Frame length in bytes.
     pub length: u16,
     /// Checksum offset (unused here).
     pub cso: u8,
-    /// Command bits (TX only).
+    /// Command bits.
     pub cmd: u8,
     /// Status bits (device-written ownership/completion).
     pub status: u8,
@@ -675,7 +681,7 @@ pub struct E1000Descriptor {
     pub special: u16,
 }
 
-impl E1000Descriptor {
+impl TxDescriptor {
     /// An all-zero descriptor (device-owned, no buffer/length).
     pub const ZERO: Self = Self {
         buffer_addr: 0,
@@ -687,7 +693,7 @@ impl E1000Descriptor {
         special: 0,
     };
 
-    /// Serialize to the exact 16-byte little-endian on-ring layout.
+    /// Serialize to the exact 16-byte little-endian transmit layout.
     #[must_use]
     pub fn to_bytes(self) -> [u8; E1000_DESCRIPTOR_LEN] {
         let mut out = [0u8; E1000_DESCRIPTOR_LEN];
@@ -701,7 +707,7 @@ impl E1000Descriptor {
         out
     }
 
-    /// Decode a descriptor from its 16-byte little-endian on-ring layout.
+    /// Decode a descriptor from its 16-byte little-endian transmit layout.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; E1000_DESCRIPTOR_LEN]) -> Self {
         let mut addr = [0u8; 8];
@@ -722,6 +728,77 @@ impl E1000Descriptor {
     }
 }
 
+/// One legacy e1000 16-byte **receive** descriptor, decoded from its on-ring
+/// byte layout.
+///
+/// The device writes this structure directly over DMA. The fixed layout is
+/// `buffer_addr` (8, little-endian), `length` (2, offset 8..10), `checksum`
+/// (2, offset 10..12), `status` (1, offset 12), `errors` (1, offset 13),
+/// `special` (2, offset 14..16). The device sets [`RX_DESC_STATUS_DD`] (and
+/// usually [`RX_DESC_STATUS_EOP`]) in `status` to hand a filled buffer back.
+/// See [`TxDescriptor`] for why RX and TX are separate types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RxDescriptor {
+    /// DMA address of the frame buffer.
+    pub buffer_addr: u64,
+    /// Frame length in bytes (device-written).
+    pub length: u16,
+    /// Fragment checksum (device-written, unused here).
+    pub checksum: u16,
+    /// Status bits (device-written ownership/completion).
+    pub status: u8,
+    /// Error bits (device-written, unused here).
+    pub errors: u8,
+    /// Device-specific control (device-written, unused here).
+    pub special: u16,
+}
+
+impl RxDescriptor {
+    /// An all-zero descriptor (device-owned, no buffer/length).
+    pub const ZERO: Self = Self {
+        buffer_addr: 0,
+        length: 0,
+        checksum: 0,
+        status: 0,
+        errors: 0,
+        special: 0,
+    };
+
+    /// Serialize to the exact 16-byte little-endian receive layout.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; E1000_DESCRIPTOR_LEN] {
+        let mut out = [0u8; E1000_DESCRIPTOR_LEN];
+        out[0..8].copy_from_slice(&self.buffer_addr.to_le_bytes());
+        out[8..10].copy_from_slice(&self.length.to_le_bytes());
+        out[10..12].copy_from_slice(&self.checksum.to_le_bytes());
+        out[12] = self.status;
+        out[13] = self.errors;
+        out[14..16].copy_from_slice(&self.special.to_le_bytes());
+        out
+    }
+
+    /// Decode a descriptor from its 16-byte little-endian receive layout.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; E1000_DESCRIPTOR_LEN]) -> Self {
+        let mut addr = [0u8; 8];
+        addr.copy_from_slice(&bytes[0..8]);
+        let mut length = [0u8; 2];
+        length.copy_from_slice(&bytes[8..10]);
+        let mut checksum = [0u8; 2];
+        checksum.copy_from_slice(&bytes[10..12]);
+        let mut special = [0u8; 2];
+        special.copy_from_slice(&bytes[14..16]);
+        Self {
+            buffer_addr: u64::from_le_bytes(addr),
+            length: u16::from_le_bytes(length),
+            checksum: u16::from_le_bytes(checksum),
+            status: bytes[12],
+            errors: bytes[13],
+            special: u16::from_le_bytes(special),
+        }
+    }
+}
+
 /// Bounded TX descriptor ring modelling the driver→device→driver ownership
 /// handoff for the legacy e1000 transmit path (host-only; no MMIO/DMA).
 ///
@@ -731,7 +808,7 @@ impl E1000Descriptor {
 /// full ring refuses [`NicError::QueueFull`] without touching any descriptor.
 #[derive(Debug, Clone)]
 pub struct TxDescriptorRing<const DEPTH: usize> {
-    descriptors: [E1000Descriptor; DEPTH],
+    descriptors: [TxDescriptor; DEPTH],
     head: usize,
     tail: usize,
     outstanding: usize,
@@ -742,7 +819,7 @@ impl<const DEPTH: usize> TxDescriptorRing<DEPTH> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            descriptors: [E1000Descriptor::ZERO; DEPTH],
+            descriptors: [TxDescriptor::ZERO; DEPTH],
             head: 0,
             tail: 0,
             outstanding: 0,
@@ -769,7 +846,7 @@ impl<const DEPTH: usize> TxDescriptorRing<DEPTH> {
 
     /// Inspect a slot without transferring ownership.
     #[must_use]
-    pub fn descriptor(&self, slot: usize) -> Option<E1000Descriptor> {
+    pub fn descriptor(&self, slot: usize) -> Option<TxDescriptor> {
         self.descriptors.get(slot).copied()
     }
 
@@ -780,7 +857,7 @@ impl<const DEPTH: usize> TxDescriptorRing<DEPTH> {
             return Err(NicError::QueueFull);
         }
         let slot = self.head;
-        self.descriptors[slot] = E1000Descriptor {
+        self.descriptors[slot] = TxDescriptor {
             buffer_addr,
             length,
             cso: 0,
@@ -819,7 +896,7 @@ impl<const DEPTH: usize> TxDescriptorRing<DEPTH> {
             return None;
         }
         let finished = (descriptor.buffer_addr, descriptor.length);
-        self.descriptors[self.tail] = E1000Descriptor::ZERO;
+        self.descriptors[self.tail] = TxDescriptor::ZERO;
         self.tail = (self.tail + 1) % DEPTH;
         self.outstanding -= 1;
         Some(finished)
@@ -840,7 +917,7 @@ impl<const DEPTH: usize> Default for TxDescriptorRing<DEPTH> {
 /// buffer to the driver and re-arms the slot (keeping its address) for reuse.
 #[derive(Debug, Clone)]
 pub struct RxDescriptorRing<const DEPTH: usize> {
-    descriptors: [E1000Descriptor; DEPTH],
+    descriptors: [RxDescriptor; DEPTH],
     head: usize,
     tail: usize,
     ready: usize,
@@ -850,7 +927,7 @@ impl<const DEPTH: usize> RxDescriptorRing<DEPTH> {
     /// Build a ring with `buffers` armed as empty, device-owned slots.
     #[must_use]
     pub fn new(buffers: [u64; DEPTH]) -> Self {
-        let mut descriptors = [E1000Descriptor::ZERO; DEPTH];
+        let mut descriptors = [RxDescriptor::ZERO; DEPTH];
         for (index, buffer_addr) in buffers.into_iter().enumerate() {
             descriptors[index].buffer_addr = buffer_addr;
         }
@@ -876,7 +953,7 @@ impl<const DEPTH: usize> RxDescriptorRing<DEPTH> {
 
     /// Inspect a slot without transferring ownership.
     #[must_use]
-    pub fn descriptor(&self, slot: usize) -> Option<E1000Descriptor> {
+    pub fn descriptor(&self, slot: usize) -> Option<RxDescriptor> {
         self.descriptors.get(slot).copied()
     }
 
@@ -908,7 +985,9 @@ impl<const DEPTH: usize> RxDescriptorRing<DEPTH> {
         }
         let received = (descriptor.buffer_addr, descriptor.length);
         self.descriptors[self.tail].length = 0;
+        self.descriptors[self.tail].checksum = 0;
         self.descriptors[self.tail].status = 0;
+        self.descriptors[self.tail].errors = 0;
         self.tail = (self.tail + 1) % DEPTH;
         self.ready -= 1;
         Some(received)
@@ -1411,8 +1490,8 @@ mod tests {
     }
 
     #[test]
-    fn e1000_descriptor_layout_is_little_endian_and_pinned() {
-        let descriptor = E1000Descriptor {
+    fn tx_descriptor_layout_is_little_endian_and_pinned() {
+        let descriptor = TxDescriptor {
             buffer_addr: 0x1122_3344_5566_7788,
             length: 0x00AA,
             cso: 0x10,
@@ -1441,7 +1520,46 @@ mod tests {
             &[0xCC, 0xBB],
             "special little-endian at offset 14"
         );
-        assert_eq!(E1000Descriptor::from_bytes(&bytes), descriptor);
+        assert_eq!(TxDescriptor::from_bytes(&bytes), descriptor);
+    }
+
+    #[test]
+    fn rx_descriptor_layout_pins_checksum_and_errors_offsets() {
+        // F2: the RX word at offset 10 is a 16-bit checksum and offset 13 is
+        // `errors`, NOT TX's `cso`/`cmd`/`css`. This test fails if anyone folds
+        // the two layouts back together.
+        let descriptor = RxDescriptor {
+            buffer_addr: 0x1122_3344_5566_7788,
+            length: 0x00AA,
+            checksum: 0xDDEE,
+            status: RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP,
+            errors: 0x42,
+            special: 0xBBCC,
+        };
+        let bytes = descriptor.to_bytes();
+        assert_eq!(
+            &bytes[0..8],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+            "buffer address is little-endian at offset 0"
+        );
+        assert_eq!(
+            &bytes[8..10],
+            &[0xAA, 0x00],
+            "length little-endian at offset 8"
+        );
+        assert_eq!(
+            &bytes[10..12],
+            &[0xEE, 0xDD],
+            "checksum little-endian at offset 10"
+        );
+        assert_eq!(bytes[12], 0x03, "status at offset 12");
+        assert_eq!(bytes[13], 0x42, "errors at offset 13");
+        assert_eq!(
+            &bytes[14..16],
+            &[0xCC, 0xBB],
+            "special little-endian at offset 14"
+        );
+        assert_eq!(RxDescriptor::from_bytes(&bytes), descriptor);
     }
 
     #[test]
@@ -1464,7 +1582,7 @@ mod tests {
 
         ring.complete(slot).unwrap();
         assert_eq!(ring.reclaim(), Some((0x1000, 60)));
-        assert_eq!(ring.descriptor(slot).unwrap(), E1000Descriptor::ZERO);
+        assert_eq!(ring.descriptor(slot).unwrap(), TxDescriptor::ZERO);
         assert_eq!(ring.outstanding(), 0);
         assert_eq!(ring.reclaim(), None);
     }
