@@ -36,13 +36,21 @@
 //! state machine that hands buffer ownership to the device and back. It performs
 //! no DMA and touches no MMIO; the live slice drives the same calls against DMA
 //! memory and the e1000 TDT/TDH/RDT/RDH registers.
+//!
+//! S16 slice 5a adds the host-verifiable DMA/register half: the e1000 BAR0
+//! register map and `TCTL`/`RCTL`/`TIPG` values, a fail-closed [`NicRingSpec`]
+//! (16-byte aligned base, 128-byte-multiple length), volatile descriptor
+//! store/load with a seq-cst compiler fence *before* the `TDT`/`RDT` doorbell
+//! (REVIEW #1311 risks 1-2), and the ordered `IMC`/`TIPG`/ring/`RCTL`/`TCTL`
+//! bring-up. It still touches no live MMIO; the live slice binds `MmioWrite`
+//! to the identity-proven BAR0 window and drives one real TX/RX pair.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
 use crate::nvme::{
-    pci_vendor_id, Bdf, Ecam, Mmio, PCI_BAR0_OFFSET, PCI_BAR_FLAG_MASK, PCI_BAR_IO_SPACE,
-    PCI_BAR_TYPE_64, PCI_BAR_TYPE_MASK, PCI_CLASS_OFFSET, PCI_NO_VENDOR, PCI_VENDOR_ID_MASK,
-    PCI_VENDOR_OFFSET,
+    pci_vendor_id, Bdf, Ecam, Mmio, MmioWrite, PCI_BAR0_OFFSET, PCI_BAR_FLAG_MASK,
+    PCI_BAR_IO_SPACE, PCI_BAR_TYPE_64, PCI_BAR_TYPE_MASK, PCI_CLASS_OFFSET, PCI_NO_VENDOR,
+    PCI_VENDOR_ID_MASK, PCI_VENDOR_OFFSET,
 };
 
 /// Length of a MAC address in bytes.
@@ -994,6 +1002,346 @@ impl<const DEPTH: usize> RxDescriptorRing<DEPTH> {
     }
 }
 
+/// BAR0-relative offset of the e1000 device-control register (`CTRL`).
+pub const E1000_REG_CTRL: u32 = 0x0000;
+
+/// BAR0-relative offset of the e1000 device-status register (`STATUS`).
+pub const E1000_REG_STATUS: u32 = 0x0008;
+
+/// BAR0-relative offset of the e1000 interrupt-mask-clear register (`IMC`).
+pub const E1000_REG_IMC: u32 = 0x00D8;
+
+/// BAR0-relative offset of the e1000 receive-control register (`RCTL`).
+pub const E1000_REG_RCTL: u32 = 0x0100;
+
+/// BAR0-relative offset of the e1000 transmit-control register (`TCTL`).
+pub const E1000_REG_TCTL: u32 = 0x0400;
+
+/// BAR0-relative offset of the e1000 transmit-inter-packet-gap register (`TIPG`).
+pub const E1000_REG_TIPG: u32 = 0x0410;
+
+/// BAR0-relative offset of the e1000 RX descriptor-ring base low dword.
+pub const E1000_REG_RDBAL: u32 = 0x2800;
+
+/// BAR0-relative offset of the e1000 RX descriptor-ring base high dword.
+pub const E1000_REG_RDBAH: u32 = 0x2804;
+
+/// BAR0-relative offset of the e1000 RX descriptor-ring length register.
+pub const E1000_REG_RDLEN: u32 = 0x2808;
+
+/// BAR0-relative offset of the e1000 RX descriptor-ring head register.
+pub const E1000_REG_RDH: u32 = 0x2810;
+
+/// BAR0-relative offset of the e1000 RX descriptor-ring tail register.
+pub const E1000_REG_RDT: u32 = 0x2818;
+
+/// BAR0-relative offset of the e1000 TX descriptor-ring base low dword.
+pub const E1000_REG_TDBAL: u32 = 0x3800;
+
+/// BAR0-relative offset of the e1000 TX descriptor-ring base high dword.
+pub const E1000_REG_TDBAH: u32 = 0x3804;
+
+/// BAR0-relative offset of the e1000 TX descriptor-ring length register.
+pub const E1000_REG_TDLEN: u32 = 0x3808;
+
+/// BAR0-relative offset of the e1000 TX descriptor-ring head register.
+pub const E1000_REG_TDH: u32 = 0x3810;
+
+/// BAR0-relative offset of the e1000 TX descriptor-ring tail register.
+pub const E1000_REG_TDT: u32 = 0x3818;
+
+/// `CTRL.SLU`: set link up (drives PHY autonegotiation on the 82540EM).
+pub const E1000_CTRL_SLU: u32 = 1 << 6;
+
+/// `CTRL.RST`: device reset (self-clearing).
+pub const E1000_CTRL_RST: u32 = 1 << 26;
+
+/// `STATUS.LU`: the link is up (autonegotiation complete).
+pub const E1000_STATUS_LU: u32 = 1 << 1;
+
+/// `RCTL.EN`: receive enable.
+pub const E1000_RCTL_EN: u32 = 1 << 1;
+
+/// `RCTL.BAM`: accept broadcast frames (without it broadcasts are dropped).
+pub const E1000_RCTL_BAM: u32 = 1 << 15;
+
+/// `TCTL.EN`: transmit enable.
+pub const E1000_TCTL_EN: u32 = 1 << 1;
+
+/// `TCTL.PSP`: pad short packets to the 64-byte Ethernet minimum.
+pub const E1000_TCTL_PSP: u32 = 1 << 3;
+
+/// `TCTL.CT`: collision threshold (0x0F in bits 4..12).
+pub const E1000_TCTL_CT: u32 = 0x0F << 4;
+
+/// `TCTL.COLD`: collision distance (0x40 in bits 12..22).
+pub const E1000_TCTL_COLD: u32 = 0x40 << 12;
+
+/// Default `TIPG` (IPGT=10, IPGR1=8, IPGR2=6), the value the 82540EM expects.
+pub const E1000_TIPG_DEFAULT: u32 = 0x0060_200A;
+
+/// `TCTL` value the driver programs: enable, pad short packets, default
+/// collision threshold/distance.
+pub const E1000_TCTL_VALUE: u32 = E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_CT | E1000_TCTL_COLD;
+
+/// `RCTL` value the driver programs: enable plus broadcast accept.
+pub const E1000_RCTL_VALUE: u32 = E1000_RCTL_EN | E1000_RCTL_BAM;
+
+/// Required alignment of a descriptor-ring base (`TDBAL`/`RDBAL`).
+pub const E1000_RING_ALIGN: u64 = 16;
+
+/// A descriptor-ring length must be a non-zero multiple of this many bytes.
+pub const E1000_RING_LEN_MULTIPLE: u64 = 128;
+
+/// Upper bound on a descriptor-ring length accepted here (82540EM limit).
+pub const E1000_MAX_RING_BYTES: u64 = 0x1_0000;
+
+/// A fully validated legacy e1000 descriptor-ring geometry.
+///
+/// Construction is the fail-closed gate the reviewer requires (REVIEW #1311
+/// risk 2): a ring base must be [`E1000_RING_ALIGN`]-byte aligned, and its
+/// length a non-zero multiple of [`E1000_RING_LEN_MULTIPLE`] no larger than
+/// [`E1000_MAX_RING_BYTES`]. Programming helpers accept only this type, so an
+/// unvalidated base/length can never reach `TDBAL`/`RDBAL`/`TDLEN`/`RDLEN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicRingSpec {
+    base: u64,
+    len: u64,
+}
+
+impl NicRingSpec {
+    /// Validate and wrap a ring base/length pair.
+    pub fn new(base: u64, len: u64) -> Result<Self, NicBringupError> {
+        if base == 0 || !base.is_multiple_of(E1000_RING_ALIGN) {
+            return Err(NicBringupError::BadRingBase);
+        }
+        if len == 0 || !len.is_multiple_of(E1000_RING_LEN_MULTIPLE) || len > E1000_MAX_RING_BYTES {
+            return Err(NicBringupError::BadRingLength);
+        }
+        Ok(Self { base, len })
+    }
+
+    /// Physical base of the descriptor ring.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Ring length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// A validated ring is never empty (its length is a non-zero multiple of
+    /// [`E1000_RING_LEN_MULTIPLE`]); present to pair with [`Self::len`].
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Number of 16-byte descriptors the ring holds.
+    #[must_use]
+    pub const fn descriptors(&self) -> u32 {
+        (self.len / E1000_DESCRIPTOR_LEN as u64) as u32
+    }
+
+    /// Low dword of the 64-bit ring base (`TDBAL`/`RDBAL`).
+    #[must_use]
+    pub const fn base_low(&self) -> u32 {
+        self.base as u32
+    }
+
+    /// High dword of the 64-bit ring base (`TDBAH`/`RDBAH`).
+    #[must_use]
+    pub const fn base_high(&self) -> u32 {
+        (self.base >> 32) as u32
+    }
+}
+
+/// Fail-closed e1000 ring bring-up failure (never panics; no partial claim).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NicBringupError {
+    /// A ring base was zero or not [`E1000_RING_ALIGN`]-byte aligned.
+    BadRingBase,
+    /// A ring length was zero, not a [`E1000_RING_LEN_MULTIPLE`] multiple, or
+    /// above [`E1000_MAX_RING_BYTES`].
+    BadRingLength,
+    /// A descriptor slot index/range fell outside the ring buffer.
+    BadSlot,
+    /// The MMIO backend refused a register write.
+    WriteRefused,
+}
+
+impl NicBringupError {
+    /// Stable fail-closed reason token for the `NIC` witness.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::BadRingBase => "bad-ring-base",
+            Self::BadRingLength => "bad-ring-length",
+            Self::BadSlot => "bad-slot",
+            Self::WriteRefused => "write-refused",
+        }
+    }
+}
+
+fn descriptor_range(ring: &[u8], slot: usize) -> Result<(usize, u8), NicBringupError> {
+    let offset = slot
+        .checked_mul(E1000_DESCRIPTOR_LEN)
+        .ok_or(NicBringupError::BadSlot)?;
+    let end = offset
+        .checked_add(E1000_DESCRIPTOR_LEN)
+        .ok_or(NicBringupError::BadSlot)?;
+    if end > ring.len() {
+        return Err(NicBringupError::BadSlot);
+    }
+    Ok((offset, 0))
+}
+
+/// Serialize a TX descriptor into the DMA ring at `slot` with volatile stores,
+/// then issue a seq-cst compiler fence so the bytes are ordered **before** the
+/// `TDT` doorbell (REVIEW #1311 risk 1). The caller must write the doorbell
+/// only after this returns; a plain `to_bytes` copy would let the compiler
+/// reorder or dead-store-eliminate the descriptor, publishing a torn entry.
+pub fn store_tx_descriptor(
+    ring: &mut [u8],
+    slot: usize,
+    descriptor: TxDescriptor,
+) -> Result<(), NicBringupError> {
+    let (offset, _) = descriptor_range(ring, slot)?;
+    let bytes = descriptor.to_bytes();
+    let base = ring.as_mut_ptr();
+    for (index, byte) in bytes.iter().enumerate() {
+        // SAFETY: `offset + index` is inside `ring` (checked above); volatile
+        // stops the compiler from eliding the store into shared DMA memory.
+        unsafe { core::ptr::write_volatile(base.add(offset + index), *byte) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Serialize an RX descriptor into the DMA ring at `slot` with volatile stores
+/// and a trailing seq-cst compiler fence, exactly like [`store_tx_descriptor`].
+pub fn store_rx_descriptor(
+    ring: &mut [u8],
+    slot: usize,
+    descriptor: RxDescriptor,
+) -> Result<(), NicBringupError> {
+    let (offset, _) = descriptor_range(ring, slot)?;
+    let bytes = descriptor.to_bytes();
+    let base = ring.as_mut_ptr();
+    for (index, byte) in bytes.iter().enumerate() {
+        // SAFETY: `offset + index` is inside `ring` (checked above); volatile
+        // stops the compiler from eliding the store into shared DMA memory.
+        unsafe { core::ptr::write_volatile(base.add(offset + index), *byte) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Load a TX descriptor from the DMA ring at `slot` with volatile loads so a
+/// device-written status byte is never served from a stale register.
+pub fn load_tx_descriptor(ring: &[u8], slot: usize) -> Result<TxDescriptor, NicBringupError> {
+    let (offset, _) = descriptor_range(ring, slot)?;
+    let mut bytes = [0u8; E1000_DESCRIPTOR_LEN];
+    let base = ring.as_ptr();
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: `offset + index` is inside `ring` (checked above); volatile
+        // reads observe the device's DMA update of the shared status byte.
+        *byte = unsafe { core::ptr::read_volatile(base.add(offset + index)) };
+    }
+    Ok(TxDescriptor::from_bytes(&bytes))
+}
+
+/// Load an RX descriptor from the DMA ring at `slot` with volatile loads.
+pub fn load_rx_descriptor(ring: &[u8], slot: usize) -> Result<RxDescriptor, NicBringupError> {
+    let (offset, _) = descriptor_range(ring, slot)?;
+    let mut bytes = [0u8; E1000_DESCRIPTOR_LEN];
+    let base = ring.as_ptr();
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: `offset + index` is inside `ring` (checked above); volatile
+        // reads observe the device's DMA update of length/status/errors.
+        *byte = unsafe { core::ptr::read_volatile(base.add(offset + index)) };
+    }
+    Ok(RxDescriptor::from_bytes(&bytes))
+}
+
+fn write_reg<M: MmioWrite>(mmio: &mut M, offset: u32, value: u32) -> Result<(), NicBringupError> {
+    if mmio.write_u32(offset, value) {
+        Ok(())
+    } else {
+        Err(NicBringupError::WriteRefused)
+    }
+}
+
+/// Disable every e1000 interrupt source (`IMC` is write-to-clear then mask).
+pub fn mask_nic_interrupts<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_IMC, u32::MAX)
+}
+
+/// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
+pub fn set_tipg<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_TIPG, E1000_TIPG_DEFAULT)
+}
+
+/// Program the TX descriptor ring base/length and reset its head/tail to zero.
+///
+/// The `spec` is already validated, so `TDBAL`/`TDBAH`/`TDLEN` can never be
+/// written with a misaligned base or a bad length (REVIEW #1311 risk 2).
+pub fn program_tx_ring<M: MmioWrite>(
+    mmio: &mut M,
+    spec: NicRingSpec,
+) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_TDBAL, spec.base_low())?;
+    write_reg(mmio, E1000_REG_TDBAH, spec.base_high())?;
+    write_reg(mmio, E1000_REG_TDLEN, spec.len() as u32)?;
+    write_reg(mmio, E1000_REG_TDH, 0)?;
+    write_reg(mmio, E1000_REG_TDT, 0)
+}
+
+/// Program the RX descriptor ring base/length, reset its head to zero, and arm
+/// every slot by pointing the tail at the last descriptor.
+pub fn program_rx_ring<M: MmioWrite>(
+    mmio: &mut M,
+    spec: NicRingSpec,
+) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_RDBAL, spec.base_low())?;
+    write_reg(mmio, E1000_REG_RDBAH, spec.base_high())?;
+    write_reg(mmio, E1000_REG_RDLEN, spec.len() as u32)?;
+    write_reg(mmio, E1000_REG_RDH, 0)?;
+    write_reg(mmio, E1000_REG_RDT, spec.descriptors() - 1)
+}
+
+/// Enable the transmitter with padding and the default collision parameters.
+pub fn enable_transmitter<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_TCTL, E1000_TCTL_VALUE)
+}
+
+/// Enable the receiver and accept broadcast frames (REVIEW #1311 risk 3: a
+/// receiver without `RCTL.BAM` silently drops broadcasts).
+pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
+}
+
+/// Program both rings and enable TX/RX in the order the 82540EM expects:
+/// mask interrupts, set `TIPG`, arm RX then TX rings, then enable both engines.
+///
+/// Both specs are validated before any register write, so a bad geometry fails
+/// closed without leaving a half-programmed device.
+pub fn bring_up_rings<M: MmioWrite>(
+    mmio: &mut M,
+    tx: NicRingSpec,
+    rx: NicRingSpec,
+) -> Result<(), NicBringupError> {
+    mask_nic_interrupts(mmio)?;
+    set_tipg(mmio)?;
+    program_rx_ring(mmio, rx)?;
+    program_tx_ring(mmio, tx)?;
+    enable_receiver(mmio)?;
+    enable_transmitter(mmio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1662,6 +2010,164 @@ mod tests {
         assert_eq!(
             TxDescriptorRing::<0>::new().post(0, 1),
             Err(NicError::QueueFull)
+        );
+    }
+
+    #[test]
+    fn nic_ring_spec_rejects_bad_geometry() {
+        // REVIEW #1311 risk 2: base must be 16-byte aligned and non-zero.
+        assert_eq!(NicRingSpec::new(0, 128), Err(NicBringupError::BadRingBase));
+        assert_eq!(
+            NicRingSpec::new(0x1008, 128),
+            Err(NicBringupError::BadRingBase)
+        );
+        // Length must be a non-zero multiple of 128, within the 82540EM bound.
+        assert_eq!(
+            NicRingSpec::new(0x1000, 0),
+            Err(NicBringupError::BadRingLength)
+        );
+        assert_eq!(
+            NicRingSpec::new(0x1000, 64),
+            Err(NicBringupError::BadRingLength)
+        );
+        assert_eq!(
+            NicRingSpec::new(0x1000, 0x1_0080),
+            Err(NicBringupError::BadRingLength)
+        );
+    }
+
+    #[test]
+    fn nic_ring_spec_accepts_valid_and_reports_descriptors() {
+        let spec = NicRingSpec::new(0x1_0000_2000, 128).unwrap();
+        assert_eq!(spec.base(), 0x1_0000_2000);
+        assert_eq!(spec.len(), 128);
+        assert_eq!(spec.descriptors(), 8);
+        assert_eq!(spec.base_low(), 0x2000);
+        assert_eq!(spec.base_high(), 0x1);
+
+        let wide = NicRingSpec::new(0x4000, 4096).unwrap();
+        assert_eq!(wide.descriptors(), 256);
+    }
+
+    #[test]
+    fn store_load_tx_descriptor_pins_bytes_volatily() {
+        let mut ring = [0u8; E1000_DESCRIPTOR_LEN * 2];
+        let descriptor = TxDescriptor {
+            buffer_addr: 0x1122_3344_5566_7788,
+            length: 0x00AA,
+            cso: 0x10,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_RS,
+            status: TX_DESC_STATUS_DD,
+            css: 0x20,
+            special: 0xBBCC,
+        };
+        store_tx_descriptor(&mut ring, 1, descriptor).unwrap();
+        // Slot 1 starts at offset 16; slot 0 stays untouched.
+        assert_eq!(&ring[0..E1000_DESCRIPTOR_LEN], &[0u8; E1000_DESCRIPTOR_LEN]);
+        assert_eq!(
+            &ring[16..24],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+            "buffer address little-endian at slot offset 0"
+        );
+        assert_eq!(&ring[24..26], &[0xAA, 0x00], "length at offset 8");
+        assert_eq!(ring[26], 0x10, "cso at offset 10");
+        assert_eq!(ring[27], 0x09, "cmd at offset 11");
+        assert_eq!(ring[28], 0x01, "status at offset 12");
+        assert_eq!(ring[29], 0x20, "css at offset 13");
+        assert_eq!(&ring[30..32], &[0xCC, 0xBB], "special at offset 14");
+        assert_eq!(load_tx_descriptor(&ring, 1).unwrap(), descriptor);
+    }
+
+    #[test]
+    fn store_load_rx_descriptor_pins_checksum_offsets() {
+        let mut ring = [0u8; E1000_DESCRIPTOR_LEN];
+        let descriptor = RxDescriptor {
+            buffer_addr: 0x1122_3344_5566_7788,
+            length: 0x00AA,
+            checksum: 0xDDEE,
+            status: RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP,
+            errors: 0x42,
+            special: 0xBBCC,
+        };
+        store_rx_descriptor(&mut ring, 0, descriptor).unwrap();
+        assert_eq!(&ring[8..10], &[0xAA, 0x00], "length at offset 8");
+        assert_eq!(&ring[10..12], &[0xEE, 0xDD], "checksum LE at offset 10");
+        assert_eq!(ring[12], 0x03, "status at offset 12");
+        assert_eq!(ring[13], 0x42, "errors at offset 13");
+        assert_eq!(load_rx_descriptor(&ring, 0).unwrap(), descriptor);
+    }
+
+    #[test]
+    fn descriptor_store_rejects_out_of_range_slot() {
+        let mut ring = [0u8; E1000_DESCRIPTOR_LEN];
+        assert_eq!(
+            store_tx_descriptor(&mut ring, 1, TxDescriptor::ZERO),
+            Err(NicBringupError::BadSlot)
+        );
+        assert_eq!(
+            store_rx_descriptor(&mut ring, 1, RxDescriptor::ZERO),
+            Err(NicBringupError::BadSlot)
+        );
+        assert_eq!(
+            load_tx_descriptor(&ring, usize::MAX),
+            Err(NicBringupError::BadSlot)
+        );
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        writes: std::vec::Vec<(u32, u32)>,
+        refuse: Option<u32>,
+    }
+
+    impl crate::nvme::MmioWrite for Recorder {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            if self.refuse == Some(offset) {
+                return false;
+            }
+            self.writes.push((offset, value));
+            true
+        }
+    }
+
+    #[test]
+    fn bring_up_rings_writes_expected_register_sequence() {
+        let tx = NicRingSpec::new(0x2000, 128).unwrap();
+        let rx = NicRingSpec::new(0x3000, 256).unwrap();
+        let mut mmio = Recorder::default();
+        bring_up_rings(&mut mmio, tx, rx).unwrap();
+        assert_eq!(
+            mmio.writes,
+            std::vec![
+                (E1000_REG_IMC, u32::MAX),
+                (E1000_REG_TIPG, E1000_TIPG_DEFAULT),
+                (E1000_REG_RDBAL, 0x3000),
+                (E1000_REG_RDBAH, 0),
+                (E1000_REG_RDLEN, 256),
+                (E1000_REG_RDH, 0),
+                (E1000_REG_RDT, 15),
+                (E1000_REG_TDBAL, 0x2000),
+                (E1000_REG_TDBAH, 0),
+                (E1000_REG_TDLEN, 128),
+                (E1000_REG_TDH, 0),
+                (E1000_REG_TDT, 0),
+                (E1000_REG_RCTL, 0x8002),
+                (E1000_REG_TCTL, 0x400FA),
+            ]
+        );
+    }
+
+    #[test]
+    fn bring_up_rings_fails_closed_on_refused_write() {
+        let tx = NicRingSpec::new(0x2000, 128).unwrap();
+        let rx = NicRingSpec::new(0x3000, 128).unwrap();
+        let mut mmio = Recorder {
+            writes: std::vec::Vec::new(),
+            refuse: Some(E1000_REG_TDBAL),
+        };
+        assert_eq!(
+            bring_up_rings(&mut mmio, tx, rx),
+            Err(NicBringupError::WriteRefused)
         );
     }
 }

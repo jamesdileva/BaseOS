@@ -10754,3 +10754,36 @@ Format per entry (per `implementation-guide.md` §31):
   clean. Host-only; no boot/QEMU change.
 - **Final decision:** merged. Unblocks S16 slice5 (#126): wire rings onto live
   e1000 DMA + TCTL/RCTL/TDBAL/TDBAH/TDLEN/TDH/TDT/RDBAL/RDBAH/RDLEN/RDH/RDT.
+
+## S16 slice5a: e1000 register map + volatile DMA descriptor store (board #126, 2026-12-10)
+
+- **Decision:** land the host-verifiable half of #126 before any live MMIO: the
+  e1000 BAR0 register offsets (CTRL/STATUS/IMC/RCTL/TCTL/TIPG and the
+  TDBAL/TDBAH/TDLEN/TDH/TDT + RDBAL/RDBAH/RDLEN/RDH/RDT family), the
+  TCTL/RCTL/TIPG values, a fail-closed `NicRingSpec` (16-byte aligned base,
+  128-byte-multiple length <= 0x10000), `store_*`/`load_*` descriptor helpers
+  that use volatile stores/loads plus a seq-cst compiler fence, and the ordered
+  `bring_up_rings` sequence (mask IRQs, TIPG, arm RX, arm TX, enable RCTL, TCTL).
+- **Why:** REVIEW #1311 risk 1 -- a live ring published through plain
+  `to_bytes`/memcpy lets the compiler reorder or dead-store-eliminate the
+  descriptor, so `TDT`/`RDT` can be rung before the bytes land; risk 2 --
+  `TDBAL`/`RDBAL` must be 16-byte aligned and `TDLEN`/`RDLEN` a 128-byte
+  multiple, so geometry is validated at construction and only a validated
+  `NicRingSpec` reaches the registers. Risk 3 -- the sequence sets `TIPG`,
+  `RCTL.BAM` (broadcasts), and keeps link/PHY handling separate.
+- **Alternatives:** write descriptors with plain `copy_from_slice` (rejected:
+  the compiler may reorder/elide stores into shared DMA memory); validate
+  alignment with a doc comment only (rejected: a comment cannot fail closed);
+  go straight to live MMIO in one slice (rejected: a bad poll can hang the
+  whole boot, so the ordering/geometry layer is proven on the host first).
+- **Expected result:** descriptor stores are volatile and fenced before any
+  doorbell, a misaligned/short ring fails closed before any register write, and
+  the bring-up writes exactly the expected register/value sequence.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel
+  --lib` = 581 passed / 0 failed / 1 ignored (was 574, +7); `net::` = 46 (was
+  39, +7); `cargo fmt --all -- --check` exit 0; `cargo clippy -p baseos-kernel
+  --lib --all-targets -- -D warnings` clean. Host-only; no boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126. Remaining for the
+  live segment: allocate identity-mapped ring + frame DMA runs, bind `MmioWrite`
+  to the `MmioWindowReader` BAR0 window, run one real TX + one RX with `DD`
+  observed on live QEMU, and add the `NIC` gate capture.
