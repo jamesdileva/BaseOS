@@ -64,6 +64,10 @@ use baseos_kernel::frame_alloc::FrameAllocator;
 use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
+use baseos_kernel::net::{
+    find_nic, read_nic_identity, write_nic_line, NicDiscoveryError, NicIdentity,
+};
+#[cfg(not(test))]
 use baseos_kernel::nvme::{
     bring_up_admin, byte_phys_reader, create_io_commands, disable_controller, discover, find_mcfg,
     find_nvme, identify_controller_sqe, identify_fixture, identify_namespace_sqe,
@@ -5874,6 +5878,12 @@ fn write_nvme_free_line<E>(
 #[cfg(not(test))]
 const NVME_BAR0_WINDOW: u64 = 2 * PAGE_SIZE;
 
+/// S16 slice3b: BAR0 window proven for the NIC identity read. Only the status
+/// dword at offset `0x08` is read, so the single 4 KiB page that holds it is
+/// enough; the `MmioWindowReader` bounds-checks every access regardless.
+#[cfg(not(test))]
+const NIC_BAR0_WINDOW: u64 = PAGE_SIZE;
+
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
@@ -6472,6 +6482,73 @@ unsafe fn probe_live_nvme<E>(
     write_nvme_free_line(free, emit)
 }
 
+/// S16 slice3b: locate the live `e1000` and read one status dword over BAR0.
+///
+/// Reuses the S13 ECAM path ([`live_mcfg_window`] + [`EcamWindowReader`]) so the
+/// same already-proven address-translation rails drive NIC discovery. The
+/// located function MUST be the pinned QEMU `e1000` (`vid=0x8086 did=0x100e`):
+/// a readable status dword only proves MMIO works, so an unexpected identity
+/// fails closed with [`NicDiscoveryError::UnexpectedId`] before the status read
+/// can satisfy the gate (REVIEW #1300 risk 2).
+///
+/// Fail closed: a missing MCFG window / unreadable ECAM collapses to
+/// [`NicDiscoveryError::EcamUnreadable`]; an unmapped or non-writable BAR0
+/// window to [`NicDiscoveryError::BadBar`]; discovery and status-read errors
+/// pass through. The ECAM window covers one bus stride, and
+/// [`EcamWindowReader`] bounds-checks the whole `find_nic` 0..=255 bus scan, so
+/// buses outside the window are "absent", never dereferenced (REVIEW #1300
+/// risk 3).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
+/// firmware page tables through [`phys_to_table_ptr`] (see
+/// [`live_mcfg_window`]). The caller must not switch address spaces before the
+/// identity is read.
+#[cfg(not(test))]
+unsafe fn live_nic_identity(info: &BootInfo) -> Result<NicIdentity, NicDiscoveryError> {
+    let window =
+        unsafe { live_mcfg_window(info) }.map_err(|_| NicDiscoveryError::EcamUnreadable)?;
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let lookup = |base| phys_to_table_ptr(info, base);
+    // SAFETY: `lookup` is the real guest page-table reader and `root` is the
+    // active kernel root, exactly as `IdentityReadWindow::from_kernel_root`
+    // requires.
+    let Some(ecam_window) = (unsafe {
+        IdentityReadWindow::from_kernel_root(&root, window.base, ECAM_BUS_STRIDE, lookup)
+    }) else {
+        return Err(NicDiscoveryError::EcamUnreadable);
+    };
+    let ecam = EcamWindowReader::new(window, IdentityReadPhys::new(ecam_window));
+    let function = find_nic(&ecam)?;
+    if !function.is_e1000() {
+        return Err(NicDiscoveryError::UnexpectedId);
+    }
+    // SAFETY: same active-root reader; BAR0 is a device MMIO window the platform
+    // must map identity + writable before this backend may touch it.
+    let Some(bar0) = (unsafe {
+        IdentityWindow::from_kernel_root(&root, function.bar0, NIC_BAR0_WINDOW, lookup)
+    }) else {
+        return Err(NicDiscoveryError::BadBar);
+    };
+    let Some(mmio) = MmioWindowReader::new(function.bar0, NIC_BAR0_WINDOW, IdentityPhys::new(bar0))
+    else {
+        return Err(NicDiscoveryError::BadBar);
+    };
+    read_nic_identity(function, &mmio)
+}
+
+/// S16 slice3b: emit the live `NIC-HW` witness (see [`live_nic_identity`]).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_identity`]).
+#[cfg(not(test))]
+unsafe fn probe_live_nic<E>(
+    info: &BootInfo,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    write_nic_line(unsafe { live_nic_identity(info) }, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -6765,6 +6842,12 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // stage=identify bdf=.. vid=.. mqes=.. sn=..` only when the
                 // device DMA'd a parsed payload; every refusal names its class.
                 let _ = probe_live_nvme::<Infallible>(&info, &mut alloc, &mut emit);
+                // S16 slice3b: locate the live e1000 over the same MCFG ECAM
+                // window, pin its vendor/device identity, and read one status
+                // dword through an identity-proven BAR0 window. Emits
+                // `NIC-HW ok=1 ... vid=0x8086 did=0x100e ...`; every refusal
+                // names its fail-closed class.
+                let _ = probe_live_nic::<Infallible>(&info, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
@@ -10951,6 +11034,63 @@ mod tests {
         assert!(
             !SRC.contains(concat!("io_data[..NVME_IO_WRITE_MAGIC", ".len()] != ")),
             "the compare must not shrink to the magic prefix"
+        );
+    }
+
+    /// S16 slice3b (REVIEW #1300 risk 2): pin the live NIC path source-side so
+    /// the QEMU gate cannot be satisfied by a readable status dword alone. The
+    /// probe must route discovery through the MCFG ECAM window, refuse a
+    /// non-e1000 identity BEFORE the status read, mint the BAR0
+    /// `IdentityWindow` + `MmioWindowReader`, and emit through the shared
+    /// `write_nic_line` (`NIC-HW`) witness. Needles via concat so this test's
+    /// own source cannot self-match through `include_str!`.
+    #[test]
+    fn live_nic_identity_pins_e1000_before_status_read() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_identity("))
+            .expect("live_nic_identity must exist");
+        // Scope every later needle to this function's body: the S13 NVMe path
+        // earlier in the file also builds an `EcamWindowReader`, so a whole-file
+        // search would match the wrong occurrence.
+        let body = &SRC[func..];
+        let ecam = body
+            .find(concat!("EcamWindowReader::new(", "window"))
+            .expect("the live NIC path must enumerate through the MCFG ECAM window");
+        let find = body
+            .find(concat!("let function = ", "find_nic(&ecam)?;"))
+            .expect("the live NIC path must call find_nic");
+        let pin = body
+            .find(concat!("if !function.", "is_e1000()"))
+            .expect("the live NIC path must pin the e1000 identity");
+        let unexpected = body
+            .find(concat!("NicDiscoveryError::", "UnexpectedId"))
+            .expect("a non-e1000 identity must fail closed");
+        let bar0 = body
+            .find(concat!(
+                "IdentityWindow::from_kernel_root(&root, function.",
+                "bar0"
+            ))
+            .expect("the live NIC path must mint an identity BAR0 window");
+        let mmio = body
+            .find(concat!("MmioWindowReader::new(", "function.bar0"))
+            .expect("the live NIC path must build a BAR0 MmioWindowReader");
+        let status = body
+            .find(concat!("read_", "nic_identity(function, &mmio)"))
+            .expect("the live NIC path must read the status over BAR0");
+        let emit = body
+            .find(concat!(
+                "write_nic_line(",
+                "unsafe { live_nic_identity(info) }"
+            ))
+            .expect("the live NIC path must emit through the NIC-HW witness");
+        assert!(
+            ecam < find && find < pin && pin < unexpected,
+            "ECAM -> find_nic -> e1000 pin -> fail-closed must run in order"
+        );
+        assert!(
+            pin < bar0 && bar0 < mmio && mmio < status && status < emit,
+            "the identity pin must precede BAR0/MMIO/status and the witness emit"
         );
     }
 }

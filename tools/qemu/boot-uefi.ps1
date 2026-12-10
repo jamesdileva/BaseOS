@@ -139,6 +139,12 @@ $qemuArgs = @(
   # on NSID 1 succeed with real NSZE/NCAP.
   "-drive", ("if=none,id=nvmedisk,format=raw,file=" + $nvmeDiskQemu),
   "-device", "nvme,serial=baseos,drive=nvmedisk",
+  # S16 slice3b: a real e1000 (82540EM, vid=0x8086 did=0x100e) on the PCIe root
+  # complex so the live NIC probe must locate it over the MCFG ECAM window and
+  # read STATUS through an identity-proven BAR0 window. A user-mode netdev keeps
+  # the emulated device fully instantiated; the slice reads identity only.
+  "-netdev", "user,id=nic0",
+  "-device", "e1000,netdev=nic0",
   "-serial", ("file:" + $serialQemu),
   "-no-reboot"
 )
@@ -505,6 +511,14 @@ if ($serialText -and $serialText.Contains($marker)) {
   # never-filled (all-zero) frame, or a fixture cannot satisfy them
   # (REVIEW #1184 F1). `(\s|$)` terminates the line.
   $nvmeHwPat = "NVME-HW ok=1 stage=identify bdf=\d+ bar0=0x[0-9a-f]+ probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=\d+ mdts=\d+ nsze=2048 ncap=2048 sn=baseos(\s|$)"
+  # S16 slice3b (board #125): with `-device e1000` the live NIC probe must locate
+  # the network-class function over the same MCFG ECAM window, pin its identity,
+  # and read STATUS through an identity-proven BAR0 window. Value gate: literal
+  # space after `ok=1` stops `ok=10`, and `vid=0x8086 did=0x100e` pins the exact
+  # e1000 (REVIEW #1300 risk 2) so a readable status alone cannot pass. `bdf`,
+  # `bar0`, `class`, and `status` are device/MMIO values, so only their shape is
+  # pinned; `(\s|$)` terminates the line.
+  $nicHwPat = "NIC-HW ok=1 bdf=\d+ bar0=0x[0-9a-f]+ vid=0x8086 did=0x100e class=0x[0-9a-f]+ status=0x[0-9a-f]+(\s|$)"
   # S13 slice5b (board #98, closes REVIEW #1201 F3 at the live call site): the
   # boot must create an I/O queue over the persisted admin queue and complete a
   # real Read of LBA 0 whose DMA buffer starts with the seeded magic. Value
@@ -692,7 +706,8 @@ if ($serialText -and $serialText.Contains($marker)) {
    $hasNvme = [regex]::IsMatch($serialText, $nvmePat)
     $hasRsdp = [regex]::IsMatch($serialText, $rsdpPat)
     $hasMcfg = [regex]::IsMatch($serialText, $mcfgPat)
-     $hasNvmeHw = [regex]::IsMatch($serialText, $nvmeHwPat)
+      $hasNvmeHw = [regex]::IsMatch($serialText, $nvmeHwPat)
+      $hasNicHw = [regex]::IsMatch($serialText, $nicHwPat)
       $hasNvmeIo = [regex]::IsMatch($serialText, $nvmeIoPat)
       $hasNvmeWrite = [regex]::IsMatch($serialText, $nvmeWritePat)
        $hasNvmeThru = [regex]::IsMatch($serialText, $nvmeThruPat)
@@ -746,6 +761,7 @@ if ($serialText -and $serialText.Contains($marker)) {
     @("BLOCK", $hasBlock), @("BLOCK-LAT", $hasBlockLat),
     @("BLOCK-THRU", $hasBlockThru), @("NVME", $hasNvme),
     @("RSDP", $hasRsdp), @("MCFG", $hasMcfg), @("NVME-HW", $hasNvmeHw),
+    @("NIC-HW", $hasNicHw),
     @("NVME-IO", $hasNvmeIo),
     @("NVME-WRITE", $hasNvmeWrite), @("NVME-THRU", $hasNvmeThru),
     @("NVME-RAND", $hasNvmeRand),
@@ -767,7 +783,7 @@ if ($serialText -and $serialText.Contains($marker)) {
    $missingGates = @($gateChecks | Where-Object { -not $_[1] } | ForEach-Object { $_[0] })
    if ($missingGates.Count -eq 0) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-RAND ok=1 n=16 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-RAND ok=1 n=16 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + NIC-HW ok=1 vid=0x8086 did=0x100e + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -834,6 +850,7 @@ if ($serialText -and $serialText.Contains($marker)) {
        "RSDP ok=1 phys/rev-shape present=$hasRsdp, " +
        "MCFG ok=1 base/seg/bus-shape present=$hasMcfg, " +
        "NVME-HW ok=1 stage=identify vid=0x1b36 sn=baseos-shape present=$hasNvmeHw, " +
+       "NIC-HW ok=1 vid=0x8086 did=0x100e-shape present=$hasNicHw, " +
        "NVME-IO ok=1 qid=1 lba=0 magic-shape present=$hasNvmeIo, " +
        "NVME-WRITE ok=1 lba=1 magic-shape present=$hasNvmeWrite, " +
        "NVME-THRU ok=1 n=32 bytes=16384-shape present=$hasNvmeThru, " +

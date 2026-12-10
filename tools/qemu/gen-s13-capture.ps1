@@ -116,7 +116,7 @@ $serialHash = "missing"
 if (Test-Path -LiteralPath $serialLog) {
   $serialHash = (Get-FileHash -LiteralPath $serialLog -Algorithm SHA256).Hash.ToLowerInvariant()
   $serialLines = @(Get-Content -LiteralPath $serialLog | Where-Object {
-    $_ -match '^(BLOCK-THRU|NVME-THRU|NVME-RAND|BLOCK-LIVE-LAT|NVME-FREE)(\s|$)' -or
+    $_ -match '^(BLOCK-THRU|NVME-THRU|NVME-RAND|BLOCK-LIVE-LAT|NVME-FREE|NIC-HW)(\s|$)' -or
     $_ -match '^Boot summary:'
   })
 }

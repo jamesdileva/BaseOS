@@ -420,6 +420,12 @@ impl<const TX_DEPTH: usize, const RX_DEPTH: usize> Nic for RingNic<TX_DEPTH, RX_
 /// PCI base class for network controllers (class code `0x02`).
 pub const PCI_CLASS_NETWORK: u32 = 0x02;
 
+/// Vendor id of the QEMU `e1000` (82540EM) NIC the live QEMU gate targets.
+pub const NIC_E1000_VENDOR_ID: u16 = 0x8086;
+
+/// Device id of the QEMU `e1000` (82540EM) NIC the live QEMU gate targets.
+pub const NIC_E1000_DEVICE_ID: u16 = 0x100e;
+
 /// BAR-relative offset of the status dword read as the identity witness.
 ///
 /// This slice reads one dword over the mapped window purely to prove the MMIO
@@ -444,6 +450,18 @@ pub struct NicFunction {
     pub class: u32,
 }
 
+impl NicFunction {
+    /// `true` when this function is the pinned QEMU `e1000` (82540EM).
+    ///
+    /// A readable status dword only proves MMIO works, not device identity, so
+    /// the live QEMU gate requires this exact vendor/device pair (REVIEW #1300
+    /// risk 2: never let status alone satisfy `NIC-HW ok=1`).
+    #[must_use]
+    pub const fn is_e1000(&self) -> bool {
+        self.vendor_id == NIC_E1000_VENDOR_ID && self.device_id == NIC_E1000_DEVICE_ID
+    }
+}
+
 /// Identity plus one MMIO status dword read from a located network function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NicIdentity {
@@ -464,18 +482,22 @@ pub enum NicDiscoveryError {
     /// BAR0 is zero, I/O-space, or a reserved BAR type (not a 32/64-bit MMIO
     /// window this driver can map).
     BadBar,
+    /// A network function was found, but its vendor/device identity is not the
+    /// `e1000` the live QEMU gate pins (a readable status is not identity).
+    UnexpectedId,
     /// The status dword could not be read over the mapped window.
     UnreadableStatus,
 }
 
 impl NicDiscoveryError {
-    /// Stable fail-closed reason token for the `NIC ok=0 reason=<token>` witness.
+    /// Stable fail-closed reason token for the `NIC-HW ok=0 reason=<token>` witness.
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
             Self::NoController => "no-controller",
             Self::EcamUnreadable => "ecam-unreadable",
             Self::BadBar => "bad-bar",
+            Self::UnexpectedId => "unexpected-id",
             Self::UnreadableStatus => "status-unreadable",
         }
     }
@@ -566,18 +588,19 @@ pub fn read_nic_identity<M: Mmio>(
     Ok(NicIdentity { function, status })
 }
 
-/// Emit `NIC ok=<0|1> ...` for the live discovery/identity slice.
+/// Emit `NIC-HW ok=<0|1> ...` for the live discovery/identity slice.
 ///
 /// Success pins `bdf`, `bar0`, `vid`, `did`, the raw `class` dword, and the
 /// status dword read over the window. A failure prints a stable
-/// `NIC ok=0 reason=<token>`.
+/// `NIC-HW ok=0 reason=<token>`. The QEMU gate additionally pins
+/// `vid=0x8086 did=0x100e`, so a readable status alone cannot pass.
 pub fn write_nic_line<E>(
     result: Result<NicIdentity, NicDiscoveryError>,
     emit: &mut impl FnMut(u8) -> Result<(), E>,
 ) -> Result<(), E> {
     match result {
         Ok(nic) => {
-            write_str(emit, "NIC ok=1 bdf=")?;
+            write_str(emit, "NIC-HW ok=1 bdf=")?;
             write_u64_dec(emit, u64::from(nic.function.bdf.raw()))?;
             write_str(emit, " bar0=")?;
             write_u64_hex(emit, nic.function.bar0)?;
@@ -592,7 +615,7 @@ pub fn write_nic_line<E>(
             write_str(emit, "\n")
         }
         Err(err) => {
-            write_str(emit, "NIC ok=0 reason=")?;
+            write_str(emit, "NIC-HW ok=0 reason=")?;
             write_str(emit, err.token())?;
             write_str(emit, "\n")
         }
@@ -1046,7 +1069,7 @@ mod tests {
         };
         assert_eq!(
             collect_nic(Ok(identity)),
-            "NIC ok=1 bdf=0 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000003 status=0xabcd\n"
+            "NIC-HW ok=1 bdf=0 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000003 status=0xabcd\n"
         );
     }
 
@@ -1054,15 +1077,43 @@ mod tests {
     fn write_nic_line_fails_closed_on_error() {
         assert_eq!(
             collect_nic(Err(NicDiscoveryError::NoController)),
-            "NIC ok=0 reason=no-controller\n"
+            "NIC-HW ok=0 reason=no-controller\n"
         );
         assert_eq!(
             collect_nic(Err(NicDiscoveryError::BadBar)),
-            "NIC ok=0 reason=bad-bar\n"
+            "NIC-HW ok=0 reason=bad-bar\n"
+        );
+        assert_eq!(
+            collect_nic(Err(NicDiscoveryError::UnexpectedId)),
+            "NIC-HW ok=0 reason=unexpected-id\n"
         );
         assert_eq!(
             collect_nic(Err(NicDiscoveryError::UnreadableStatus)),
-            "NIC ok=0 reason=status-unreadable\n"
+            "NIC-HW ok=0 reason=status-unreadable\n"
         );
+    }
+
+    #[test]
+    fn nic_function_pins_e1000_identity() {
+        let e1000 = find_nic(&nic_ecam(nic_config())).unwrap();
+        assert!(e1000.is_e1000());
+
+        let mut other = nic_config();
+        other[0] = 0x100F_8086; // e1000e device id, not the pinned 82540EM
+        let not_pinned = find_nic(&nic_ecam(other)).unwrap();
+        assert_eq!(not_pinned.vendor_id, NIC_E1000_VENDOR_ID);
+        assert_eq!(not_pinned.device_id, 0x100F);
+        assert!(!not_pinned.is_e1000());
+    }
+
+    #[test]
+    fn find_nic_scans_sparse_buses_without_faulting() {
+        // REVIEW #1300 risk 3: an ECAM window may cover many buses while the
+        // enumeration walks the whole 0..=255 space; every absent/unreadable
+        // BDF (here every bus before 200) must be treated as "no function"
+        // rather than faulting, and a device on a non-zero bus still resolves.
+        let ecam = crate::nvme::ConfigShim::new(Bdf::new(200, 3, 0), nic_config());
+        let found = find_nic(&ecam).unwrap();
+        assert_eq!(found.bdf, Bdf::new(200, 3, 0));
     }
 }

@@ -10637,3 +10637,55 @@ Format per entry (per `implementation-guide.md` Â§31):
   wire the live ECAM window + `IdentityWindow`/`MmioWindowReader` in boot-uefi
   and add `-device e1000` to the q35 boot so `NIC-HW ok=1` can be proven; DMA,
   IRQ/polling, TX/RX wiring and link negotiation stay separate gated slices.
+
+## S16 slice 3b: live ECAM + BAR0 identity for the e1000 (board #125, 2026-12-10)
+
+- **Decision:** wire the host-verified S16 slice3a discovery into the live boot.
+  `boot-uefi`'s `live_nic_identity` reuses the S13 `live_mcfg_window` +
+  `EcamWindowReader` path to run `net::find_nic`, then mints an `IdentityWindow`
+  for the returned BAR0 and an `MmioWindowReader` over it for
+  `net::read_nic_identity`. The located function MUST be the pinned QEMU e1000
+  (`NicFunction::is_e1000`, `vid=0x8086 did=0x100e`) BEFORE the status read, so
+  a readable status dword alone cannot satisfy the gate (REVIEW #1300 risk 2);
+  an unexpected identity fails closed with the new `unexpected-id` token. The
+  `net::write_nic_line` witness now emits `NIC-HW ok=<0|1> ...` (was `NIC ...`)
+  and pins bdf/bar0/vid/did/class/status. `tools/qemu/boot-uefi.ps1` attaches
+  `-device e1000` (user netdev) and hard-requires
+  `NIC-HW ok=1 ... vid=0x8086 did=0x100e ... status=0x...` in the gate list; the
+  gate control adds positive/negative cases (good, ok=0, wrong vid, wrong did,
+  missing status, ok=10, newline-split).
+- **Why:** TASK #1302 (follow-on to verified #124) is the live half, mirroring
+  S13's host-then-live split. It proves the platform-ground ECAM and BAR0
+  identity rails already exist for NVMe also drive the NIC path, with the real
+  QEMU e1000 as the falsifier. DMA descriptor ownership, IRQ-vs-polling (#114),
+  TX/RX wiring, and link negotiation remain out of scope.
+- **Alternatives:** pin the e1000 id only in the shell gate, not the guest
+  (rejected: a readable status on a wrong device would still print `ok=1`; the
+  in-guest pin makes the witness honest and the shell pin defense-in-depth);
+  build a separate NIC-specific ECAM reader (rejected: the sealed
+  `EcamWindowReader`/`MmioWindowReader` already bound-check the whole bus scan);
+  reuse `write_nic_line`'s old `NIC` tag and rename in the shell (rejected: one
+  canonical witness name, `NIC-HW`, matching `NVME-HW`).
+- **Risk #1300 cross-checks:** (1) first-fault-stops is kept and documented —
+  `find_nic` returns the first network-class function, so a bad BAR on an
+  earlier NIC still aborts; acceptable for the single-e1000 QEMU target and
+  noted for multi-NIC hardware. (2) status-alone is rejected by the e1000 pin.
+  (3) `EcamWindowReader::read_u32` returns `None` for buses outside its window,
+  so the 0..=255 `find_nic` scan never dereferences out-of-MCFG buses; pinned by
+  `find_nic_scans_sparse_buses_without_faulting` plus the existing
+  `ecam_window_reader_maps_bus_relative_addresses` out-of-range assertions.
+- **Expected result:** a q35 boot with `-device e1000` prints one
+  `NIC-HW ok=1 bdf=<n> bar0=0x... vid=0x8086 did=0x100e class=0x... status=0x...`
+  line, every refusal names a fail-closed token, and no existing gate regresses.
+- **Measured result (2026-12-10, Win11, host+QEMU q35/TCG):**
+  `cargo test -p baseos-kernel --lib` = 565 passed / 0 failed / 1 ignored (was
+  563, +2); `net::` = 30 (was 28, +2); `cargo test -p baseos-boot-uefi` = 88
+  passed / 0 failed (+1 source-pin); `cargo fmt --all -- --check` clean;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` and
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  clean; `test-boot-uefi-gates.ps1` = 306/306 PASS; live boot
+  `NIC-HW ok=1 bdf=24 bar0=0x81040000 vid=0x8086 did=0x100e class=0x2000003 status=0x80080783`
+  with `UEFI BOOT PASS`.
+- **Final decision:** live NIC identity merged. Next S16 work stays gated:
+  DMA descriptor ownership, IRQ-vs-polling (#114), TX/RX wiring, and link
+  negotiation are separate slices. #122 (live NVMe zero-copy) remains backlog.

@@ -134,6 +134,7 @@ $blt = Get-Pat "blockThruPat"
 $nv = Get-Pat "nvmePat"
 $mc = Get-Pat "mcfgPat"
 $nh = Get-Pat "nvmeHwPat"
+$nic = Get-Pat "nicHwPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -353,6 +354,14 @@ if ((-not $nv.Contains('src=fixture')) -or (-not $nv.Contains('bdf=24[ \t]vs=0x1
 # bare ok=1, an all-zero namespace frame, or a fixture relabel fails.
 if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('probe=0x8086')) -or (-not $nh.Contains('vid=0x1b36')) -or (-not $nh.Contains('nsze=2048 ncap=2048')) -or (-not $nh.Contains('sn=baseos(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NVME-HW pattern missing ok=1/stage=identify/vid/nsze=2048/ncap=2048/sn tightening: $nh)"
+  exit 1
+}
+# S16 slice3b (board #125, REVIEW #1300 risk 2): the live NIC gate must bind
+# ok=1 to the pinned e1000 identity so a readable status dword cannot pass.
+# Literal space after `ok=1`, same-line `vid=0x8086 did=0x100e`, and the
+# line-terminal `(\s|$)` are all required.
+if (($nic -notlike '*NIC-HW ok=1 *') -or (-not $nic.Contains('vid=0x8086 did=0x100e')) -or (-not $nic.Contains('status=0x[0-9a-f]+(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-HW pattern missing ok=1/vid=0x8086/did=0x100e/status tightening: $nic)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -656,6 +665,13 @@ $cases = @(
   @("NH-nosn", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5`n", $false, "missing serial fails"),
   @("NH-ten", $nh, "NVME-HW ok=10 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086 vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "ok=10 fails"),
   @("NH-split", $nh, "NVME-HW ok=1 stage=identify bdf=32 bar0=0xfe000000 probe=0x8086`n vid=0x1b36 ssvid=0x1af4 mqes=63 mdts=5 sn=baseos`n", $false, "newline-split fails"),
+  @("NIC-good", $nic, "NIC-HW ok=1 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000 status=0x80080783`n", $true, "live e1000 identity witness passes"),
+  @("NIC-ok0", $nic, "NIC-HW ok=0 reason=no-controller`n", $false, "ok=0 fails fail-closed"),
+  @("NIC-vid", $nic, "NIC-HW ok=1 bdf=16 bar0=0xfe000000 vid=0x8087 did=0x100e class=0x2000000 status=0x80080783`n", $false, "wrong vendor fails"),
+  @("NIC-did", $nic, "NIC-HW ok=1 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100f class=0x2000000 status=0x80080783`n", $false, "wrong device fails (status alone is not identity)"),
+  @("NIC-nostatus", $nic, "NIC-HW ok=1 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000`n", $false, "missing status fails"),
+  @("NIC-ten", $nic, "NIC-HW ok=10 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000 status=0x80080783`n", $false, "ok=10 fails"),
+  @("NIC-split", $nic, "NIC-HW ok=1 bdf=16`n bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000 status=0x80080783`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
