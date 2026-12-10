@@ -30,6 +30,12 @@
 //! the live path can be wired exactly like the NVMe ECAM/BAR0 slice. Still out
 //! of scope: DMA, descriptor rings, interrupts, polling, and link negotiation;
 //! the identity read is pure synchronous MMIO.
+//!
+//! S16 slice 4 adds the host-verifiable e1000 descriptor-ownership model: the
+//! 16-byte legacy TX/RX descriptor layout (little-endian) plus a bounded ring
+//! state machine that hands buffer ownership to the device and back. It performs
+//! no DMA and touches no MMIO; the live slice drives the same calls against DMA
+//! memory and the e1000 TDT/TDH/RDT/RDH registers.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -622,6 +628,293 @@ pub fn write_nic_line<E>(
     }
 }
 
+/// Size of one legacy e1000 transmit/receive descriptor in bytes.
+pub const E1000_DESCRIPTOR_LEN: usize = 16;
+
+/// TX descriptor command: end of packet.
+pub const TX_DESC_CMD_EOP: u8 = 0x01;
+
+/// TX descriptor command: insert the Ethernet frame check sequence.
+pub const TX_DESC_CMD_IFCS: u8 = 0x02;
+
+/// TX descriptor command: report status (device sets DD when done).
+pub const TX_DESC_CMD_RS: u8 = 0x08;
+
+/// TX descriptor status: descriptor done (device has consumed the buffer).
+pub const TX_DESC_STATUS_DD: u8 = 0x01;
+
+/// RX descriptor status: descriptor done (device has filled the buffer).
+pub const RX_DESC_STATUS_DD: u8 = 0x01;
+
+/// RX descriptor status: end of packet.
+pub const RX_DESC_STATUS_EOP: u8 = 0x02;
+
+/// One legacy e1000 16-byte descriptor, decoded from its on-ring byte layout.
+///
+/// The device reads and writes these structures directly over DMA, so the byte
+/// layout is fixed: `buffer_addr` (8 bytes, little-endian), `length` (2),
+/// `cso` (1), `cmd` (1), `status` (1), `css` (1), `special` (2). The ring
+/// ownership protocol rides on `status`: a cleared [`TX_DESC_STATUS_DD`] (TX) /
+/// [`RX_DESC_STATUS_DD`] (RX) means the device owns the buffer; the device sets
+/// it to hand ownership back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct E1000Descriptor {
+    /// DMA address of the frame buffer.
+    pub buffer_addr: u64,
+    /// Frame length in bytes.
+    pub length: u16,
+    /// Checksum offset (unused here).
+    pub cso: u8,
+    /// Command bits (TX only).
+    pub cmd: u8,
+    /// Status bits (device-written ownership/completion).
+    pub status: u8,
+    /// Checksum start (unused here).
+    pub css: u8,
+    /// Device-specific control (unused here).
+    pub special: u16,
+}
+
+impl E1000Descriptor {
+    /// An all-zero descriptor (device-owned, no buffer/length).
+    pub const ZERO: Self = Self {
+        buffer_addr: 0,
+        length: 0,
+        cso: 0,
+        cmd: 0,
+        status: 0,
+        css: 0,
+        special: 0,
+    };
+
+    /// Serialize to the exact 16-byte little-endian on-ring layout.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; E1000_DESCRIPTOR_LEN] {
+        let mut out = [0u8; E1000_DESCRIPTOR_LEN];
+        out[0..8].copy_from_slice(&self.buffer_addr.to_le_bytes());
+        out[8..10].copy_from_slice(&self.length.to_le_bytes());
+        out[10] = self.cso;
+        out[11] = self.cmd;
+        out[12] = self.status;
+        out[13] = self.css;
+        out[14..16].copy_from_slice(&self.special.to_le_bytes());
+        out
+    }
+
+    /// Decode a descriptor from its 16-byte little-endian on-ring layout.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; E1000_DESCRIPTOR_LEN]) -> Self {
+        let mut addr = [0u8; 8];
+        addr.copy_from_slice(&bytes[0..8]);
+        let mut length = [0u8; 2];
+        length.copy_from_slice(&bytes[8..10]);
+        let mut special = [0u8; 2];
+        special.copy_from_slice(&bytes[14..16]);
+        Self {
+            buffer_addr: u64::from_le_bytes(addr),
+            length: u16::from_le_bytes(length),
+            cso: bytes[10],
+            cmd: bytes[11],
+            status: bytes[12],
+            css: bytes[13],
+            special: u16::from_le_bytes(special),
+        }
+    }
+}
+
+/// Bounded TX descriptor ring modelling the driver→device→driver ownership
+/// handoff for the legacy e1000 transmit path (host-only; no MMIO/DMA).
+///
+/// `post` fills the next slot and clears [`TX_DESC_STATUS_DD`] so the device
+/// owns the frame; `complete` models the device setting DD; `reclaim` gives a
+/// completed buffer back to the driver in FIFO order and re-arms the slot. A
+/// full ring refuses [`NicError::QueueFull`] without touching any descriptor.
+#[derive(Debug, Clone)]
+pub struct TxDescriptorRing<const DEPTH: usize> {
+    descriptors: [E1000Descriptor; DEPTH],
+    head: usize,
+    tail: usize,
+    outstanding: usize,
+}
+
+impl<const DEPTH: usize> TxDescriptorRing<DEPTH> {
+    /// Build an empty ring; every slot starts device-owned and zeroed.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            descriptors: [E1000Descriptor::ZERO; DEPTH],
+            head: 0,
+            tail: 0,
+            outstanding: 0,
+        }
+    }
+
+    /// Ring capacity in descriptors.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        DEPTH
+    }
+
+    /// Descriptors currently owned by the device (posted, not yet reclaimed).
+    #[must_use]
+    pub const fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+
+    /// `true` when every slot is posted and awaiting completion.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.outstanding == DEPTH
+    }
+
+    /// Inspect a slot without transferring ownership.
+    #[must_use]
+    pub fn descriptor(&self, slot: usize) -> Option<E1000Descriptor> {
+        self.descriptors.get(slot).copied()
+    }
+
+    /// Post `length` bytes at `buffer_addr` to the next slot and hand ownership
+    /// to the device. Refuses a full ring without side effects.
+    pub fn post(&mut self, buffer_addr: u64, length: u16) -> Result<usize, NicError> {
+        if self.outstanding == DEPTH {
+            return Err(NicError::QueueFull);
+        }
+        let slot = self.head;
+        self.descriptors[slot] = E1000Descriptor {
+            buffer_addr,
+            length,
+            cso: 0,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+            status: 0,
+            css: 0,
+            special: 0,
+        };
+        self.head = (self.head + 1) % DEPTH;
+        self.outstanding += 1;
+        Ok(slot)
+    }
+
+    /// Model the device completing `slot` by setting [`TX_DESC_STATUS_DD`].
+    /// Only an outstanding, not-yet-completed slot may be completed.
+    pub fn complete(&mut self, slot: usize) -> Result<(), NicError> {
+        let Some(descriptor) = self.descriptors.get_mut(slot) else {
+            return Err(NicError::Device);
+        };
+        if descriptor.cmd == 0 || descriptor.status & TX_DESC_STATUS_DD != 0 {
+            return Err(NicError::Device);
+        }
+        descriptor.status |= TX_DESC_STATUS_DD;
+        Ok(())
+    }
+
+    /// Reclaim the oldest completed buffer, returning `(buffer_addr, length)`
+    /// and re-arming its slot to device-owned. Returns `None` while the oldest
+    /// posted descriptor is still device-owned or the ring is empty.
+    pub fn reclaim(&mut self) -> Option<(u64, u16)> {
+        if self.outstanding == 0 {
+            return None;
+        }
+        let descriptor = self.descriptors[self.tail];
+        if descriptor.status & TX_DESC_STATUS_DD == 0 {
+            return None;
+        }
+        let finished = (descriptor.buffer_addr, descriptor.length);
+        self.descriptors[self.tail] = E1000Descriptor::ZERO;
+        self.tail = (self.tail + 1) % DEPTH;
+        self.outstanding -= 1;
+        Some(finished)
+    }
+}
+
+impl<const DEPTH: usize> Default for TxDescriptorRing<DEPTH> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Bounded RX descriptor ring modelling the driver→device→driver ownership
+/// handoff for the legacy e1000 receive path (host-only; no MMIO/DMA).
+///
+/// The driver arms each slot with an empty buffer (device-owned); `device_fill`
+/// models the device writing a frame and setting DD|EOP; `take` returns the
+/// buffer to the driver and re-arms the slot (keeping its address) for reuse.
+#[derive(Debug, Clone)]
+pub struct RxDescriptorRing<const DEPTH: usize> {
+    descriptors: [E1000Descriptor; DEPTH],
+    head: usize,
+    tail: usize,
+    ready: usize,
+}
+
+impl<const DEPTH: usize> RxDescriptorRing<DEPTH> {
+    /// Build a ring with `buffers` armed as empty, device-owned slots.
+    #[must_use]
+    pub fn new(buffers: [u64; DEPTH]) -> Self {
+        let mut descriptors = [E1000Descriptor::ZERO; DEPTH];
+        for (index, buffer_addr) in buffers.into_iter().enumerate() {
+            descriptors[index].buffer_addr = buffer_addr;
+        }
+        Self {
+            descriptors,
+            head: 0,
+            tail: 0,
+            ready: 0,
+        }
+    }
+
+    /// Ring capacity in descriptors.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        DEPTH
+    }
+
+    /// Descriptors holding a frame the driver has not yet taken.
+    #[must_use]
+    pub const fn ready(&self) -> usize {
+        self.ready
+    }
+
+    /// Inspect a slot without transferring ownership.
+    #[must_use]
+    pub fn descriptor(&self, slot: usize) -> Option<E1000Descriptor> {
+        self.descriptors.get(slot).copied()
+    }
+
+    /// Model the device filling the next device-owned slot with a `length`-byte
+    /// frame and setting DD|EOP. Refuses a full ring without side effects.
+    pub fn device_fill(&mut self, length: u16) -> Result<usize, NicError> {
+        if self.ready == DEPTH {
+            return Err(NicError::QueueFull);
+        }
+        let slot = self.head;
+        let descriptor = &mut self.descriptors[slot];
+        descriptor.length = length;
+        descriptor.status = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
+        self.head = (self.head + 1) % DEPTH;
+        self.ready += 1;
+        Ok(slot)
+    }
+
+    /// Take the oldest ready buffer, returning `(buffer_addr, length)` and
+    /// re-arming its slot (address kept, status cleared) for the device.
+    /// Returns `None` when no completed frame is waiting.
+    pub fn take(&mut self) -> Option<(u64, u16)> {
+        if self.ready == 0 {
+            return None;
+        }
+        let descriptor = self.descriptors[self.tail];
+        if descriptor.status & RX_DESC_STATUS_DD == 0 {
+            return None;
+        }
+        let received = (descriptor.buffer_addr, descriptor.length);
+        self.descriptors[self.tail].length = 0;
+        self.descriptors[self.tail].status = 0;
+        self.tail = (self.tail + 1) % DEPTH;
+        self.ready -= 1;
+        Some(received)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,5 +1408,142 @@ mod tests {
         let ecam = crate::nvme::ConfigShim::new(Bdf::new(200, 3, 0), nic_config());
         let found = find_nic(&ecam).unwrap();
         assert_eq!(found.bdf, Bdf::new(200, 3, 0));
+    }
+
+    #[test]
+    fn e1000_descriptor_layout_is_little_endian_and_pinned() {
+        let descriptor = E1000Descriptor {
+            buffer_addr: 0x1122_3344_5566_7788,
+            length: 0x00AA,
+            cso: 0x10,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_RS,
+            status: TX_DESC_STATUS_DD,
+            css: 0x20,
+            special: 0xBBCC,
+        };
+        let bytes = descriptor.to_bytes();
+        assert_eq!(
+            &bytes[0..8],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+            "buffer address is little-endian at offset 0"
+        );
+        assert_eq!(
+            &bytes[8..10],
+            &[0xAA, 0x00],
+            "length little-endian at offset 8"
+        );
+        assert_eq!(bytes[10], 0x10, "cso at offset 10");
+        assert_eq!(bytes[11], 0x09, "cmd at offset 11");
+        assert_eq!(bytes[12], 0x01, "status at offset 12");
+        assert_eq!(bytes[13], 0x20, "css at offset 13");
+        assert_eq!(
+            &bytes[14..16],
+            &[0xCC, 0xBB],
+            "special little-endian at offset 14"
+        );
+        assert_eq!(E1000Descriptor::from_bytes(&bytes), descriptor);
+    }
+
+    #[test]
+    fn tx_ring_hands_ownership_to_device_until_complete() {
+        let mut ring = TxDescriptorRing::<4>::new();
+        let slot = ring.post(0x1000, 60).unwrap();
+        assert_eq!(slot, 0);
+        let owned = ring.descriptor(slot).unwrap();
+        assert_eq!(
+            owned.status & TX_DESC_STATUS_DD,
+            0,
+            "posted buffer must start device-owned"
+        );
+        assert_eq!(
+            owned.cmd,
+            TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS
+        );
+        assert_eq!(ring.outstanding(), 1);
+        assert_eq!(ring.reclaim(), None, "device has not completed it yet");
+
+        ring.complete(slot).unwrap();
+        assert_eq!(ring.reclaim(), Some((0x1000, 60)));
+        assert_eq!(ring.descriptor(slot).unwrap(), E1000Descriptor::ZERO);
+        assert_eq!(ring.outstanding(), 0);
+        assert_eq!(ring.reclaim(), None);
+    }
+
+    #[test]
+    fn tx_ring_reclaims_in_fifo_order() {
+        let mut ring = TxDescriptorRing::<4>::new();
+        ring.post(0x10, 10).unwrap();
+        ring.post(0x20, 20).unwrap();
+        ring.complete(0).unwrap();
+        ring.complete(1).unwrap();
+        assert_eq!(ring.reclaim(), Some((0x10, 10)));
+        assert_eq!(ring.reclaim(), Some((0x20, 20)));
+        assert_eq!(ring.reclaim(), None);
+    }
+
+    #[test]
+    fn tx_ring_full_refuses_without_side_effect() {
+        let mut ring = TxDescriptorRing::<2>::new();
+        ring.post(0x10, 10).unwrap();
+        ring.post(0x20, 20).unwrap();
+        assert!(ring.is_full());
+        let before = ring.descriptor(0).unwrap();
+        assert_eq!(ring.post(0x30, 30), Err(NicError::QueueFull));
+        assert_eq!(ring.descriptor(0).unwrap(), before);
+        assert_eq!(ring.outstanding(), 2);
+    }
+
+    #[test]
+    fn tx_ring_complete_rejects_invalid_and_double_completion() {
+        let mut ring = TxDescriptorRing::<2>::new();
+        assert_eq!(ring.complete(5), Err(NicError::Device));
+        assert_eq!(ring.complete(0), Err(NicError::Device), "unposted slot");
+        let slot = ring.post(0x10, 10).unwrap();
+        ring.complete(slot).unwrap();
+        assert_eq!(
+            ring.complete(slot),
+            Err(NicError::Device),
+            "double completion"
+        );
+    }
+
+    #[test]
+    fn rx_ring_device_fill_then_take_rearms_slot() {
+        let mut ring = RxDescriptorRing::<4>::new([0x1000, 0x2000, 0x3000, 0x4000]);
+        assert_eq!(ring.take(), None, "nothing filled yet");
+        let slot = ring.device_fill(64).unwrap();
+        assert_eq!(slot, 0);
+        assert_eq!(ring.ready(), 1);
+        let filled = ring.descriptor(0).unwrap();
+        assert_eq!(filled.status, RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP);
+        assert_eq!(filled.length, 64);
+        assert_eq!(ring.take(), Some((0x1000, 64)));
+        assert_eq!(ring.ready(), 0);
+        let rearmed = ring.descriptor(0).unwrap();
+        assert_eq!(rearmed.buffer_addr, 0x1000, "address kept for reuse");
+        assert_eq!(rearmed.status, 0, "re-armed as device-owned");
+        assert_eq!(ring.device_fill(128).unwrap(), 1);
+    }
+
+    #[test]
+    fn rx_ring_full_refuses_and_wraps_in_order() {
+        let mut ring = RxDescriptorRing::<2>::new([0x10, 0x20]);
+        ring.device_fill(10).unwrap();
+        ring.device_fill(20).unwrap();
+        assert_eq!(ring.device_fill(30), Err(NicError::QueueFull));
+        assert_eq!(ring.take(), Some((0x10, 10)));
+        assert_eq!(ring.take(), Some((0x20, 20)));
+        assert_eq!(ring.device_fill(30).unwrap(), 0);
+    }
+
+    #[test]
+    fn descriptor_rings_report_capacity_and_handle_zero_depth() {
+        assert_eq!(TxDescriptorRing::<0>::new().capacity(), 0);
+        assert_eq!(RxDescriptorRing::<0>::new([]).capacity(), 0);
+        assert_eq!(TxDescriptorRing::<8>::new().capacity(), 8);
+        assert_eq!(
+            TxDescriptorRing::<0>::new().post(0, 1),
+            Err(NicError::QueueFull)
+        );
     }
 }

@@ -10666,7 +10666,7 @@ Format per entry (per `implementation-guide.md` §31):
   `EcamWindowReader`/`MmioWindowReader` already bound-check the whole bus scan);
   reuse `write_nic_line`'s old `NIC` tag and rename in the shell (rejected: one
   canonical witness name, `NIC-HW`, matching `NVME-HW`).
-- **Risk #1300 cross-checks:** (1) first-fault-stops is kept and documented �
+- **Risk #1300 cross-checks:** (1) first-fault-stops is kept and documented �
   `find_nic` returns the first network-class function, so a bad BAR on an
   earlier NIC still aborts; acceptable for the single-e1000 QEMU target and
   noted for multi-NIC hardware. (2) status-alone is rejected by the e1000 pin.
@@ -10689,3 +10689,34 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** live NIC identity merged. Next S16 work stays gated:
   DMA descriptor ownership, IRQ-vs-polling (#114), TX/RX wiring, and link
   negotiation are separate slices. #122 (live NVMe zero-copy) remains backlog.
+
+## S16 slice 4: host-verifiable e1000 descriptor ownership (2026-12-10)
+
+- **Decision:** add the legacy e1000 descriptor-ownership model to `net.rs`
+  before any live DMA: the exact 16-byte little-endian TX/RX descriptor layout
+  (`E1000Descriptor::to_bytes`/`from_bytes`), a bounded `TxDescriptorRing`
+  (`post` hands the buffer to the device until DD, `complete` models the device,
+  `reclaim` returns it FIFO and re-arms the slot), and a bounded
+  `RxDescriptorRing` (armed empty, `device_fill` sets DD|EOP, `take` re-arms the
+  slot keeping its address). The DD status bit is the sole ownership token; a
+  full ring refuses `NicError::QueueFull` with no descriptor mutation.
+- **Why:** descriptor ownership is where the live TX/RX slice's bugs will live.
+  Pinning the on-ring byte layout and the ownership handoff on the host lets the
+  live slice add only DMA memory + TDT/TDH/RDT/RDH MMIO, mirroring the S13
+  host-then-live split. No MMIO, DMA, or `unsafe` is introduced here.
+- **Alternatives:** model descriptors as an opaque byte blob only (rejected: the
+  live slice needs typed fields to build TX descriptors); fold this into the live
+  slice (rejected: a host-verifiable contract is cheaper to falsify and review);
+  model RX by copying payload bytes (rejected: the ownership/DD transfer is the
+  point, not the payload).
+- **Expected result:** the descriptor bytes pin the device layout, ownership
+  only moves on explicit `complete`/`device_fill`, and invalid or double
+  completions fail closed without touching other slots.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel
+  --lib` = 573 passed / 0 failed / 1 ignored (was 565, +8); `net::` = 38
+  (was 30, +8); `cargo fmt -p baseos-kernel -- --check` clean; `cargo clippy
+  -p baseos-kernel --lib --all-targets -- -D warnings` clean. Host-only slice
+  with no boot/QEMU changes, so the 306/306 gate suite is unaffected.
+- **Final decision:** merged. Next S16 slice wires these rings onto live e1000
+  DMA memory + MMIO doorbells (TX/RX); link negotiation and IRQ-vs-polling
+  (#114) stay separate gated slices. #122 (live NVMe zero-copy) remains backlog.
