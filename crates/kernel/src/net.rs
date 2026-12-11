@@ -1175,6 +1175,32 @@ impl NicRingSpec {
         Self::new(base, len)
     }
 
+    /// Mint a spec for a DMA frame the boot `FrameAllocator` handed out at
+    /// `frame_base`, proving the frame lies inside `window` **and** that the
+    /// window is the same identity frame (`window.base() == frame_base`).
+    ///
+    /// This is the allocator-facing companion to [`Self::from_buffer`]: the live
+    /// path already has the physical base it allocated before it has a Rust
+    /// slice, so it binds the geometry to the frame identity here, then arms
+    /// descriptors through [`Self::check_backing`] /
+    /// [`store_tx_descriptor_in`]/[`store_rx_descriptor_in`]. A window minted
+    /// for a *different* frame (the "programmed one frame's base with another
+    /// frame's proof" bug REVIEW #1325 risk (d) names) is refused instead of
+    /// silently accepted.
+    pub fn from_frame(
+        window: IdentityWindow,
+        frame_base: u64,
+        frame_len: u64,
+    ) -> Result<Self, NicBringupError> {
+        if window.base() != frame_base {
+            return Err(NicBringupError::RingFrameMismatch);
+        }
+        if !window.contains_range(frame_base, frame_len) {
+            return Err(NicBringupError::RingNotIdentityMapped);
+        }
+        Self::new(frame_base, frame_len)
+    }
+
     /// Refuse a backing slice that is not the exact buffer this spec describes.
     ///
     /// This is the checked binding at the store/program site (REVIEW #1317 F5):
@@ -1245,6 +1271,10 @@ pub enum NicBringupError {
     /// witness (REVIEW #1323 risk c): the slice address is not proven to be a
     /// physical address, so it cannot be programmed as a DMA base.
     RingNotIdentityMapped,
+    /// A ring spec was minted with a window whose base is not the frame the
+    /// allocator handed out (REVIEW #1325 risk (d)): the proof belongs to a
+    /// different frame, so the programmed DMA base would not be the proven one.
+    RingFrameMismatch,
     /// The MMIO backend refused a register write.
     WriteRefused,
     /// The MMIO backend refused a register read.
@@ -1266,6 +1296,7 @@ impl NicBringupError {
             Self::BadSlot => "bad-slot",
             Self::RingBackingMismatch => "ring-backing-mismatch",
             Self::RingNotIdentityMapped => "ring-not-identity-mapped",
+            Self::RingFrameMismatch => "ring-frame-mismatch",
             Self::WriteRefused => "write-refused",
             Self::ReadRefused => "read-refused",
             Self::LinkDown => "link-down",
@@ -2395,6 +2426,51 @@ mod tests {
             NicRingSpec::from_buffer(window, &ring.0),
             Err(NicBringupError::RingNotIdentityMapped),
             "a buffer outside the identity window must be refused"
+        );
+    }
+
+    #[repr(align(4096))]
+    struct PageFrame([u8; 4096]);
+
+    #[test]
+    fn ring_spec_from_frame_requires_the_windows_own_frame() {
+        // REVIEW #1325 risk (d): the allocator hands out a physical frame base;
+        // its proof must be that same frame (VA == PA == frame base), not a
+        // window minted for some other frame.
+        use crate::page_table::{PageFlags, PageTable, PAGE_SIZE};
+
+        let frame = PageFrame([0u8; 4096]);
+        let base = frame.0.as_ptr() as u64;
+        let mut pt = PageTable::new();
+        pt.map(base, base, PageFlags::PRESENT.union(PageFlags::WRITABLE))
+            .unwrap();
+        let window = IdentityWindow::from_page_table(&pt, base, PAGE_SIZE).unwrap();
+
+        let spec = NicRingSpec::from_frame(window, base, PAGE_SIZE).unwrap();
+        assert_eq!(spec.base(), base);
+        assert_eq!(spec.len(), PAGE_SIZE);
+        assert_eq!(spec.check_backing(&frame.0), Ok(()));
+
+        // A window minted for a different frame cannot be paired with this base.
+        let other = PageFrame([0u8; 4096]);
+        let other_base = other.0.as_ptr() as u64;
+        pt.map(
+            other_base,
+            other_base,
+            PageFlags::PRESENT.union(PageFlags::WRITABLE),
+        )
+        .unwrap();
+        let other_window = IdentityWindow::from_page_table(&pt, other_base, PAGE_SIZE).unwrap();
+        assert_eq!(
+            NicRingSpec::from_frame(other_window, base, PAGE_SIZE),
+            Err(NicBringupError::RingFrameMismatch),
+            "a proof for another frame must not mint this frame's spec"
+        );
+
+        // A length larger than the proven window is refused as not-identity.
+        assert_eq!(
+            NicRingSpec::from_frame(window, base, PAGE_SIZE * 2),
+            Err(NicBringupError::RingNotIdentityMapped)
         );
     }
 

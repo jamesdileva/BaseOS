@@ -10986,3 +10986,46 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** merged. #126 stays active; the live TX/RX wiring must mint
   each ring spec via `from_buffer(window, ring)` with the ring frame's
   `IdentityWindow`, so DMA base == proven physical address before any doorbell.
+
+## S16 slice5g: frame-identity constructor + name REVIEW #1325 risk (d) (board #126, 2026-12-10)
+
+- **Decision:** add `NicRingSpec::from_frame(window, frame_base, frame_len)` --
+  the allocator-facing mint for the upcoming live #126 wiring. It refuses
+  (`RingFrameMismatch`) unless the `IdentityWindow`'s base IS the boot
+  `FrameAllocator`'s handed-out frame base, and refuses
+  (`RingNotIdentityMapped`) unless the whole frame lies inside that window; only
+  then does it validate geometry. This worklog entry also records the two risk
+  (d) preconditions the live slice must uphold.
+- **Why:** REVIEW #1325 risk (d), raised after risk (c) closed in slice5f:
+  (1) *witness provenance* -- the ring/data-frame windows must be minted from
+  the live kernel root through the real `phys_to_table_ptr` lookup, never a
+  hand-rolled or fabricated table that merely "makes `from_buffer` pass";
+  (2) *frame identity* -- the DMA-frame allocator's returned base must be proven
+  to be the identity window's base (VA == PA == allocator base), so a window
+  minted for one frame can never satisfy a spec for another frame.
+  `from_buffer` covers the slice side; `from_frame` covers the physical-base side
+  the live path has before it can build a slice.
+- **Alternatives:** rely on a live-only `debug_assert_eq!(window.base(),
+  frame_phys)` (rejected: not host-testable and compiled out in release); derive
+  the base from the window only and drop `frame_base` (rejected: then there is
+  nothing to compare the allocator's answer against, so the "wrong frame" bug is
+  invisible).
+- **Expected result:** `from_frame` succeeds only for a window minted at the
+  exact frame base with the whole frame covered; a mismatched window refuses
+  `ring-frame-mismatch` and an over-long frame refuses
+  `ring-not-identity-mapped`. No change to the existing host-only path.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 61 passed / 0 failed (+1); `cargo test -p baseos-kernel --lib` = 596
+  passed / 0 failed / 1 ignored; `cargo fmt --all -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean.
+  Host-only; no boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126. The required live
+  NIC gate stays OFF. Next (live) slice MUST: allocate identity-mapped TX/RX ring
+  plus TX/RX data frames from the boot `FrameAllocator`; mint each
+  `IdentityWindow` via
+  `IdentityWindow::from_kernel_root(&root, frame_phys, PAGE_SIZE, lookup)` with
+  the real `phys_to_table_ptr` lookup (provenance); mint specs with
+  `from_frame`/`from_buffer` and arm descriptors via `store_{tx,rx}_descriptor_in`;
+  bind `MmioWrite` to the BAR0 `MmioWindowReader`; call
+  `program_receive_address(mac)` before `RCTL`; then prove one TX and one RX
+  `DD` on QEMU before any required gate is added.
