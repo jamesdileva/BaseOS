@@ -44,6 +44,14 @@
 //! (REVIEW #1311 risks 1-2), and the ordered `IMC`/`TIPG`/ring/`RCTL`/`TCTL`
 //! bring-up. It still touches no live MMIO; the live slice binds `MmioWrite`
 //! to the identity-proven BAR0 window and drives one real TX/RX pair.
+//!
+//! S16 slice 5b closes the pre-live review gaps on the host: raise and *verify*
+//! the link (`CTRL.SLU` then `STATUS.LU`, failing closed) before any ring is
+//! armed or the transmitter enabled (REVIEW #1313 F2), program receive-address
+//! slot 0 (`RAL0`/`RAH0` + `RAH.AV`) so the NIC's own unicast address is
+//! admitted by the RX filter instead of relying on broadcast-only `RCTL.BAM`
+//! (REVIEW #1313 F1), and pin the fence's x86-TSO/coherent-DMA assumption in
+//! the code (REVIEW #1313 F3). Still no live MMIO.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -1014,6 +1022,14 @@ pub const E1000_REG_IMC: u32 = 0x00D8;
 /// BAR0-relative offset of the e1000 receive-control register (`RCTL`).
 pub const E1000_REG_RCTL: u32 = 0x0100;
 
+/// BAR0-relative offset of the e1000 receive-address low register for slot 0
+/// (`RAL0`, low 32 bits of one admitted MAC).
+pub const E1000_REG_RAL0: u32 = 0x5400;
+
+/// BAR0-relative offset of the e1000 receive-address high register for slot 0
+/// (`RAH0`, upper 16 MAC bits plus [`E1000_RAH_AV`]).
+pub const E1000_REG_RAH0: u32 = 0x5404;
+
 /// BAR0-relative offset of the e1000 transmit-control register (`TCTL`).
 pub const E1000_REG_TCTL: u32 = 0x0400;
 
@@ -1064,6 +1080,10 @@ pub const E1000_RCTL_EN: u32 = 1 << 1;
 
 /// `RCTL.BAM`: accept broadcast frames (without it broadcasts are dropped).
 pub const E1000_RCTL_BAM: u32 = 1 << 15;
+
+/// `RAH.AV`: this receive-address slot is valid — the NIC admits frames whose
+/// destination matches `RAL0`/`RAH0`.
+pub const E1000_RAH_AV: u32 = 1 << 31;
 
 /// `TCTL.EN`: transmit enable.
 pub const E1000_TCTL_EN: u32 = 1 << 1;
@@ -1171,6 +1191,10 @@ pub enum NicBringupError {
     BadSlot,
     /// The MMIO backend refused a register write.
     WriteRefused,
+    /// The MMIO backend refused a register read.
+    ReadRefused,
+    /// `STATUS.LU` never reported link up before the poll bound (REVIEW #1313 F2).
+    LinkDown,
 }
 
 impl NicBringupError {
@@ -1182,6 +1206,8 @@ impl NicBringupError {
             Self::BadRingLength => "bad-ring-length",
             Self::BadSlot => "bad-slot",
             Self::WriteRefused => "write-refused",
+            Self::ReadRefused => "read-refused",
+            Self::LinkDown => "link-down",
         }
     }
 }
@@ -1204,6 +1230,11 @@ fn descriptor_range(ring: &[u8], slot: usize) -> Result<(usize, u8), NicBringupE
 /// `TDT` doorbell (REVIEW #1311 risk 1). The caller must write the doorbell
 /// only after this returns; a plain `to_bytes` copy would let the compiler
 /// reorder or dead-store-eliminate the descriptor, publishing a torn entry.
+///
+/// The fence is a *compiler* fence only. That is sound here because the target
+/// is x86-64 (TSO: stores reach memory in program order) and the descriptor
+/// memory is coherent DMA. On write-combining memory or a weak memory model an
+/// `sfence`/cache-maintenance would also be required (REVIEW #1313 F3).
 pub fn store_tx_descriptor(
     ring: &mut [u8],
     slot: usize,
@@ -1324,6 +1355,58 @@ pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError
     write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
 }
 
+/// Maximum `STATUS.LU` polls during bring-up before failing closed.
+///
+/// A bound (rather than an unbounded wait) keeps a dead or misconfigured link
+/// from spinning the single-threaded boot path forever (REVIEW #1313 F2).
+pub const NIC_LINK_POLL_LIMIT: u32 = 10_000;
+
+/// `true` when `STATUS.LU` reports the link up. A refused status read is treated
+/// as "not up", so callers fail closed rather than guess.
+pub fn link_is_up<M: Mmio>(mmio: &M) -> bool {
+    mmio.read_u32(E1000_REG_STATUS)
+        .is_some_and(|status| status & E1000_STATUS_LU != 0)
+}
+
+/// Read `CTRL`, set `CTRL.SLU`, and write it back so the PHY drives toward link
+/// up. Other control bits are preserved. A refused `CTRL` read fails closed.
+pub fn set_link_up<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    let ctrl = mmio
+        .read_u32(E1000_REG_CTRL)
+        .ok_or(NicBringupError::ReadRefused)?;
+    write_reg(mmio, E1000_REG_CTRL, ctrl | E1000_CTRL_SLU)
+}
+
+/// Poll `STATUS.LU` up to `max_polls` times, returning
+/// [`NicBringupError::LinkDown`] if the link never comes up. The bound makes a
+/// dead link fail closed instead of hanging the boot thread (REVIEW #1313 F2).
+pub fn wait_link_up<M: Mmio>(mmio: &M, max_polls: u32) -> Result<(), NicBringupError> {
+    for _ in 0..max_polls {
+        if link_is_up(mmio) {
+            return Ok(());
+        }
+    }
+    Err(NicBringupError::LinkDown)
+}
+
+/// Program receive-address slot 0 (`RAL0`/`RAH0`) to `mac` and set `RAH.AV`.
+///
+/// QEMU's e1000 filters receive frames by `RAL`/`RAH`; without this slot a
+/// unicast frame addressed to the NIC's own MAC is dropped and `DD` never sets,
+/// so a receive poll would spin forever (REVIEW #1313 F1). `RCTL.BAM` alone only
+/// admits broadcasts. `RAL0` holds the low 32 MAC bits (little-endian); `RAH0`
+/// holds the high 16 bits plus [`E1000_RAH_AV`].
+pub fn program_receive_address<M: MmioWrite>(
+    mmio: &mut M,
+    mac: MacAddress,
+) -> Result<(), NicBringupError> {
+    let bytes = mac.as_bytes();
+    let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let high = E1000_RAH_AV | u32::from(bytes[4]) | (u32::from(bytes[5]) << 8);
+    write_reg(mmio, E1000_REG_RAL0, low)?;
+    write_reg(mmio, E1000_REG_RAH0, high)
+}
+
 /// Program both rings and enable TX/RX in the order the 82540EM expects:
 /// mask interrupts, set `TIPG`, arm RX then TX rings, then enable both engines.
 ///
@@ -1336,6 +1419,35 @@ pub fn bring_up_rings<M: MmioWrite>(
 ) -> Result<(), NicBringupError> {
     mask_nic_interrupts(mmio)?;
     set_tipg(mmio)?;
+    program_rx_ring(mmio, rx)?;
+    program_tx_ring(mmio, tx)?;
+    enable_receiver(mmio)?;
+    enable_transmitter(mmio)
+}
+
+/// Full fail-closed bring-up: mask IRQs, set `TIPG`, raise and **verify** the
+/// link, program the slot-0 receive address, arm both rings, then enable RX/TX.
+///
+/// The link is verified (`CTRL.SLU` then a bounded `STATUS.LU` poll) *before*
+/// any ring is armed or the transmitter is enabled, so a down link fails closed
+/// with [`NicBringupError::LinkDown`] instead of ringing a `TDT` that may never
+/// drain (REVIEW #1313 F2). `mac` fills `RAL0`/`RAH0` so the NIC admits its own
+/// unicast address rather than broadcast-only traffic (REVIEW #1313 F1).
+///
+/// Both specs are validated before the first register write (they are already
+/// [`NicRingSpec`]s), and every write is checked, so a partial device state is
+/// never claimed as success.
+pub fn bring_up_nic<M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    mac: MacAddress,
+    tx: NicRingSpec,
+    rx: NicRingSpec,
+) -> Result<(), NicBringupError> {
+    mask_nic_interrupts(mmio)?;
+    set_tipg(mmio)?;
+    set_link_up(mmio)?;
+    wait_link_up(mmio, NIC_LINK_POLL_LIMIT)?;
+    program_receive_address(mmio, mac)?;
     program_rx_ring(mmio, rx)?;
     program_tx_ring(mmio, tx)?;
     enable_receiver(mmio)?;
@@ -2169,5 +2281,171 @@ mod tests {
             bring_up_rings(&mut mmio, tx, rx),
             Err(NicBringupError::WriteRefused)
         );
+    }
+
+    /// Read/write register-file shim implementing both `Mmio` and `MmioWrite`,
+    /// so the link/address bring-up can be driven end-to-end on the host.
+    /// `STATUS` reports link-up by default unless a test overrides it.
+    struct RegFile {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+    }
+
+    impl RegFile {
+        fn new() -> Self {
+            let mut regs = std::collections::BTreeMap::new();
+            regs.insert(E1000_REG_STATUS, E1000_STATUS_LU);
+            Self {
+                regs,
+                writes: std::vec::Vec::new(),
+            }
+        }
+
+        fn with(mut self, offset: u32, value: u32) -> Self {
+            self.regs.insert(offset, value);
+            self
+        }
+
+        fn wrote(&self, offset: u32) -> Option<u32> {
+            self.writes
+                .iter()
+                .rev()
+                .find(|entry| entry.0 == offset)
+                .map(|entry| entry.1)
+        }
+
+        fn position(&self, offset: u32) -> usize {
+            self.writes
+                .iter()
+                .position(|entry| entry.0 == offset)
+                .unwrap_or(usize::MAX)
+        }
+    }
+
+    impl crate::nvme::provider_sealed::Sealed for RegFile {}
+
+    impl crate::nvme::Mmio for RegFile {
+        const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Fixture;
+
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            self.regs.get(&offset).copied()
+        }
+
+        fn read_u64(&self, _offset: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    impl crate::nvme::MmioWrite for RegFile {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            self.regs.insert(offset, value);
+            self.writes.push((offset, value));
+            true
+        }
+    }
+
+    #[test]
+    fn link_is_up_reads_status_lu_and_treats_absent_as_down() {
+        assert!(link_is_up(&RegFile::new()));
+        assert!(!link_is_up(&RegFile::new().with(E1000_REG_STATUS, 0)));
+        let absent = RegFile {
+            regs: std::collections::BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        assert!(!link_is_up(&absent), "an unreadable STATUS is not link-up");
+    }
+
+    #[test]
+    fn set_link_up_preserves_other_ctrl_bits() {
+        let mut mmio = RegFile::new().with(E1000_REG_CTRL, 0x0000_0400);
+        set_link_up(&mut mmio).unwrap();
+        assert_eq!(mmio.wrote(E1000_REG_CTRL), Some(0x0000_0440));
+    }
+
+    #[test]
+    fn set_link_up_fails_closed_when_ctrl_unreadable() {
+        let mut mmio = RegFile {
+            regs: std::collections::BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        assert_eq!(set_link_up(&mut mmio), Err(NicBringupError::ReadRefused));
+        assert!(mmio.writes.is_empty(), "no write on a refused read");
+    }
+
+    #[test]
+    fn wait_link_up_is_bounded_and_fails_closed() {
+        assert_eq!(wait_link_up(&RegFile::new(), 1), Ok(()));
+        assert_eq!(
+            wait_link_up(&RegFile::new().with(E1000_REG_STATUS, 0), 4),
+            Err(NicBringupError::LinkDown)
+        );
+        assert_eq!(
+            wait_link_up(&RegFile::new(), 0),
+            Err(NicBringupError::LinkDown),
+            "zero polls can never observe link-up"
+        );
+    }
+
+    #[test]
+    fn program_receive_address_pins_slot0_and_valid_bit() {
+        let mut mmio = RegFile::new();
+        let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        program_receive_address(&mut mmio, mac).unwrap();
+        assert_eq!(mmio.wrote(E1000_REG_RAL0), Some(0x1200_5452));
+        assert_eq!(mmio.wrote(E1000_REG_RAH0), Some(0x8000_5634));
+    }
+
+    #[test]
+    fn bring_up_nic_programs_link_address_and_rings_in_order() {
+        let mut mmio = RegFile::new().with(E1000_REG_CTRL, 0);
+        let tx = NicRingSpec::new(0x2000, 128).unwrap();
+        let rx = NicRingSpec::new(0x3000, 256).unwrap();
+        let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        bring_up_nic(&mut mmio, mac, tx, rx).unwrap();
+
+        assert_eq!(mmio.wrote(E1000_REG_CTRL), Some(E1000_CTRL_SLU));
+        assert_eq!(mmio.wrote(E1000_REG_RAL0), Some(0x1200_5452));
+        assert_eq!(mmio.wrote(E1000_REG_RAH0), Some(0x8000_5634));
+        assert_eq!(mmio.wrote(E1000_REG_RDBAL), Some(0x3000));
+        assert_eq!(mmio.wrote(E1000_REG_RDT), Some(15));
+        assert_eq!(mmio.wrote(E1000_REG_TDBAL), Some(0x2000));
+        assert_eq!(mmio.wrote(E1000_REG_RCTL), Some(E1000_RCTL_VALUE));
+        assert_eq!(mmio.wrote(E1000_REG_TCTL), Some(E1000_TCTL_VALUE));
+
+        let ctrl = mmio.position(E1000_REG_CTRL);
+        let ral = mmio.position(E1000_REG_RAL0);
+        let rdbal = mmio.position(E1000_REG_RDBAL);
+        let rctl = mmio.position(E1000_REG_RCTL);
+        assert!(
+            ctrl < ral && ral < rdbal && rdbal < rctl,
+            "link raise -> receive address -> rings -> enable order"
+        );
+    }
+
+    #[test]
+    fn bring_up_nic_fails_closed_on_link_down_without_arming_rings() {
+        let mut mmio = RegFile::new()
+            .with(E1000_REG_STATUS, 0)
+            .with(E1000_REG_CTRL, 0);
+        let tx = NicRingSpec::new(0x2000, 128).unwrap();
+        let rx = NicRingSpec::new(0x3000, 128).unwrap();
+        assert_eq!(
+            bring_up_nic(&mut mmio, MacAddress::BROADCAST, tx, rx),
+            Err(NicBringupError::LinkDown)
+        );
+        for offset in [
+            E1000_REG_RAL0,
+            E1000_REG_RAH0,
+            E1000_REG_RDBAL,
+            E1000_REG_TDBAL,
+            E1000_REG_RCTL,
+            E1000_REG_TCTL,
+        ] {
+            assert_eq!(
+                mmio.wrote(offset),
+                None,
+                "a down link must not touch the receive address, rings, or enables"
+            );
+        }
     }
 }

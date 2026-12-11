@@ -10787,3 +10787,36 @@ Format per entry (per `implementation-guide.md` §31):
   live segment: allocate identity-mapped ring + frame DMA runs, bind `MmioWrite`
   to the `MmioWindowReader` BAR0 window, run one real TX + one RX with `DD`
   observed on live QEMU, and add the `NIC` gate capture.
+
+## S16 slice5b: pre-live link raise/verify + receive-address programming (REVIEW #1313, board #126, 2026-12-10)
+
+- **Decision:** close the host-side pre-live review gaps before wiring live
+  MMIO. Add `set_link_up` (`CTRL.SLU`, other bits preserved), a bounded
+  `wait_link_up`/`link_is_up` (`STATUS.LU`, `LinkDown` after
+  `NIC_LINK_POLL_LIMIT` polls) that fails closed, `program_receive_address`
+  (`RAL0`/`RAH0` + `RAH.AV`), and a single `bring_up_nic` that runs
+  mask -> TIPG -> link raise+verify -> receive address -> rings -> RCTL/TCTL.
+- **Why:** REVIEW #1313 F1 -- QEMU's e1000 filters RX by `RAL`/`RAH`, so a
+  unicast frame to the NIC's own MAC is dropped and `DD` never sets (`RCTL.BAM`
+  only admits broadcasts), hanging the RX poll; program slot 0 instead of
+  relying on broadcast. F2 -- `CTRL.SLU`/`STATUS.LU` were defined but unused, so
+  TX could be enabled on a down link whose `TDT` never drains; raise and verify
+  the link before arming rings/enables. F3 -- pin the compiler-fence's x86-TSO +
+  coherent-DMA assumption in the doc comment.
+- **Alternatives:** send only broadcast in the live test (rejected: papers over
+  the filter contract and leaves unicast broken); poll `STATUS.LU` unbounded
+  (rejected: a dead link would spin the single-threaded boot forever); rely on
+  QEMU's default link-up without checking (rejected: fails the fail-closed
+  layer contract).
+- **Expected result:** a down link yields `LinkDown` without touching the
+  receive address, rings, or enables; a good link programs `CTRL`, then
+  `RAL0`/`RAH0`, then the rings, then `RCTL`/`TCTL`, in that order.
+- **Measured result (2026-12-10, Win11, host):** `cargo test` = 588 passed / 0
+  failed / 1 ignored (was 581, +7); `net::` = 53 (was 46, +7); `cargo fmt -p
+  baseos-kernel -- --check` exit 0; `cargo clippy --all-targets -- -D warnings`
+  exit 0. Host-only; no boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126. Still host-only:
+  the required live `NIC` gate stays off until one real TX + one RX pass on
+  QEMU. Live segment still owes identity-mapped ring/frame runs and binding
+  `MmioWrite` to the BAR0 `MmioWindowReader` window; live RX must program
+  `RAL0`/`RAH0` to the device MAC via `program_receive_address` before `RCTL`.
