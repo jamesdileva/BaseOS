@@ -10820,3 +10820,43 @@ Format per entry (per `implementation-guide.md` §31):
   QEMU. Live segment still owes identity-mapped ring/frame runs and binding
   `MmioWrite` to the BAR0 `MmioWindowReader` window; live RX must program
   `RAL0`/`RAH0` to the device MAC via `program_receive_address` before `RCTL`.
+
+## S16 slice5c: link-wait read-refusal + wall-clock bound + reset-on-failure (REVIEW #1315, board #126, 2026-12-10)
+
+- **Decision:** close REVIEW #1315 F4/F7/F8 on the host before wiring live
+  MMIO. F7 -- `wait_link_up` now returns `ReadRefused` on the first refused
+  `STATUS` read instead of folding it into `LinkDown`; only a genuinely-not-up
+  link that exhausts the budget yields `LinkDown`. F8 -- replace the
+  count-based `NIC_LINK_POLL_LIMIT` with a wall-clock budget
+  (`NIC_LINK_TIMEOUT_NANOS`, 3 s) checked against a caller-supplied monotonic
+  nanosecond clock, since 10k back-to-back MMIO reads finish in milliseconds
+  and would false-fail real copper autonegotiation. F4 -- `bring_up_nic` now
+  wraps its sequence and, on any mid-sequence error after the first accepted
+  write, issues `reset_device` (`CTRL.RST` + bounded self-clear poll) so a
+  retry never runs against armed rings / an enabled RX with TX off / a stale
+  receive address; the original error is still returned.
+- **Why:** REVIEW #1315: a refused `STATUS` read (bad BAR/mapping) would be
+  misreported as `link-down`, sending diagnosis after the PHY instead of the
+  binding (F7); a read-count bound is not a time bound (F8); and the earlier
+  doc line "a partial device state is never claimed as success" was true but
+  insufficient because no reset left the device half-programmed for a retry
+  (F4).
+- **Alternatives:** on error, document bring-up failure as fatal for the device
+  instance and pin with a test (F4 option b, rejected: reset is cheap and makes
+  retry safe); keep a count bound but make it huge (rejected: still not a time
+  bound and unbounded-ish); leave refused reads folded into `LinkDown`
+  (rejected: hides the real fault class).
+- **Expected result:** a refused `STATUS` read -> `ReadRefused`; a
+  present-but-LU-clear link -> `LinkDown` only after the wall-clock budget; a
+  late write failure returns the original error and logs a `CTRL.RST` after the
+  failing write; a clean bring-up never resets.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p
+  baseos-kernel --lib` = 592 passed / 0 failed / 1 ignored (was 588, +4);
+  `net::` = 57 (was 53, +4); `cargo fmt --all -- --check` exit 0; `cargo
+  clippy -p baseos-kernel --lib --all-targets -- -D warnings` clean. Host-only;
+  no boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126. F5/F6 from REVIEW
+  #1315 arrived truncated and remain open; requested a resend. Still host-only:
+  the required live `NIC` gate stays off until one real TX + one RX pass on
+  QEMU, with identity-mapped ring/frame runs and `MmioWrite` bound to the BAR0
+  `MmioWindowReader` window.

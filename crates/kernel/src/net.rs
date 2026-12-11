@@ -52,6 +52,14 @@
 //! admitted by the RX filter instead of relying on broadcast-only `RCTL.BAM`
 //! (REVIEW #1313 F1), and pin the fence's x86-TSO/coherent-DMA assumption in
 //! the code (REVIEW #1313 F3). Still no live MMIO.
+//!
+//! S16 slice 5c closes the remaining pre-live findings: a refused `STATUS` read
+//! now reports `ReadRefused` instead of being folded into `LinkDown` (REVIEW
+//! #1315 F7), the link wait is bounded in wall-clock nanoseconds against a
+//! caller-supplied monotonic clock rather than a read count that drains in
+//! milliseconds (REVIEW #1315 F8), and a mid-sequence bring-up failure resets
+//! the device (`CTRL.RST` + bounded self-clear) so a retry never runs against
+//! armed rings or a half-enabled device (REVIEW #1315 F4). Still no live MMIO.
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -1193,8 +1201,11 @@ pub enum NicBringupError {
     WriteRefused,
     /// The MMIO backend refused a register read.
     ReadRefused,
-    /// `STATUS.LU` never reported link up before the poll bound (REVIEW #1313 F2).
+    /// `STATUS.LU` never reported link up before the wall-clock deadline
+    /// (REVIEW #1315 F8).
     LinkDown,
+    /// `CTRL.RST` did not self-clear within the reset poll bound.
+    ResetTimeout,
 }
 
 impl NicBringupError {
@@ -1208,6 +1219,7 @@ impl NicBringupError {
             Self::WriteRefused => "write-refused",
             Self::ReadRefused => "read-refused",
             Self::LinkDown => "link-down",
+            Self::ResetTimeout => "reset-timeout",
         }
     }
 }
@@ -1355,14 +1367,22 @@ pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError
     write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
 }
 
-/// Maximum `STATUS.LU` polls during bring-up before failing closed.
+/// Wall-clock budget for `STATUS.LU` to report link up after `CTRL.SLU`.
 ///
-/// A bound (rather than an unbounded wait) keeps a dead or misconfigured link
-/// from spinning the single-threaded boot path forever (REVIEW #1313 F2).
-pub const NIC_LINK_POLL_LIMIT: u32 = 10_000;
+/// Real copper autonegotiation can take seconds; a bounded *count* of
+/// back-to-back MMIO reads drains in milliseconds and would false-`LinkDown` a
+/// healthy link, so the wait is bounded in nanoseconds against a caller-supplied
+/// monotonic clock instead (REVIEW #1315 F8).
+pub const NIC_LINK_TIMEOUT_NANOS: u64 = 3_000_000_000;
 
-/// `true` when `STATUS.LU` reports the link up. A refused status read is treated
-/// as "not up", so callers fail closed rather than guess.
+/// Maximum `CTRL.RST` self-clear polls during a failure reset. Reset completes
+/// in microseconds, so a small poll bound is ample and keeps a wedged device
+/// from hanging the boot path.
+pub const NIC_RESET_POLL_LIMIT: u32 = 10_000;
+
+/// `true` when `STATUS.LU` reports the link up. A refused status read is folded
+/// into "not up" here; [`wait_link_up`] distinguishes a refused read and reports
+/// [`NicBringupError::ReadRefused`] instead.
 pub fn link_is_up<M: Mmio>(mmio: &M) -> bool {
     mmio.read_u32(E1000_REG_STATUS)
         .is_some_and(|status| status & E1000_STATUS_LU != 0)
@@ -1377,16 +1397,54 @@ pub fn set_link_up<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicBringupEr
     write_reg(mmio, E1000_REG_CTRL, ctrl | E1000_CTRL_SLU)
 }
 
-/// Poll `STATUS.LU` up to `max_polls` times, returning
-/// [`NicBringupError::LinkDown`] if the link never comes up. The bound makes a
-/// dead link fail closed instead of hanging the boot thread (REVIEW #1313 F2).
-pub fn wait_link_up<M: Mmio>(mmio: &M, max_polls: u32) -> Result<(), NicBringupError> {
-    for _ in 0..max_polls {
-        if link_is_up(mmio) {
+/// Poll `STATUS.LU` until it is up or `timeout_nanos` elapses on `clock`.
+///
+/// A refused `STATUS` read returns [`NicBringupError::ReadRefused`] immediately
+/// (never folded into `LinkDown`) so a bad MMIO binding is not misreported as a
+/// PHY fault (REVIEW #1315 F7). A genuinely-not-up link fails closed with
+/// [`NicBringupError::LinkDown`] once the wall-clock budget is spent (REVIEW
+/// #1315 F8). `clock` returns monotonic nanoseconds; the host passes a counter,
+/// the guest passes a TSC-derived clock.
+pub fn wait_link_up<M, C>(
+    mmio: &M,
+    clock: &mut C,
+    timeout_nanos: u64,
+) -> Result<(), NicBringupError>
+where
+    M: Mmio,
+    C: FnMut() -> u64,
+{
+    let start = clock();
+    loop {
+        match mmio.read_u32(E1000_REG_STATUS) {
+            None => return Err(NicBringupError::ReadRefused),
+            Some(status) if status & E1000_STATUS_LU != 0 => return Ok(()),
+            Some(_) => {}
+        }
+        if clock().saturating_sub(start) >= timeout_nanos {
+            return Err(NicBringupError::LinkDown);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Reset the device via `CTRL.RST` and wait, bounded, for the self-clearing bit
+/// to fall. Returns [`NicBringupError::ResetTimeout`] if it never clears.
+///
+/// Used to return a device to a known state after a mid-sequence bring-up
+/// failure, so a retry never runs against armed rings or a half-enabled device
+/// (REVIEW #1315 F4).
+pub fn reset_device<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_CTRL, E1000_CTRL_RST)?;
+    for _ in 0..NIC_RESET_POLL_LIMIT {
+        let ctrl = mmio
+            .read_u32(E1000_REG_CTRL)
+            .ok_or(NicBringupError::ReadRefused)?;
+        if ctrl & E1000_CTRL_RST == 0 {
             return Ok(());
         }
     }
-    Err(NicBringupError::LinkDown)
+    Err(NicBringupError::ResetTimeout)
 }
 
 /// Program receive-address slot 0 (`RAL0`/`RAH0`) to `mac` and set `RAH.AV`.
@@ -1434,19 +1492,46 @@ pub fn bring_up_rings<M: MmioWrite>(
 /// drain (REVIEW #1313 F2). `mac` fills `RAL0`/`RAH0` so the NIC admits its own
 /// unicast address rather than broadcast-only traffic (REVIEW #1313 F1).
 ///
-/// Both specs are validated before the first register write (they are already
-/// [`NicRingSpec`]s), and every write is checked, so a partial device state is
-/// never claimed as success.
-pub fn bring_up_nic<M: Mmio + MmioWrite>(
+/// If any step fails after the first accepted write, the device is reset via
+/// [`reset_device`] (best effort — the original error is what is returned), so
+/// a retry never runs against armed rings / an enabled RX with TX off / a stale
+/// receive address (REVIEW #1315 F4). Both specs are validated before the first
+/// register write.
+pub fn bring_up_nic<M, C>(
     mmio: &mut M,
     mac: MacAddress,
     tx: NicRingSpec,
     rx: NicRingSpec,
-) -> Result<(), NicBringupError> {
+    clock: &mut C,
+) -> Result<(), NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+{
+    match bring_up_nic_sequence(mmio, mac, tx, rx, clock) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = reset_device(mmio);
+            Err(err)
+        }
+    }
+}
+
+fn bring_up_nic_sequence<M, C>(
+    mmio: &mut M,
+    mac: MacAddress,
+    tx: NicRingSpec,
+    rx: NicRingSpec,
+    clock: &mut C,
+) -> Result<(), NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+{
     mask_nic_interrupts(mmio)?;
     set_tipg(mmio)?;
     set_link_up(mmio)?;
-    wait_link_up(mmio, NIC_LINK_POLL_LIMIT)?;
+    wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
     program_receive_address(mmio, mac)?;
     program_rx_ring(mmio, rx)?;
     program_tx_ring(mmio, tx)?;
@@ -2285,10 +2370,12 @@ mod tests {
 
     /// Read/write register-file shim implementing both `Mmio` and `MmioWrite`,
     /// so the link/address bring-up can be driven end-to-end on the host.
-    /// `STATUS` reports link-up by default unless a test overrides it.
+    /// `STATUS` reports link-up by default unless a test overrides it. A `CTRL`
+    /// write's `RST` bit self-clears on store, modeling the hardware.
     struct RegFile {
         regs: std::collections::BTreeMap<u32, u32>,
         writes: std::vec::Vec<(u32, u32)>,
+        refuse_write: Option<u32>,
     }
 
     impl RegFile {
@@ -2298,11 +2385,17 @@ mod tests {
             Self {
                 regs,
                 writes: std::vec::Vec::new(),
+                refuse_write: None,
             }
         }
 
         fn with(mut self, offset: u32, value: u32) -> Self {
             self.regs.insert(offset, value);
+            self
+        }
+
+        fn refusing(mut self, offset: u32) -> Self {
+            self.refuse_write = Some(offset);
             self
         }
 
@@ -2319,6 +2412,12 @@ mod tests {
                 .iter()
                 .position(|entry| entry.0 == offset)
                 .unwrap_or(usize::MAX)
+        }
+
+        fn wrote_reset(&self) -> bool {
+            self.writes
+                .iter()
+                .any(|entry| entry.0 == E1000_REG_CTRL && entry.1 & E1000_CTRL_RST != 0)
         }
     }
 
@@ -2338,9 +2437,27 @@ mod tests {
 
     impl crate::nvme::MmioWrite for RegFile {
         fn write_u32(&mut self, offset: u32, value: u32) -> bool {
-            self.regs.insert(offset, value);
             self.writes.push((offset, value));
+            if self.refuse_write == Some(offset) {
+                return false;
+            }
+            let stored = if offset == E1000_REG_CTRL {
+                value & !E1000_CTRL_RST
+            } else {
+                value
+            };
+            self.regs.insert(offset, stored);
             true
+        }
+    }
+
+    /// A monotonic nanosecond clock that advances `step` on every read, so a
+    /// time-bounded wait makes deterministic progress on the host.
+    fn stepped_clock(step: u64) -> impl FnMut() -> u64 {
+        let mut now = 0u64;
+        move || {
+            now += step;
+            now
         }
     }
 
@@ -2351,6 +2468,7 @@ mod tests {
         let absent = RegFile {
             regs: std::collections::BTreeMap::new(),
             writes: std::vec::Vec::new(),
+            refuse_write: None,
         };
         assert!(!link_is_up(&absent), "an unreadable STATUS is not link-up");
     }
@@ -2367,22 +2485,43 @@ mod tests {
         let mut mmio = RegFile {
             regs: std::collections::BTreeMap::new(),
             writes: std::vec::Vec::new(),
+            refuse_write: None,
         };
         assert_eq!(set_link_up(&mut mmio), Err(NicBringupError::ReadRefused));
         assert!(mmio.writes.is_empty(), "no write on a refused read");
     }
 
     #[test]
-    fn wait_link_up_is_bounded_and_fails_closed() {
-        assert_eq!(wait_link_up(&RegFile::new(), 1), Ok(()));
+    fn wait_link_up_returns_immediately_when_up() {
+        let mut clock = stepped_clock(1_000_000);
+        assert_eq!(wait_link_up(&RegFile::new(), &mut clock, 0), Ok(()));
+    }
+
+    #[test]
+    fn wait_link_up_is_time_bounded_and_fails_closed() {
+        let mut clock = stepped_clock(1_000_000);
         assert_eq!(
-            wait_link_up(&RegFile::new().with(E1000_REG_STATUS, 0), 4),
+            wait_link_up(
+                &RegFile::new().with(E1000_REG_STATUS, 0),
+                &mut clock,
+                4_000_000
+            ),
             Err(NicBringupError::LinkDown)
         );
+    }
+
+    #[test]
+    fn wait_link_up_reports_read_refused_not_link_down() {
+        let absent = RegFile {
+            regs: std::collections::BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+            refuse_write: None,
+        };
+        let mut clock = stepped_clock(1_000_000);
         assert_eq!(
-            wait_link_up(&RegFile::new(), 0),
-            Err(NicBringupError::LinkDown),
-            "zero polls can never observe link-up"
+            wait_link_up(&absent, &mut clock, NIC_LINK_TIMEOUT_NANOS),
+            Err(NicBringupError::ReadRefused),
+            "a refused STATUS read must not be misreported as link-down"
         );
     }
 
@@ -2401,7 +2540,8 @@ mod tests {
         let tx = NicRingSpec::new(0x2000, 128).unwrap();
         let rx = NicRingSpec::new(0x3000, 256).unwrap();
         let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        bring_up_nic(&mut mmio, mac, tx, rx).unwrap();
+        let mut clock = stepped_clock(1_000_000);
+        bring_up_nic(&mut mmio, mac, tx, rx, &mut clock).unwrap();
 
         assert_eq!(mmio.wrote(E1000_REG_CTRL), Some(E1000_CTRL_SLU));
         assert_eq!(mmio.wrote(E1000_REG_RAL0), Some(0x1200_5452));
@@ -2411,6 +2551,7 @@ mod tests {
         assert_eq!(mmio.wrote(E1000_REG_TDBAL), Some(0x2000));
         assert_eq!(mmio.wrote(E1000_REG_RCTL), Some(E1000_RCTL_VALUE));
         assert_eq!(mmio.wrote(E1000_REG_TCTL), Some(E1000_TCTL_VALUE));
+        assert!(!mmio.wrote_reset(), "a clean bring-up must not reset");
 
         let ctrl = mmio.position(E1000_REG_CTRL);
         let ral = mmio.position(E1000_REG_RAL0);
@@ -2429,8 +2570,9 @@ mod tests {
             .with(E1000_REG_CTRL, 0);
         let tx = NicRingSpec::new(0x2000, 128).unwrap();
         let rx = NicRingSpec::new(0x3000, 128).unwrap();
+        let mut clock = stepped_clock(1_000_000);
         assert_eq!(
-            bring_up_nic(&mut mmio, MacAddress::BROADCAST, tx, rx),
+            bring_up_nic(&mut mmio, MacAddress::BROADCAST, tx, rx, &mut clock),
             Err(NicBringupError::LinkDown)
         );
         for offset in [
@@ -2447,5 +2589,52 @@ mod tests {
                 "a down link must not touch the receive address, rings, or enables"
             );
         }
+        assert!(
+            mmio.wrote_reset(),
+            "after a mid-sequence failure the device is reset (REVIEW #1315 F4)"
+        );
+    }
+
+    #[test]
+    fn bring_up_nic_resets_device_after_a_late_write_failure() {
+        let mut mmio = RegFile::new()
+            .with(E1000_REG_CTRL, 0)
+            .refusing(E1000_REG_TCTL);
+        let tx = NicRingSpec::new(0x2000, 128).unwrap();
+        let rx = NicRingSpec::new(0x3000, 128).unwrap();
+        let mut clock = stepped_clock(1_000_000);
+        assert_eq!(
+            bring_up_nic(&mut mmio, MacAddress::BROADCAST, tx, rx, &mut clock),
+            Err(NicBringupError::WriteRefused),
+            "the original error is returned, not the best-effort reset result"
+        );
+        assert!(
+            mmio.wrote_reset(),
+            "an enabled-RX/TX-off failure resets the device so retry is clean"
+        );
+        let reset_at = mmio
+            .writes
+            .iter()
+            .position(|entry| entry.0 == E1000_REG_CTRL && entry.1 & E1000_CTRL_RST != 0)
+            .unwrap();
+        assert!(
+            reset_at > mmio.position(E1000_REG_TCTL),
+            "reset follows the failing write, not before it"
+        );
+    }
+
+    #[test]
+    fn reset_device_succeeds_when_ctrl_rst_self_clears() {
+        let mut mmio = RegFile::new();
+        assert_eq!(reset_device(&mut mmio), Ok(()));
+        assert!(mmio.wrote_reset());
+        assert_eq!(
+            mmio.regs
+                .get(&E1000_REG_CTRL)
+                .copied()
+                .map(|v| v & E1000_CTRL_RST),
+            Some(0),
+            "the modeled reset bit self-clears on store"
+        );
     }
 }
