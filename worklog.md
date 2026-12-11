@@ -10958,3 +10958,31 @@ Format per entry (per `implementation-guide.md` §31):
   BAR0 `MmioWindowReader`, and one TX + one RX on QEMU; the required live `NIC`
   gate stays off until that passes. The live path must call `from_buffer` and
   `store_*_descriptor_in` (now compiler-enforced across crates).
+
+## S16 slice5f: bind `NicRingSpec::from_buffer` to an IdentityWindow witness (REVIEW #1323 risk c, board #126, 2026-12-10)
+
+- **Decision:** `NicRingSpec::from_buffer` now takes an `IdentityWindow` and
+  refuses (new `NicBringupError::RingNotIdentityMapped`) unless the buffer's
+  `[ptr, ptr+len)` lies inside that paging-owned window. `IdentityWindow` gained
+  a `contains_range` helper (pure bounds arithmetic, no dereference).
+- **Why:** REVIEW #1323 risk c: `from_buffer` previously did
+  `Self::new(buffer.as_ptr() as u64, len)` with no witness, so out-of-crate code
+  could mint a spec from a stack array / `Vec` and program `TDBAL`/`RDBAL` with a
+  *virtual* address. `check_backing` only proved slice == spec, never
+  slice == physical, so the compiler gate closed the bare-store bypass but not
+  the wrong-address bypass. The falsifiable probe in the review — an
+  `#[repr(align)]` stack buffer minting `Ok` — is now refused.
+- **Alternatives:** keep the witness implicit and document the identity-mapping
+  precondition (rejected: exactly the unsafe assumption the review disproves);
+  take `IdentityPhys` (rejected: the ring is raw DMA memory the driver stores
+  into, not an MMIO backend; `IdentityWindow` is the minimal proof it needs).
+- **Expected result:** only a slice inside a proven identity window can become a
+  ring spec; the live #126 wiring must supply the frame's `IdentityWindow`.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 60 passed / 0 failed (+1 witness-refusal test);
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo check --workspace --all-targets` succeeds (only pre-existing dead-code
+  warnings in `boot-uefi`).
+- **Final decision:** merged. #126 stays active; the live TX/RX wiring must mint
+  each ring spec via `from_buffer(window, ring)` with the ring frame's
+  `IdentityWindow`, so DMA base == proven physical address before any doorbell.

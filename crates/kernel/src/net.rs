@@ -68,6 +68,7 @@ use crate::nvme::{
     PCI_BAR_IO_SPACE, PCI_BAR_TYPE_64, PCI_BAR_TYPE_MASK, PCI_CLASS_OFFSET, PCI_NO_VENDOR,
     PCI_VENDOR_ID_MASK, PCI_VENDOR_OFFSET,
 };
+use crate::page_table::IdentityWindow;
 
 /// Length of a MAC address in bytes.
 pub const MAC_LEN: usize = 6;
@@ -1154,13 +1155,24 @@ impl NicRingSpec {
         Ok(Self { base, len })
     }
 
-    /// Mint a spec from the actual backing DMA slice, so the programmed
-    /// `base`/`len` are exactly the memory the device will touch (REVIEW #1317
-    /// F5). Use this on the live path instead of a hand-supplied `(base, len)`
-    /// pair; on an identity-mapped ring the slice address is its physical
-    /// address. The slice must already be [`E1000_RING_ALIGN`]-aligned.
-    pub fn from_buffer(buffer: &[u8]) -> Result<Self, NicBringupError> {
-        Self::new(buffer.as_ptr() as u64, buffer.len() as u64)
+    /// Mint a spec from the actual backing DMA slice, **proven** to lie inside
+    /// a paging-owned [`IdentityWindow`], so the programmed `base`/`len` are
+    /// exactly the physical memory the device will touch (REVIEW #1317 F5,
+    /// REVIEW #1323 risk c).
+    ///
+    /// Without the window witness this constructor could mint a spec for a
+    /// stack array or `Vec` and program `TDBAL`/`RDBAL` with a *virtual*
+    /// address: the device would then DMA to a physical address that is not
+    /// the buffer. The witness makes the slice's address its physical address
+    /// by construction, not by assumption. The slice must already be
+    /// [`E1000_RING_ALIGN`]-aligned.
+    pub fn from_buffer(window: IdentityWindow, buffer: &[u8]) -> Result<Self, NicBringupError> {
+        let base = buffer.as_ptr() as u64;
+        let len = buffer.len() as u64;
+        if !window.contains_range(base, len) {
+            return Err(NicBringupError::RingNotIdentityMapped);
+        }
+        Self::new(base, len)
     }
 
     /// Refuse a backing slice that is not the exact buffer this spec describes.
@@ -1229,6 +1241,10 @@ pub enum NicBringupError {
     /// (REVIEW #1317 F5): programming the device to DMA into memory that is not
     /// the owned, mapped buffer is refused rather than done silently.
     RingBackingMismatch,
+    /// A ring spec was minted from a slice outside the [`IdentityWindow`]
+    /// witness (REVIEW #1323 risk c): the slice address is not proven to be a
+    /// physical address, so it cannot be programmed as a DMA base.
+    RingNotIdentityMapped,
     /// The MMIO backend refused a register write.
     WriteRefused,
     /// The MMIO backend refused a register read.
@@ -1249,6 +1265,7 @@ impl NicBringupError {
             Self::BadRingLength => "bad-ring-length",
             Self::BadSlot => "bad-slot",
             Self::RingBackingMismatch => "ring-backing-mismatch",
+            Self::RingNotIdentityMapped => "ring-not-identity-mapped",
             Self::WriteRefused => "write-refused",
             Self::ReadRefused => "read-refused",
             Self::LinkDown => "link-down",
@@ -2339,13 +2356,56 @@ mod tests {
     #[repr(align(16))]
     struct AlignedRing([u8; 128]);
 
+    /// Mint an [`IdentityWindow`] covering every page that spans `buffer`, so a
+    /// test stack buffer is treated as identity-mapped for the duration of the
+    /// call (the same contract the live guest kernel root supplies).
+    fn identity_window_for(buffer: &[u8]) -> IdentityWindow {
+        use crate::page_table::{PageFlags, PageTable, PAGE_OFFSET_MASK, PAGE_SIZE};
+
+        let start = (buffer.as_ptr() as u64) & !PAGE_OFFSET_MASK;
+        let end =
+            (buffer.as_ptr() as u64 + buffer.len() as u64 + PAGE_OFFSET_MASK) & !PAGE_OFFSET_MASK;
+        let flags = PageFlags::PRESENT.union(PageFlags::WRITABLE);
+        let mut pt = PageTable::new();
+        let mut page = start;
+        while page < end {
+            pt.map(page, page, flags).unwrap();
+            page += PAGE_SIZE;
+        }
+        IdentityWindow::from_page_table(&pt, start, end - start).unwrap()
+    }
+
+    #[test]
+    fn ring_spec_from_buffer_requires_identity_window_witness() {
+        // REVIEW #1323 risk c: a stack buffer outside every proven window must
+        // not be mintable as a DMA ring spec (its VA is not a physical address).
+        use crate::page_table::{PageFlags, PageTable, PAGE_SIZE};
+
+        let mut pt = PageTable::new();
+        pt.map(
+            0x8000,
+            0x8000,
+            PageFlags::PRESENT.union(PageFlags::WRITABLE),
+        )
+        .unwrap();
+        let window = IdentityWindow::from_page_table(&pt, 0x8000, PAGE_SIZE).unwrap();
+
+        let ring = AlignedRing([0u8; 128]);
+        assert_eq!(
+            NicRingSpec::from_buffer(window, &ring.0),
+            Err(NicBringupError::RingNotIdentityMapped),
+            "a buffer outside the identity window must be refused"
+        );
+    }
+
     #[test]
     fn ring_spec_binds_backing_buffer_and_rejects_mismatch() {
         // REVIEW #1317 F5: a spec minted from the backing slice is bound to it,
         // so a shorter or foreign buffer can never be programmed as the ring the
         // device DMAs into.
         let mut ring = AlignedRing([0u8; 128]);
-        let spec = NicRingSpec::from_buffer(&ring.0).unwrap();
+        let window = identity_window_for(&ring.0);
+        let spec = NicRingSpec::from_buffer(window, &ring.0).unwrap();
         assert_eq!(spec.base(), ring.0.as_ptr() as u64);
         assert_eq!(spec.len(), 128);
         assert_eq!(spec.check_backing(&ring.0), Ok(()));

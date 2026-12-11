@@ -473,6 +473,19 @@ impl IdentityWindow {
         // `size >= 4096` by construction, so `size - 4` cannot underflow.
         addr.wrapping_sub(self.base) <= self.size - 4
     }
+
+    /// True when the whole byte range `[addr, addr + len)` lies inside the
+    /// window.
+    ///
+    /// Pure bounds arithmetic: no dereference, so this cannot fault. An empty
+    /// range at the window end is accepted (nothing is touched); a range that
+    /// wraps past `u64::MAX` is rejected.
+    #[must_use]
+    pub const fn contains_range(&self, addr: u64, len: u64) -> bool {
+        let end = addr.wrapping_add(len);
+        // `base + size` was proven not to overflow at construction.
+        end >= addr && addr >= self.base && end <= self.base + self.size
+    }
 }
 
 /// Proof that a physical range is identity-mapped and **readable** in the
