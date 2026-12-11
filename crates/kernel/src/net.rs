@@ -1149,6 +1149,29 @@ impl NicRingSpec {
         Ok(Self { base, len })
     }
 
+    /// Mint a spec from the actual backing DMA slice, so the programmed
+    /// `base`/`len` are exactly the memory the device will touch (REVIEW #1317
+    /// F5). Use this on the live path instead of a hand-supplied `(base, len)`
+    /// pair; on an identity-mapped ring the slice address is its physical
+    /// address. The slice must already be [`E1000_RING_ALIGN`]-aligned.
+    pub fn from_buffer(buffer: &[u8]) -> Result<Self, NicBringupError> {
+        Self::new(buffer.as_ptr() as u64, buffer.len() as u64)
+    }
+
+    /// Refuse a backing slice that is not the exact buffer this spec describes.
+    ///
+    /// This is the checked binding at the store/program site (REVIEW #1317 F5):
+    /// a caller can otherwise point `TDBAL`/`RDBAL` at an address with no owned
+    /// mapping (or a shorter buffer) and have the device DMA into
+    /// unmapped/foreign memory.
+    pub fn check_backing(&self, buffer: &[u8]) -> Result<(), NicBringupError> {
+        if buffer.as_ptr() as u64 == self.base && buffer.len() as u64 == self.len {
+            Ok(())
+        } else {
+            Err(NicBringupError::RingBackingMismatch)
+        }
+    }
+
     /// Physical base of the descriptor ring.
     #[must_use]
     pub const fn base(&self) -> u64 {
@@ -1197,6 +1220,10 @@ pub enum NicBringupError {
     BadRingLength,
     /// A descriptor slot index/range fell outside the ring buffer.
     BadSlot,
+    /// A ring's backing slice did not match the programmed `base`/`len`
+    /// (REVIEW #1317 F5): programming the device to DMA into memory that is not
+    /// the owned, mapped buffer is refused rather than done silently.
+    RingBackingMismatch,
     /// The MMIO backend refused a register write.
     WriteRefused,
     /// The MMIO backend refused a register read.
@@ -1216,6 +1243,7 @@ impl NicBringupError {
             Self::BadRingBase => "bad-ring-base",
             Self::BadRingLength => "bad-ring-length",
             Self::BadSlot => "bad-slot",
+            Self::RingBackingMismatch => "ring-backing-mismatch",
             Self::WriteRefused => "write-refused",
             Self::ReadRefused => "read-refused",
             Self::LinkDown => "link-down",
@@ -1283,7 +1311,31 @@ pub fn store_rx_descriptor(
     Ok(())
 }
 
-/// Load a TX descriptor from the DMA ring at `slot` with volatile loads so a
+/// Store a TX descriptor after proving `ring` is the exact buffer `spec`
+/// describes (REVIEW #1317 F5). This is the checked form the live path uses so
+/// a descriptor store and the `TDBAL`/`RDBAL` program can never disagree about
+/// which memory the device DMAs into.
+pub fn store_tx_descriptor_in(
+    spec: NicRingSpec,
+    ring: &mut [u8],
+    slot: usize,
+    descriptor: TxDescriptor,
+) -> Result<(), NicBringupError> {
+    spec.check_backing(ring)?;
+    store_tx_descriptor(ring, slot, descriptor)
+}
+
+/// Checked [`store_rx_descriptor`] counterpart binding `ring` to `spec`
+/// (REVIEW #1317 F5).
+pub fn store_rx_descriptor_in(
+    spec: NicRingSpec,
+    ring: &mut [u8],
+    slot: usize,
+    descriptor: RxDescriptor,
+) -> Result<(), NicBringupError> {
+    spec.check_backing(ring)?;
+    store_rx_descriptor(ring, slot, descriptor)
+}
 /// device-written status byte is never served from a stale register.
 pub fn load_tx_descriptor(ring: &[u8], slot: usize) -> Result<TxDescriptor, NicBringupError> {
     let (offset, _) = descriptor_range(ring, slot)?;
@@ -1375,6 +1427,16 @@ pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError
 /// monotonic clock instead (REVIEW #1315 F8).
 pub const NIC_LINK_TIMEOUT_NANOS: u64 = 3_000_000_000;
 
+/// Consecutive polls during which the caller's clock reports the same value
+/// before [`wait_link_up`] treats the clock as frozen and fails closed.
+///
+/// The wall-clock budget alone cannot terminate if `clock()` never advances
+/// (a misconfigured TSC, or a caller passing a constant clock); this
+/// belt-and-suspenders bound guarantees the single-threaded boot path always
+/// terminates (REVIEW #1317 F9). It is only reached on a non-advancing clock
+/// because any advance defers to the nanosecond budget.
+pub const NIC_LINK_FROZEN_POLLS: u32 = 1_000_000;
+
 /// Maximum `CTRL.RST` self-clear polls during a failure reset. Reset completes
 /// in microseconds, so a small poll bound is ample and keeps a wedged device
 /// from hanging the boot path.
@@ -1404,7 +1466,10 @@ pub fn set_link_up<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicBringupEr
 /// PHY fault (REVIEW #1315 F7). A genuinely-not-up link fails closed with
 /// [`NicBringupError::LinkDown`] once the wall-clock budget is spent (REVIEW
 /// #1315 F8). `clock` returns monotonic nanoseconds; the host passes a counter,
-/// the guest passes a TSC-derived clock.
+/// the guest passes a TSC-derived clock. If the clock stops advancing, a
+/// consecutive-poll bound ([`NIC_LINK_FROZEN_POLLS`]) fails closed with
+/// [`NicBringupError::LinkDown`] so a frozen clock can never hang the boot path
+/// (REVIEW #1317 F9).
 pub fn wait_link_up<M, C>(
     mmio: &M,
     clock: &mut C,
@@ -1415,15 +1480,27 @@ where
     C: FnMut() -> u64,
 {
     let start = clock();
+    let mut last = start;
+    let mut stalled: u32 = 0;
     loop {
         match mmio.read_u32(E1000_REG_STATUS) {
             None => return Err(NicBringupError::ReadRefused),
             Some(status) if status & E1000_STATUS_LU != 0 => return Ok(()),
             Some(_) => {}
         }
-        if clock().saturating_sub(start) >= timeout_nanos {
+        let now = clock();
+        if now.saturating_sub(start) >= timeout_nanos {
             return Err(NicBringupError::LinkDown);
         }
+        if now == last {
+            stalled += 1;
+            if stalled >= NIC_LINK_FROZEN_POLLS {
+                return Err(NicBringupError::LinkDown);
+            }
+        } else {
+            stalled = 0;
+        }
+        last = now;
         core::hint::spin_loop();
     }
 }
@@ -1492,11 +1569,11 @@ pub fn bring_up_rings<M: MmioWrite>(
 /// drain (REVIEW #1313 F2). `mac` fills `RAL0`/`RAH0` so the NIC admits its own
 /// unicast address rather than broadcast-only traffic (REVIEW #1313 F1).
 ///
-/// If any step fails after the first accepted write, the device is reset via
-/// [`reset_device`] (best effort — the original error is what is returned), so
-/// a retry never runs against armed rings / an enabled RX with TX off / a stale
-/// receive address (REVIEW #1315 F4). Both specs are validated before the first
-/// register write.
+/// If any step fails, the device is reset via [`reset_device`] (best effort —
+/// the original error is what is returned, and a reset on a device that never
+/// accepted a write is harmless), so a retry never runs against armed rings /
+/// an enabled RX with TX off / a stale receive address (REVIEW #1315 F4). Both
+/// specs are validated before the first register write.
 pub fn bring_up_nic<M, C>(
     mmio: &mut M,
     mac: MacAddress,
@@ -2246,6 +2323,44 @@ mod tests {
         assert_eq!(wide.descriptors(), 256);
     }
 
+    #[repr(align(16))]
+    struct AlignedRing([u8; 128]);
+
+    #[test]
+    fn ring_spec_binds_backing_buffer_and_rejects_mismatch() {
+        // REVIEW #1317 F5: a spec minted from the backing slice is bound to it,
+        // so a shorter or foreign buffer can never be programmed as the ring the
+        // device DMAs into.
+        let mut ring = AlignedRing([0u8; 128]);
+        let spec = NicRingSpec::from_buffer(&ring.0).unwrap();
+        assert_eq!(spec.base(), ring.0.as_ptr() as u64);
+        assert_eq!(spec.len(), 128);
+        assert_eq!(spec.check_backing(&ring.0), Ok(()));
+
+        assert_eq!(
+            spec.check_backing(&ring.0[..64]),
+            Err(NicBringupError::RingBackingMismatch),
+            "a shorter backing slice is refused"
+        );
+        let mut other = AlignedRing([0u8; 128]);
+        assert_eq!(
+            spec.check_backing(&other.0),
+            Err(NicBringupError::RingBackingMismatch),
+            "a foreign buffer at a different address is refused"
+        );
+
+        assert_eq!(
+            store_tx_descriptor_in(spec, &mut other.0, 0, TxDescriptor::ZERO),
+            Err(NicBringupError::RingBackingMismatch),
+            "the checked store refuses a non-matching ring"
+        );
+        assert_eq!(
+            store_tx_descriptor_in(spec, &mut ring.0, 0, TxDescriptor::ZERO),
+            Ok(()),
+            "the checked store writes into the bound backing ring"
+        );
+    }
+
     #[test]
     fn store_load_tx_descriptor_pins_bytes_volatily() {
         let mut ring = [0u8; E1000_DESCRIPTOR_LEN * 2];
@@ -2522,6 +2637,23 @@ mod tests {
             wait_link_up(&absent, &mut clock, NIC_LINK_TIMEOUT_NANOS),
             Err(NicBringupError::ReadRefused),
             "a refused STATUS read must not be misreported as link-down"
+        );
+    }
+
+    #[test]
+    fn wait_link_up_terminates_on_a_frozen_clock() {
+        // REVIEW #1317 F9: STATUS stays readable-but-not-up and the clock never
+        // advances, so the wall-clock budget can never fire. The frozen-poll
+        // bound must still terminate with LinkDown instead of hanging boot.
+        let mut clock = || 0u64;
+        assert_eq!(
+            wait_link_up(
+                &RegFile::new().with(E1000_REG_STATUS, 0),
+                &mut clock,
+                NIC_LINK_TIMEOUT_NANOS
+            ),
+            Err(NicBringupError::LinkDown),
+            "a frozen clock must not spin the single-threaded boot path forever"
         );
     }
 
