@@ -1252,7 +1252,7 @@ impl NicBringupError {
     }
 }
 
-fn descriptor_range(ring: &[u8], slot: usize) -> Result<(usize, u8), NicBringupError> {
+fn descriptor_range(ring: &[u8], slot: usize) -> Result<usize, NicBringupError> {
     let offset = slot
         .checked_mul(E1000_DESCRIPTOR_LEN)
         .ok_or(NicBringupError::BadSlot)?;
@@ -1262,7 +1262,7 @@ fn descriptor_range(ring: &[u8], slot: usize) -> Result<(usize, u8), NicBringupE
     if end > ring.len() {
         return Err(NicBringupError::BadSlot);
     }
-    Ok((offset, 0))
+    Ok(offset)
 }
 
 /// Serialize a TX descriptor into the DMA ring at `slot` with volatile stores,
@@ -1280,7 +1280,7 @@ pub fn store_tx_descriptor(
     slot: usize,
     descriptor: TxDescriptor,
 ) -> Result<(), NicBringupError> {
-    let (offset, _) = descriptor_range(ring, slot)?;
+    let offset = descriptor_range(ring, slot)?;
     let bytes = descriptor.to_bytes();
     let base = ring.as_mut_ptr();
     for (index, byte) in bytes.iter().enumerate() {
@@ -1299,7 +1299,7 @@ pub fn store_rx_descriptor(
     slot: usize,
     descriptor: RxDescriptor,
 ) -> Result<(), NicBringupError> {
-    let (offset, _) = descriptor_range(ring, slot)?;
+    let offset = descriptor_range(ring, slot)?;
     let bytes = descriptor.to_bytes();
     let base = ring.as_mut_ptr();
     for (index, byte) in bytes.iter().enumerate() {
@@ -1338,7 +1338,7 @@ pub fn store_rx_descriptor_in(
 }
 /// device-written status byte is never served from a stale register.
 pub fn load_tx_descriptor(ring: &[u8], slot: usize) -> Result<TxDescriptor, NicBringupError> {
-    let (offset, _) = descriptor_range(ring, slot)?;
+    let offset = descriptor_range(ring, slot)?;
     let mut bytes = [0u8; E1000_DESCRIPTOR_LEN];
     let base = ring.as_ptr();
     for (index, byte) in bytes.iter_mut().enumerate() {
@@ -1351,7 +1351,7 @@ pub fn load_tx_descriptor(ring: &[u8], slot: usize) -> Result<TxDescriptor, NicB
 
 /// Load an RX descriptor from the DMA ring at `slot` with volatile loads.
 pub fn load_rx_descriptor(ring: &[u8], slot: usize) -> Result<RxDescriptor, NicBringupError> {
-    let (offset, _) = descriptor_range(ring, slot)?;
+    let offset = descriptor_range(ring, slot)?;
     let mut bytes = [0u8; E1000_DESCRIPTOR_LEN];
     let base = ring.as_ptr();
     for (index, byte) in bytes.iter_mut().enumerate() {
