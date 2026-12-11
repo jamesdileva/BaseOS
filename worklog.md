@@ -10860,3 +10860,44 @@ Format per entry (per `implementation-guide.md` §31):
   the required live `NIC` gate stays off until one real TX + one RX pass on
   QEMU, with identity-mapped ring/frame runs and `MmioWrite` bound to the BAR0
   `MmioWindowReader` window.
+
+## S16 slice5d: frozen-clock link bound + ring-spec backing binding (REVIEW #1317 F5/F9, board #126, 2026-12-10)
+
+- **Decision:** close REVIEW #1317 F9 and F5 on the host before live wiring.
+  F9 -- `wait_link_up` keeps the nanosecond budget but adds a
+  belt-and-suspenders consecutive-poll bound (`NIC_LINK_FROZEN_POLLS`,
+  1,000,000): if the caller's clock reports the same value that many times, the
+  wait fails closed with `LinkDown`. A frozen/misconfigured clock can no longer
+  spin the single-threaded boot path forever. Minor -- the `bring_up_nic` doc now
+  matches the code (reset on any failure, best effort, original error returned).
+  F5 -- add `NicRingSpec::from_buffer` (mint the programmed base/len from the
+  actual backing slice, identity-mapped physical) and `check_backing` plus the
+  checked `store_{tx,rx}_descriptor_in` helpers that refuse a backing slice whose
+  address/length differs from the spec (`RingBackingMismatch`).
+- **Why:** REVIEW #1317 F9: the F8 wall-clock bound only terminates if `clock()`
+  advances; with a constant clock and STATUS readable-but-LU-clear the loop is
+  unbounded exactly on the single-threaded boot path the old count bound
+  protected. F5: `NicRingSpec` carried only base+len with nothing tying it to the
+  memory passed to `store_*_descriptor`, so a caller could program `TDBAL`/`RDBAL`
+  to an unmapped or shorter buffer and have the device DMA silently into foreign
+  memory.
+- **Alternatives:** document+enforce strictly-advancing clock only (rejected:
+  enforcement needs a bounded detector anyway); make the iteration cap the sole
+  bound again (rejected: not a time bound, F8); make the raw `base`/`len`
+  constructor private (rejected for this slice: host geometry tests use synthetic
+  addresses unrelated to real buffers -- the checked binding lands with the live
+  wiring that owns those buffers).
+- **Expected result:** a frozen clock with a down link -> `LinkDown` after a
+  bounded number of polls; a matching backing slice stores; a short or foreign
+  slice -> `RingBackingMismatch` with no store; docs match reset-on-any-failure
+  behavior.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel`
+  = 594 passed / 0 failed / 1 ignored (was 592, +2); `net::` = 59 (was 57, +2);
+  `cargo fmt --check` exit 0; `cargo clippy -p baseos-kernel --all-targets -- -D
+  warnings` clean. Host-only; no boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126. F6 from REVIEW
+  #1317 still arrived truncated and remains open; asked for a full resend. Still
+  host-only: the required live `NIC` gate stays off until one real TX + one RX
+  pass on QEMU, with identity-mapped ring/frame runs and `MmioWrite` bound to the
+  BAR0 `MmioWindowReader` window; the live path must use `from_buffer` /
+  `store_*_descriptor_in` so the F5 binding is enforced rather than opt-in.
