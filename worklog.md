@@ -10925,3 +10925,36 @@ Format per entry (per `implementation-guide.md` §31):
   open on the live TX/RX path (identity-mapped ring/frame runs, `MmioWrite` bound
   to the BAR0 `MmioWindowReader`, one TX + one RX on QEMU, live path via
   `from_buffer` / `store_*_descriptor_in`).
+
+## S16 slice5e: lock ring construction + bare descriptor stores to the crate (REVIEW #1321 residual, board #126, 2026-12-10)
+
+- **Decision:** make `NicRingSpec::new` and the raw `store_tx_descriptor` /
+  `store_rx_descriptor` (and their tests-only callers stay in-crate) `pub(crate)`
+  so code outside `net.rs` cannot mint a ring spec from a hand-supplied `(base,
+  len)` pair or publish a descriptor without binding it to that spec. The public
+  surface is now `NicRingSpec::from_buffer`, `check_backing`, and
+  `store_{tx,rx}_descriptor_in`; the checked forms delegate to the bare ones.
+- **Why:** REVIEW #1321 (F6 verified) flagged the residual that
+  `from_buffer`/`check_backing`/`store_*_descriptor_in` were advisory: the bare
+  `store_*` and the raw `(base, len)` constructor were `pub`, so the future #126
+  live wiring could silently bypass the F5 backing check. `pub(crate)` turns the
+  bypass into a compile error for any out-of-crate (boot-uefi) live caller, the
+  cheapest disconfirming evidence that the live path routes through
+  `from_buffer` + `store_*_descriptor_in`.
+- **Alternatives:** keep `pub` and add a runtime source-lock test (rejected: a
+  test can only catch a textual pattern, whereas the visibility gate is enforced
+  by the compiler on the very crate that will hold the live path); make the whole
+  `NicRingSpec` constructor private (rejected: `from_buffer`/`new` are needed
+  in-crate for the geometry and backing tests).
+- **Expected result:** `cargo test -p baseos-kernel net::` unchanged; the checked
+  path stays the only externally reachable store/construct surface; no behavior
+  change.
+- **Measured result (2026-12-10, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 59 passed / 0 failed; `cargo fmt --all -- --check` exit 0. No external
+  crate references the now-`pub(crate)` items (repo-wide scan: 0 hits outside
+  `net.rs`).
+- **Final decision:** merged. #126 stays active for the live slice: identity-mapped
+  ring/frame runs (`FrameAllocator`/`IdentityWindow`), `MmioWrite` bound to the
+  BAR0 `MmioWindowReader`, and one TX + one RX on QEMU; the required live `NIC`
+  gate stays off until that passes. The live path must call `from_buffer` and
+  `store_*_descriptor_in` (now compiler-enforced across crates).

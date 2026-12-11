@@ -1139,7 +1139,12 @@ pub struct NicRingSpec {
 
 impl NicRingSpec {
     /// Validate and wrap a ring base/length pair.
-    pub fn new(base: u64, len: u64) -> Result<Self, NicBringupError> {
+    ///
+    /// Crate-internal on purpose (REVIEW #1321 residual): code outside this
+    /// module must mint a spec from real backing memory with
+    /// [`Self::from_buffer`], so a live caller cannot hand-supply a `(base, len)`
+    /// pair that describes memory it does not own.
+    pub(crate) fn new(base: u64, len: u64) -> Result<Self, NicBringupError> {
         if base == 0 || !base.is_multiple_of(E1000_RING_ALIGN) {
             return Err(NicBringupError::BadRingBase);
         }
@@ -1271,11 +1276,15 @@ fn descriptor_range(ring: &[u8], slot: usize) -> Result<usize, NicBringupError> 
 /// only after this returns; a plain `to_bytes` copy would let the compiler
 /// reorder or dead-store-eliminate the descriptor, publishing a torn entry.
 ///
+/// Crate-internal on purpose (REVIEW #1321 residual): the live path must call
+/// [`store_tx_descriptor_in`], which proves the ring is the exact buffer the
+/// programmed `TDBAL`/`TDLEN` describe before storing.
+///
 /// The fence is a *compiler* fence only. That is sound here because the target
 /// is x86-64 (TSO: stores reach memory in program order) and the descriptor
 /// memory is coherent DMA. On write-combining memory or a weak memory model an
 /// `sfence`/cache-maintenance would also be required (REVIEW #1313 F3).
-pub fn store_tx_descriptor(
+pub(crate) fn store_tx_descriptor(
     ring: &mut [u8],
     slot: usize,
     descriptor: TxDescriptor,
@@ -1294,7 +1303,11 @@ pub fn store_tx_descriptor(
 
 /// Serialize an RX descriptor into the DMA ring at `slot` with volatile stores
 /// and a trailing seq-cst compiler fence, exactly like [`store_tx_descriptor`].
-pub fn store_rx_descriptor(
+///
+/// Crate-internal on purpose (REVIEW #1321 residual): the live path must call
+/// [`store_rx_descriptor_in`] so the ring is proven to be the programmed
+/// `RDBAL`/`RDLEN` buffer before the store.
+pub(crate) fn store_rx_descriptor(
     ring: &mut [u8],
     slot: usize,
     descriptor: RxDescriptor,
