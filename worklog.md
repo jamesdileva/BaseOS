@@ -10901,3 +10901,27 @@ Format per entry (per `implementation-guide.md` §31):
   pass on QEMU, with identity-mapped ring/frame runs and `MmioWrite` bound to the
   BAR0 `MmioWindowReader` window; the live path must use `from_buffer` /
   `store_*_descriptor_in` so the F5 binding is enforced rather than opt-in.
+
+## S16 slice5d hygiene: descriptor_range dead-u8 removal (REVIEW #1319 F6, board #126, 2026-12-10)
+
+- **Decision:** change `descriptor_range` from `Result<(usize, u8), NicBringupError>`
+  to `Result<usize, NicBringupError>` and drop the always-zero second element;
+  update its four call sites (`store_tx_descriptor`, `store_rx_descriptor`,
+  `load_tx_descriptor`, `load_rx_descriptor`) to `let offset = descriptor_range(...)?;`.
+- **Why:** REVIEW #1319 F6: the returned `u8` was literally `Ok((offset, 0))` and
+  discarded at every call site (`let (offset, _) = ...`). The tuple signature
+  falsely implied a per-slot byte count was computed, which is a trap for the
+  #126 live wiring and would silently swallow a future second descriptor size.
+- **Alternatives:** leave it and document the unused element (rejected: no
+  reader benefit, keeps the false signal); keep the tuple but return the real
+  length (rejected: no caller needs it and it is always `E1000_DESCRIPTOR_LEN`).
+- **Expected result:** identical behavior; offset-pinning store/load tests still
+  pass; no new test needed (pure type hygiene).
+- **Measured result (2026-12-10, Win11, host):** `cargo test` = 594 passed / 0
+  failed / 1 ignored; `net::` = 59; `cargo fmt --all -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets` clean. Host-only; no boot/QEMU
+  change.
+- **Final decision:** merged. F6 from REVIEW #1319 is now answered; #126 remains
+  open on the live TX/RX path (identity-mapped ring/frame runs, `MmioWrite` bound
+  to the BAR0 `MmioWindowReader`, one TX + one RX on QEMU, live path via
+  `from_buffer` / `store_*_descriptor_in`).
