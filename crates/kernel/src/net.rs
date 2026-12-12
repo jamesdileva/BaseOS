@@ -1116,6 +1116,14 @@ pub const E1000_TCTL_VALUE: u32 = E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_CT
 /// `RCTL` value the driver programs: enable plus broadcast accept.
 pub const E1000_RCTL_VALUE: u32 = E1000_RCTL_EN | E1000_RCTL_BAM;
 
+/// `RCTL.LBM` MAC-loopback bit (bits 7:6 = `01`).
+///
+/// The live one-shot proof sets this so a transmitted frame is fed straight
+/// back into the receive path by the emulated MAC; without it the RX
+/// descriptor can only complete if external traffic arrives, which a
+/// `-netdev user` boot does not generate.
+pub const E1000_RCTL_LBM_MAC: u32 = 1 << 6;
+
 /// Required alignment of a descriptor-ring base (`TDBAL`/`RDBAL`).
 pub const E1000_RING_ALIGN: u64 = 16;
 
@@ -1296,6 +1304,10 @@ pub enum NicBringupError {
     LinkDown,
     /// `CTRL.RST` did not self-clear within the reset poll bound.
     ResetTimeout,
+    /// The TX descriptor never reported `DD` within the poll bound.
+    TxTimeout,
+    /// The RX descriptor never reported `DD` within the poll bound.
+    RxTimeout,
 }
 
 impl NicBringupError {
@@ -1313,6 +1325,8 @@ impl NicBringupError {
             Self::ReadRefused => "read-refused",
             Self::LinkDown => "link-down",
             Self::ResetTimeout => "reset-timeout",
+            Self::TxTimeout => "tx-timeout",
+            Self::RxTimeout => "rx-timeout",
         }
     }
 }
@@ -1474,11 +1488,31 @@ pub fn program_rx_ring<M: MmioWrite>(
     mmio: &mut M,
     spec: NicRingSpec,
 ) -> Result<(), NicBringupError> {
+    program_rx_ring_with_tail(mmio, spec, spec.descriptors() - 1)
+}
+
+/// Program the RX descriptor ring and arm exactly `tail` descriptors
+/// (`RDT = tail`, `RDH = 0`), so descriptors outside `0..tail` are never handed
+/// to the device.
+///
+/// The one-shot live proof fills a single descriptor and therefore must not use
+/// [`program_rx_ring`]'s "arm every slot" tail: the remaining zeroed descriptors
+/// would point the device at physical address 0. `tail` must be non-zero (at
+/// least one buffer armed) and strictly below the ring's descriptor count.
+pub fn program_rx_ring_with_tail<M: MmioWrite>(
+    mmio: &mut M,
+    spec: NicRingSpec,
+    tail: u32,
+) -> Result<(), NicBringupError> {
+    let descriptors = spec.descriptors();
+    if tail == 0 || tail >= descriptors {
+        return Err(NicBringupError::BadSlot);
+    }
     write_reg(mmio, E1000_REG_RDBAL, spec.base_low())?;
     write_reg(mmio, E1000_REG_RDBAH, spec.base_high())?;
     write_reg(mmio, E1000_REG_RDLEN, spec.len() as u32)?;
     write_reg(mmio, E1000_REG_RDH, 0)?;
-    write_reg(mmio, E1000_REG_RDT, spec.descriptors() - 1)
+    write_reg(mmio, E1000_REG_RDT, tail)
 }
 
 /// Enable the transmitter with padding and the default collision parameters.
@@ -1490,6 +1524,14 @@ pub fn enable_transmitter<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupEr
 /// receiver without `RCTL.BAM` silently drops broadcasts).
 pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
     write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
+}
+
+/// Enable the receiver in MAC-loopback mode (`RCTL.EN | BAM | LBM`).
+///
+/// Used only by [`run_loopback_probe`]: a transmitted frame is looped back by
+/// the MAC so the armed RX descriptor completes without external traffic.
+pub fn enable_receiver_loopback<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE | E1000_RCTL_LBM_MAC)
 }
 
 /// Wall-clock budget for `STATUS.LU` to report link up after `CTRL.SLU`.
@@ -1687,6 +1729,139 @@ where
     program_tx_ring(mmio, tx)?;
     enable_receiver(mmio)?;
     enable_transmitter(mmio)
+}
+
+/// Result of one live loopback TX/RX pair (both descriptors reached `DD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicLoopbackOutcome {
+    /// TX descriptor reported `DD` (device consumed the frame).
+    pub tx_done: bool,
+    /// RX descriptor reported `DD` (device filled the armed buffer).
+    pub rx_done: bool,
+    /// Device-written RX frame length.
+    pub rx_len: u16,
+    /// Device-written RX error bits.
+    pub rx_errors: u8,
+}
+
+/// Fault the TX or RX descriptor never completed, resetting the device so the
+/// half-enabled rings cannot be reused.
+fn loopback_poll_result<T, M: Mmio + MmioWrite>(
+    mmio: &mut M,
+    polled: Result<T, NicBringupError>,
+) -> Result<T, NicBringupError> {
+    match polled {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _ = reset_device(mmio);
+            Err(err)
+        }
+    }
+}
+
+fn poll_tx_done(ring: &[u8], limit: u32) -> Result<bool, NicBringupError> {
+    for _ in 0..limit {
+        if load_tx_descriptor(ring, 0)?.status & TX_DESC_STATUS_DD != 0 {
+            return Ok(true);
+        }
+        core::hint::spin_loop();
+    }
+    Err(NicBringupError::TxTimeout)
+}
+
+fn poll_rx_done(ring: &[u8], limit: u32) -> Result<RxDescriptor, NicBringupError> {
+    for _ in 0..limit {
+        let descriptor = load_rx_descriptor(ring, 0)?;
+        if descriptor.status & RX_DESC_STATUS_DD != 0 {
+            return Ok(descriptor);
+        }
+        core::hint::spin_loop();
+    }
+    Err(NicBringupError::RxTimeout)
+}
+
+/// Wire one TX and one RX descriptor into caller-owned rings, bring the device
+/// up in MAC loopback, ring the TX tail, and poll both descriptors to `DD`.
+///
+/// This is the live slice's checked path. Descriptors are stored through
+/// [`store_tx_descriptor_in`]/[`store_rx_descriptor_in`], so each ring slice
+/// must be the exact backing `spec` describes. The RX ring arms exactly the one
+/// filled descriptor ([`program_rx_ring_with_tail`]), never the zeroed rest of
+/// the ring. Both completion polls are bounded; a timeout (or any bring-up
+/// failure) resets the device before returning, mirroring [`bring_up_nic`].
+///
+/// The link is not raised here because MAC loopback completes internally; the
+/// caller still owns the frames and must free them after inspecting the RX
+/// buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn run_loopback_probe<M, C>(
+    mmio: &mut M,
+    tx: NicRingSpec,
+    tx_ring: &mut [u8],
+    tx_frame: u64,
+    tx_len: u16,
+    rx: NicRingSpec,
+    rx_ring: &mut [u8],
+    rx_buffer: u64,
+    rx_len: u16,
+    clock: &mut C,
+    poll_limit: u32,
+) -> Result<NicLoopbackOutcome, NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+{
+    if poll_limit == 0 {
+        return Err(NicBringupError::BadSlot);
+    }
+    let tx_descriptor = TxDescriptor {
+        buffer_addr: tx_frame,
+        length: tx_len,
+        cso: 0,
+        cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+        status: 0,
+        css: 0,
+        special: 0,
+    };
+    store_tx_descriptor_in(tx, tx_ring, 0, tx_descriptor)?;
+    let rx_descriptor = RxDescriptor {
+        buffer_addr: rx_buffer,
+        length: rx_len,
+        checksum: 0,
+        status: 0,
+        errors: 0,
+        special: 0,
+    };
+    store_rx_descriptor_in(rx, rx_ring, 0, rx_descriptor)?;
+
+    let bring_up = (|| {
+        mask_nic_interrupts(mmio)?;
+        set_tipg(mmio)?;
+        set_link_up(mmio)?;
+        wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
+        program_rx_ring_with_tail(mmio, rx, 1)?;
+        program_tx_ring(mmio, tx)?;
+        enable_receiver_loopback(mmio)?;
+        enable_transmitter(mmio)
+    })();
+    if let Err(err) = bring_up {
+        let _ = reset_device(mmio);
+        return Err(err);
+    }
+    // Descriptor 0 was posted above, so the tail advances by exactly one.
+    if !mmio.write_u32(E1000_REG_TDT, 1) {
+        let _ = reset_device(mmio);
+        return Err(NicBringupError::WriteRefused);
+    }
+
+    let tx_done = loopback_poll_result(mmio, poll_tx_done(tx_ring, poll_limit))?;
+    let completed = loopback_poll_result(mmio, poll_rx_done(rx_ring, poll_limit))?;
+    Ok(NicLoopbackOutcome {
+        tx_done,
+        rx_done: completed.status & RX_DESC_STATUS_DD != 0,
+        rx_len: completed.length,
+        rx_errors: completed.errors,
+    })
 }
 
 #[cfg(test)]
@@ -2673,6 +2848,81 @@ mod tests {
             bring_up_rings(&mut mmio, tx, rx),
             Err(NicBringupError::WriteRefused)
         );
+    }
+
+    #[test]
+    fn program_rx_ring_with_tail_arms_only_the_filled_descriptors() {
+        let rx = NicRingSpec::new(0x3000, 128).unwrap();
+        let mut mmio = Recorder::default();
+        program_rx_ring_with_tail(&mut mmio, rx, 1).unwrap();
+        assert_eq!(
+            mmio.writes,
+            std::vec![
+                (E1000_REG_RDBAL, 0x3000),
+                (E1000_REG_RDBAH, 0),
+                (E1000_REG_RDLEN, 128),
+                (E1000_REG_RDH, 0),
+                (E1000_REG_RDT, 1),
+            ]
+        );
+        assert_eq!(
+            program_rx_ring_with_tail(&mut Recorder::default(), rx, 0),
+            Err(NicBringupError::BadSlot)
+        );
+        assert_eq!(
+            program_rx_ring_with_tail(&mut Recorder::default(), rx, 8),
+            Err(NicBringupError::BadSlot)
+        );
+    }
+
+    #[test]
+    fn receiver_loopback_sets_lbm_and_keeps_enable_bam() {
+        let mut mmio = Recorder::default();
+        enable_receiver_loopback(&mut mmio).unwrap();
+        assert_eq!(
+            mmio.writes,
+            std::vec![(
+                E1000_REG_RCTL,
+                E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_LBM_MAC
+            )]
+        );
+    }
+
+    #[test]
+    fn loopback_polls_fail_closed_when_the_device_never_completes() {
+        let tx_ring = [0u8; E1000_DESCRIPTOR_LEN];
+        let rx_ring = [0u8; E1000_DESCRIPTOR_LEN];
+        assert_eq!(poll_tx_done(&tx_ring, 4), Err(NicBringupError::TxTimeout));
+        assert_eq!(poll_rx_done(&rx_ring, 4), Err(NicBringupError::RxTimeout));
+    }
+
+    #[test]
+    fn loopback_polls_accept_a_completed_descriptor() {
+        let mut tx_ring = [0u8; E1000_DESCRIPTOR_LEN];
+        let mut rx_ring = [0u8; E1000_DESCRIPTOR_LEN];
+        store_tx_descriptor(
+            &mut tx_ring,
+            0,
+            TxDescriptor {
+                status: TX_DESC_STATUS_DD,
+                ..TxDescriptor::ZERO
+            },
+        )
+        .unwrap();
+        store_rx_descriptor(
+            &mut rx_ring,
+            0,
+            RxDescriptor {
+                length: 64,
+                status: RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP,
+                ..RxDescriptor::ZERO
+            },
+        )
+        .unwrap();
+        assert_eq!(poll_tx_done(&tx_ring, 4), Ok(true));
+        let rx = poll_rx_done(&rx_ring, 4).unwrap();
+        assert_eq!(rx.length, 64);
+        assert_ne!(rx.status & RX_DESC_STATUS_DD, 0);
     }
 
     /// Read/write register-file shim implementing both `Mmio` and `MmioWrite`,

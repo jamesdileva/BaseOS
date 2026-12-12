@@ -11081,3 +11081,34 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** merged as incremental progress on #126; gate still OFF.
   REVIEW #1327 F1 (live `from_frame` from a real `from_kernel_root` window)
   remains open for the live slice.
+
+## S16 slice5j: kernel-side one-shot loopback ring driver (board #126, 2026-12-11)
+
+- **Decision:** add the checked host-verifiable half of the live TX/RX wiring:
+  `program_rx_ring_with_tail` (arm only the filled descriptors instead of the
+  zeroed rest of the ring), `enable_receiver_loopback` (`RCTL.LBM` MAC
+  loopback), and `run_loopback_probe`, which stores one TX + one RX descriptor
+  through the checked `*_in` stores, brings the device up, rings `TDT`, and
+  polls both descriptors to `DD` with a bounded budget.
+- **Why:** `program_rx_ring` arms `RDT = descriptors - 1`; a live one-shot
+  probe that fills a single RX descriptor would otherwise hand the device
+  zeroed descriptors pointing at physical 0. MAC loopback lets a single
+  transmitted frame complete the RX descriptor without external traffic (the
+  `-netdev user` boot generates none). New `TxTimeout`/`RxTimeout` errors make
+  a non-completing device reset and fail closed instead of spinning.
+- **Alternatives:** arm all RX slots with per-slot data frames (rejected:
+  extra allocation for no added proof); wait for host traffic (rejected:
+  non-deterministic in the harness); wire it inline in the guest with no
+  host-testable kernel API (rejected: not reviewable/testable).
+- **Expected result:** new host tests pin `RDT = 1` for a single armed slot,
+  reject `tail = 0`/`tail >= descriptors`, pin the loopback `RCTL` value, and
+  pin `TxTimeout`/`RxTimeout` on a never-completing ring.
+- **Measured result (2026-12-11, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 65 passed / 0 failed; `cargo fmt -p baseos-kernel -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. No
+  boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126; the guest caller
+  (`live_nic_ring`, allocating TX/RX rings + data frames, minting
+  `from_kernel_root` windows and `NicRingSpec::from_frame` specs, releasing the
+  frames) lands next; gate still OFF and REVIEW #1327 F1 remains open until the
+  live QEMU run passes.
