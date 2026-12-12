@@ -1840,6 +1840,17 @@ fn poll_rx_done(ring: &[u8], limit: u32) -> Result<RxDescriptor, NicBringupError
 /// `RCTL.BAM` admits a broadcast frame instead (REVIEW #1333 F2).
 pub const LOOPBACK_FRAME_DST: MacAddress = MacAddress::BROADCAST;
 
+/// Virtual-milliseconds the live caller must let pass after `enable_receiver`
+/// (the `RCTL` write) before the TX tail may be rung.
+///
+/// QEMU's e1000 arms `flush_queue_timer` for 1000 ms on **every** `RCTL` write
+/// and `e1000_can_receive`/`e1000_receive_iov` both refuse while that timer is
+/// pending, so a looped-back frame sent right after the receiver is enabled is
+/// silently dropped and `DD` never sets (REVIEW #1335 F4). A 1200 ms budget
+/// leaves margin; the live caller waits on the PIT, the same
+/// `QEMU_CLOCK_VIRTUAL` domain the flush timer uses.
+pub const NIC_RX_FLUSH_SETTLE_MS: u32 = 1_200;
+
 /// Wire one TX and one RX descriptor into caller-owned rings, bring the device
 /// up in PHY loopback, ring the TX tail, and poll both descriptors to `DD`.
 ///
@@ -1858,8 +1869,14 @@ pub const LOOPBACK_FRAME_DST: MacAddress = MacAddress::BROADCAST;
 ///
 /// The caller still owns the frames and must free them after inspecting the RX
 /// buffer.
+///
+/// `settle` is invoked once, after `enable_receiver` and before the PHY
+/// loopback/TX, and MUST block for at least [`NIC_RX_FLUSH_SETTLE_MS`] of
+/// `QEMU_CLOCK_VIRTUAL` time. QEMU's e1000 drops every received frame while its
+/// `RCTL`-triggered `flush_queue_timer` is pending, so ringing the tail too soon
+/// discards the loopback frame (REVIEW #1335 F4).
 #[allow(clippy::too_many_arguments)]
-pub fn run_loopback_probe<M, C>(
+pub fn run_loopback_probe<M, C, S>(
     mmio: &mut M,
     tx: NicRingSpec,
     tx_ring: &mut [u8],
@@ -1870,11 +1887,13 @@ pub fn run_loopback_probe<M, C>(
     rx_buffer: u64,
     rx_len: u16,
     clock: &mut C,
+    settle: &mut S,
     poll_limit: u32,
 ) -> Result<NicLoopbackOutcome, NicBringupError>
 where
     M: Mmio + MmioWrite,
     C: FnMut() -> u64,
+    S: FnMut(),
 {
     if poll_limit == 0 {
         return Err(NicBringupError::BadSlot);
@@ -1907,6 +1926,10 @@ where
         program_rx_ring_with_tail(mmio, rx, 1)?;
         program_tx_ring(mmio, tx)?;
         enable_receiver(mmio)?;
+        // The RCTL write above just armed QEMU's 1000 ms flush timer. Do not
+        // ring the tail until it has expired or the loopback frame is dropped
+        // (REVIEW #1335 F4).
+        settle();
         enable_phy_loopback(mmio)?;
         enable_transmitter(mmio)
     })();
@@ -3333,6 +3356,41 @@ mod tests {
                 .map(|v| v & E1000_CTRL_RST),
             Some(0),
             "the modeled reset bit self-clears on store"
+        );
+    }
+
+    /// REVIEW #1335 F4: the probe must let the `RCTL`-armed flush timer expire
+    /// before it rings the TX tail. The live path cannot run on the host, so pin
+    /// the order source-side: receiver enable -> settle -> PHY loopback ->
+    /// transmitter -> `TDT`. Needles via `concat!` so this test's own source
+    /// cannot self-match through `include_str!`.
+    #[test]
+    fn loopback_probe_settles_rx_flush_before_ringing_tail() {
+        const SRC: &str = include_str!("net.rs");
+        let func = SRC
+            .find(concat!("pub fn run_", "loopback_probe<"))
+            .expect("run_loopback_probe must exist");
+        // Scope to the live build-up (up to the TDT doorbell) so the test
+        // module's own needles cannot satisfy the ordering.
+        let doorbell = SRC[func..]
+            .find(concat!("E1000_REG_", "TDT, 1)"))
+            .expect("the probe must ring the TX tail");
+        let body = &SRC[func..func + doorbell];
+        let recv = body
+            .find(concat!("enable_", "receiver(mmio)?;"))
+            .expect("the probe must enable the receiver");
+        let settle = body
+            .find(concat!("settle", "();"))
+            .expect("the probe must settle the RCTL flush timer");
+        let phy = body
+            .find(concat!("enable_phy_", "loopback(mmio)?;"))
+            .expect("the probe must enable PHY loopback");
+        let tx = body
+            .find(concat!("enable_", "transmitter(mmio)"))
+            .expect("the probe must enable the transmitter");
+        assert!(
+            recv < settle && settle < phy && phy < tx,
+            "receiver enable -> settle -> PHY loopback -> transmitter must run in order"
         );
     }
 }

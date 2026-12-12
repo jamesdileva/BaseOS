@@ -242,6 +242,88 @@ pub(crate) unsafe fn program_pit() {
     }
 }
 
+/// PIT channel-2 data port (the channel the speaker wait borrows).
+pub const PIT_CH2: u16 = 0x42;
+
+/// PIT command byte for channel 2, lobyte/hibyte access, mode 0 (one-shot
+/// interrupt-on-terminal-count; OUT is low until the count expires).
+pub const PIT_MODE_CH2_MODE0: u8 = 0xB0;
+
+/// PIT read-back command selecting **only** channel 2's status byte.
+///
+/// `11` read-back, bit5=1 "do not latch count", bit4=0 "latch status",
+/// channel-select bit3 = channel 2, bit0 reserved 0. The latched status's bit 7
+/// is the channel's OUT level, so no port-0x61 speaker bit is needed.
+pub const PIT_READBACK_CH2_STATUS: u8 = 0xE8;
+
+/// PIT count for a `ms`-long channel-2 chunk, clamped to the 16-bit counter.
+///
+/// Pure so the chunk math is host-testable; a `0` request still yields one tick.
+#[must_use]
+pub const fn pit_chunk_ticks(ms: u32) -> u16 {
+    let ticks = (PIT_BASE_HZ as u64).saturating_mul(ms as u64) / 1000;
+    if ticks == 0 {
+        1
+    } else if ticks > 0xFFFF {
+        0xFFFF
+    } else {
+        ticks as u16
+    }
+}
+
+/// Guest-only port read for the speaker-wait path (the module's only `in`).
+#[cfg(not(test))]
+#[inline(always)]
+unsafe fn inb(port: u16) -> u8 {
+    let value: u8;
+    core::arch::asm!(
+        "in al, dx",
+        in("dx") port,
+        out("al") value,
+        options(nomem, nostack, preserves_flags),
+    );
+    value
+}
+
+/// Busy-wait at least `ms` milliseconds on PIT channel 2.
+///
+/// Uses the 8254's own clock (1.193182 MHz) programmed in mode 0, so the wait is
+/// measured in `QEMU_CLOCK_VIRTUAL` time — the same clock QEMU's e1000
+/// `flush_queue_timer` uses. That is deliberate: a TSC-derived budget is only a
+/// proxy for virtual time, while a PIT chunk boundary is exact in the timer's
+/// own domain. The channel-2 status is read back (not port 0x61), and OUT
+/// starts low when the count loads, so each chunk waits a full count period.
+///
+/// `ms` is split into <=50 ms chunks because the 16-bit counter can only span
+/// ~54.9 ms at [`PIT_BASE_HZ`].
+///
+/// # Safety
+/// Post-EBS guest only, `cli` in effect; single-threaded boot borrows channel 2
+/// (nothing in this tree drives the speaker). Host tests must not call this.
+#[cfg(not(test))]
+pub fn wait_pit_ms(ms: u32) {
+    let mut remaining = ms;
+    while remaining > 0 {
+        let chunk = if remaining >= 50 { 50 } else { remaining };
+        let ticks = pit_chunk_ticks(chunk);
+        // SAFETY: post-EBS boot thread owns the PIT (see the doc contract).
+        unsafe {
+            outb(PIT_CMD, PIT_MODE_CH2_MODE0);
+            outb(PIT_CH2, ticks as u8);
+            outb(PIT_CH2, (ticks >> 8) as u8);
+            // Mode 0 drives OUT low on load and high at terminal count.
+            loop {
+                outb(PIT_CMD, PIT_READBACK_CH2_STATUS);
+                if inb(PIT_CH2) & 0x80 != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        remaining -= chunk;
+    }
+}
+
 /// Pure cumulative-tick observation (S07 slice28 IRQ-move precondition).
 ///
 /// `pending + drained_total` (saturating): the `sti` spin-wait must observe
@@ -863,6 +945,16 @@ mod tests {
         assert_eq!(pit_divisor(20), 59659);
         assert_eq!(pit_divisor(1193182), 1);
         assert_eq!(pit_divisor(2_000_000), 0); // quotient 0 also fails closed
+    }
+
+    #[test]
+    fn speaker_wait_chunk_is_clamped_and_50ms_is_59659_ticks() {
+        // 50 ms at 1.193182 MHz is the scheduler's 20 Hz divisor; a chunk must
+        // fit the 16-bit counter, so an over-long request clamps, not truncates.
+        assert_eq!(pit_chunk_ticks(50), 59659);
+        assert_eq!(pit_chunk_ticks(0), 1);
+        assert_eq!(pit_chunk_ticks(1), 1193);
+        assert_eq!(pit_chunk_ticks(u32::MAX), 0xFFFF);
     }
 
     #[test]

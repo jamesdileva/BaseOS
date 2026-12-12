@@ -11122,7 +11122,7 @@ Format per entry (per `implementation-guide.md` §31):
   probe now enables the receiver normally (`RCTL.EN | BAM`) and enters PHY
   loopback; `E1000_RCTL_LBM_MAC` / `enable_receiver_loopback` are removed as
   misleading no-ops on this device.
-- **Why:** REVIEW #1333 F1 � QEMU's legacy `e1000` (82540EM, did `0x100e`, the
+- **Why:** REVIEW #1333 F1 � QEMU's legacy `e1000` (82540EM, did `0x100e`, the
   pinned identity) loops a frame back only when `MII_BMCR_LOOPBACK` is set;
   `RCTL.LBM` is merely stored, so the live probe would have completed TX and
   then `RxTimeout`ed. F2 also requires broadcast addressing because `RAL0`/
@@ -11144,3 +11144,37 @@ Format per entry (per `implementation-guide.md` §31):
   Next: the guest `live_nic_ring` caller using broadcast frames, then one QEMU
   run must show RX `ok=1` (or disconfirm this fix). REVIEW #1327 F1 stays open
   until that live run.
+
+## S16 slice5l: settle the e1000 flush timer before the TX doorbell (board #126, 2026-12-11)
+
+- **Decision:** `run_loopback_probe` takes a `settle` callback and calls it once
+  after `enable_receiver` (the `RCTL` write) and before `enable_phy_loopback` /
+  `enable_transmitter` / the `TDT` doorbell. Add `NIC_RX_FLUSH_SETTLE_MS = 1200`
+  and a guest-only `timer::wait_pit_ms`, which busy-waits on PIT channel 2 in
+  mode 0 and reads the channel's OUT bit via the 8254 read-back status command.
+- **Why:** REVIEW #1335 F4 - `set_rx_control` arms QEMU's `flush_queue_timer`
+  for +1000 ms on every `RCTL` write, and both `e1000_can_receive` and
+  `e1000_receive_iov` refuse while it is pending, so `qemu_receive_packet`
+  silently drops the just-sent loopback frame and `DD` never sets. PHY loopback
+  alone was therefore not sufficient; the probe would still `RxTimeout`. The PIT
+  is deliberate: it is measured in `QEMU_CLOCK_VIRTUAL`, the same clock the
+  flush timer uses, so the settle is exact in the timer's own domain rather
+  than a TSC proxy.
+- **Alternatives:** busy-wait on TSC (rejected: QEMU TSC frequency is not the
+  virtual-time rate, so a fixed cycle budget is not a proof); write `RCTL`
+  earlier and hope other work spans 1 s (rejected: non-deterministic coupling);
+  reset the device to clear the timer (rejected: reset also clears `RCTL`/ring
+  registers); poll port 0x61 OUT (rejected: read-back status avoids the chipset
+  speaker bit).
+- **Expected result:** the live caller hosts a `settle` that waits
+  `NIC_RX_FLUSH_SETTLE_MS`; source-lock test pins
+  receiver-enable -> settle -> PHY-loopback -> transmitter -> `TDT`; pure test
+  pins the 50 ms PIT chunk = 59659 ticks and clamping.
+- **Measured result (2026-12-11, Win11, host):** `cargo test -p baseos-kernel
+  --lib` = 605 passed / 0 failed / 1 ignored; `cargo fmt --all -- --check`
+  exit 0; `cargo clippy -p baseos-kernel --all-targets` clean;
+  `cargo build -p baseos-boot-uefi --target x86_64-unknown-uefi` OK. No QEMU
+  run yet (gate still OFF; the live caller is not wired).
+- **Final decision:** merged as the F4 prerequisite for the live caller. Next:
+  wire `live_nic_ring` with the settle closure, broadcast frame, and RX magic
+  check, then one QEMU run must show `NIC-RING ok=1` / RX `ok=1`.
