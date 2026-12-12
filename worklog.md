@@ -11029,3 +11029,29 @@ Format per entry (per `implementation-guide.md` §31):
   bind `MmioWrite` to the BAR0 `MmioWindowReader`; call
   `program_receive_address(mac)` before `RCTL`; then prove one TX and one RX
   `DD` on QEMU before any required gate is added.
+
+## S16 slice5h: pin from_frame region-window refusal (REVIEW #1327 F2, board #126, 2026-12-11)
+
+- **Decision:** document and host-test the `from_frame` footgun agent-b named in
+  REVIEW #1327 F2: a larger region `IdentityWindow` whose base is below the
+  frame (but which fully contains it) is refused with `RingFrameMismatch`, not
+  accepted via containment. The live path must mint one single-frame window per
+  allocated frame.
+- **Why:** the `window.base() == frame_base` rule is fail-closed but would be a
+  surprising live-wiring failure if only discovered during QEMU bring-up. Pinning
+  it as an explicit negative test makes the semantics intentional and keeps a
+  later refactor from "fixing" it to containment-only and re-opening risk (d).
+- **Alternatives:** relax the rule to containment (rejected: one frame could then
+  borrow a sibling frame's proof); leave it undocumented as a live surprise
+  (rejected: REVIEW #1327 says pin it rather than discover it).
+- **Expected result:** the existing `from_frame` test now additionally maps a
+  two-page region, asserts the region window contains the second frame, and
+  asserts `from_frame(region_window, frame_base, PAGE_SIZE)` is
+  `RingFrameMismatch`.
+- **Measured result (2026-12-11, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 61 passed / 0 failed; `cargo fmt -p baseos-kernel -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. No boot/QEMU
+  change.
+- **Final decision:** merged as incremental progress on #126 with the gate still
+  OFF. REVIEW #1327 F1 (source-lock the live TX/RX path to `from_frame` from a
+  `from_kernel_root` window) remains part of the live slice acceptance.

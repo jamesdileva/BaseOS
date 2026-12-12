@@ -1187,6 +1187,13 @@ impl NicRingSpec {
     /// for a *different* frame (the "programmed one frame's base with another
     /// frame's proof" bug REVIEW #1325 risk (d) names) is refused instead of
     /// silently accepted.
+    ///
+    /// The `window.base() == frame_base` rule intentionally refuses a *larger*
+    /// region window that merely contains `frame_base` (base < frame), even
+    /// though containment alone would be safe. That is fail-closed so one frame
+    /// can never borrow a sibling frame's proof; the live path must therefore
+    /// mint one single-frame window per allocated frame (REVIEW #1327 F2,
+    /// pinned by [`tests::ring_spec_from_frame_requires_the_windows_own_frame`]).
     pub fn from_frame(
         window: IdentityWindow,
         frame_base: u64,
@@ -2471,6 +2478,29 @@ mod tests {
         assert_eq!(
             NicRingSpec::from_frame(window, base, PAGE_SIZE * 2),
             Err(NicBringupError::RingNotIdentityMapped)
+        );
+
+        // REVIEW #1327 F2: a larger region window that *contains* the frame is
+        // still refused because its base is not the frame base. This is the
+        // fail-closed semantics the live path must account for (one window per
+        // frame), pinned here so it is not discovered during QEMU bring-up.
+        let region = [PageFrame([0u8; 4096]), PageFrame([0u8; 4096])];
+        let region_base = region.as_ptr() as u64;
+        let frame_base = region_base + PAGE_SIZE;
+        for page in [region_base, frame_base] {
+            pt.map(page, page, PageFlags::PRESENT.union(PageFlags::WRITABLE))
+                .unwrap();
+        }
+        let region_window =
+            IdentityWindow::from_page_table(&pt, region_base, PAGE_SIZE * 2).unwrap();
+        assert!(
+            region_window.contains_range(frame_base, PAGE_SIZE),
+            "the region window must actually contain the frame to pin the footgun"
+        );
+        assert_eq!(
+            NicRingSpec::from_frame(region_window, frame_base, PAGE_SIZE),
+            Err(NicBringupError::RingFrameMismatch),
+            "a containing region window must still be refused (mint one per frame)"
         );
     }
 
