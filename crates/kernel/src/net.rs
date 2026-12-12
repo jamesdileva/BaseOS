@@ -60,6 +60,13 @@
 //! milliseconds (REVIEW #1315 F8), and a mid-sequence bring-up failure resets
 //! the device (`CTRL.RST` + bounded self-clear) so a retry never runs against
 //! armed rings or a half-enabled device (REVIEW #1315 F4). Still no live MMIO.
+//!
+//! S16 slice 5k fixes the loopback mechanism before the live caller ships: the
+//! one-shot probe now enters *PHY* loopback by writing `BMCR.LOOPBACK` over
+//! `MDIC`, because QEMU's legacy e1000 (82540EM) ignores `RCTL.LBM` (REVIEW
+//! #1333 F1). The `MDIC` transaction is bounded and fails closed. The probe
+//! frame must be broadcast-addressed ([`LOOPBACK_FRAME_DST`]) since `RAL0`/
+//! `RAH0` sit outside the mapped BAR window (REVIEW #1333 F2).
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
@@ -1028,6 +1035,10 @@ pub const E1000_REG_STATUS: u32 = 0x0008;
 /// BAR0-relative offset of the e1000 interrupt-mask-clear register (`IMC`).
 pub const E1000_REG_IMC: u32 = 0x00D8;
 
+/// BAR0-relative offset of the e1000 MDI control register (`MDIC`), used to
+/// read/write the PHY registers.
+pub const E1000_REG_MDIC: u32 = 0x0020;
+
 /// BAR0-relative offset of the e1000 receive-control register (`RCTL`).
 pub const E1000_REG_RCTL: u32 = 0x0100;
 
@@ -1116,13 +1127,28 @@ pub const E1000_TCTL_VALUE: u32 = E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_CT
 /// `RCTL` value the driver programs: enable plus broadcast accept.
 pub const E1000_RCTL_VALUE: u32 = E1000_RCTL_EN | E1000_RCTL_BAM;
 
-/// `RCTL.LBM` MAC-loopback bit (bits 7:6 = `01`).
-///
-/// The live one-shot proof sets this so a transmitted frame is fed straight
-/// back into the receive path by the emulated MAC; without it the RX
-/// descriptor can only complete if external traffic arrives, which a
-/// `-netdev user` boot does not generate.
-pub const E1000_RCTL_LBM_MAC: u32 = 1 << 6;
+/// `MDIC.OP` = `01` (MDI write). Reads use `10` (not used here).
+pub const E1000_MDIC_OP_WRITE: u32 = 1 << 26;
+
+/// `MDIC.R`: the previous MDI transaction completed; self-clears on read.
+pub const E1000_MDIC_READY: u32 = 1 << 28;
+
+/// `MDIC.E`: the previous MDI transaction failed (no PHY acknowledged).
+pub const E1000_MDIC_ERROR: u32 = 1 << 30;
+
+/// MDI PHY address of the 82540EM transceiver.
+pub const E1000_PHY_ADDR: u32 = 1;
+
+/// MII register 0: the basic mode control register (`BMCR`).
+pub const E1000_MII_BMCR: u32 = 0;
+
+/// `BMCR.LOOPBACK`: drive the PHY into internal loopback. This is the loopback
+/// mode QEMU's legacy `e1000` (82540EM, did `0x100e`) actually honors, unlike
+/// `RCTL.LBM` (REVIEW #1333 F1).
+pub const E1000_MII_BMCR_LOOPBACK: u32 = 1 << 14;
+
+/// Bounded `MDIC.R` polls before a stalled MDI transaction fails closed.
+pub const NIC_MDIC_POLL_LIMIT: u32 = 10_000;
 
 /// Required alignment of a descriptor-ring base (`TDBAL`/`RDBAL`).
 pub const E1000_RING_ALIGN: u64 = 16;
@@ -1308,6 +1334,10 @@ pub enum NicBringupError {
     TxTimeout,
     /// The RX descriptor never reported `DD` within the poll bound.
     RxTimeout,
+    /// `MDIC.R` never set within the poll bound (the PHY did not answer).
+    MdicTimeout,
+    /// `MDIC.E` reported a failed MDI transaction.
+    MdicError,
 }
 
 impl NicBringupError {
@@ -1327,6 +1357,8 @@ impl NicBringupError {
             Self::ResetTimeout => "reset-timeout",
             Self::TxTimeout => "tx-timeout",
             Self::RxTimeout => "rx-timeout",
+            Self::MdicTimeout => "mdic-timeout",
+            Self::MdicError => "mdic-error",
         }
     }
 }
@@ -1526,12 +1558,33 @@ pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError
     write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
 }
 
-/// Enable the receiver in MAC-loopback mode (`RCTL.EN | BAM | LBM`).
+/// Put the transceiver into internal PHY loopback by writing `BMCR.LOOPBACK`
+/// (`0x4000`) to MII register 0 of PHY address 1 over `MDIC`.
 ///
-/// Used only by [`run_loopback_probe`]: a transmitted frame is looped back by
-/// the MAC so the armed RX descriptor completes without external traffic.
-pub fn enable_receiver_loopback<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
-    write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE | E1000_RCTL_LBM_MAC)
+/// This is the loopback mode QEMU's legacy `e1000` (82540EM) honors: its
+/// `e1000_send_packet` loops a transmitted frame back only when
+/// `BMCR.LOOPBACK` is set, while `RCTL.LBM` is merely stored (REVIEW #1333
+/// F1). The `MDIC` write is polled for `R`/`E` and fails closed, so a PHY that
+/// never acknowledges cannot hang the boot path.
+pub fn enable_phy_loopback<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    let command = (E1000_PHY_ADDR << 21)
+        | (E1000_MII_BMCR << 16)
+        | E1000_MII_BMCR_LOOPBACK
+        | E1000_MDIC_OP_WRITE;
+    write_reg(mmio, E1000_REG_MDIC, command)?;
+    for _ in 0..NIC_MDIC_POLL_LIMIT {
+        let mdic = mmio
+            .read_u32(E1000_REG_MDIC)
+            .ok_or(NicBringupError::ReadRefused)?;
+        if mdic & E1000_MDIC_ERROR != 0 {
+            return Err(NicBringupError::MdicError);
+        }
+        if mdic & E1000_MDIC_READY != 0 {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(NicBringupError::MdicTimeout)
 }
 
 /// Wall-clock budget for `STATUS.LU` to report link up after `CTRL.SLU`.
@@ -1780,8 +1833,15 @@ fn poll_rx_done(ring: &[u8], limit: u32) -> Result<RxDescriptor, NicBringupError
     Err(NicBringupError::RxTimeout)
 }
 
+/// Destination the one-shot loopback frame must use.
+///
+/// `RAL0`/`RAH0` live at BAR offset `0x5400`, outside the 4-page window the
+/// live path maps, so the probe cannot program the NIC's unicast address.
+/// `RCTL.BAM` admits a broadcast frame instead (REVIEW #1333 F2).
+pub const LOOPBACK_FRAME_DST: MacAddress = MacAddress::BROADCAST;
+
 /// Wire one TX and one RX descriptor into caller-owned rings, bring the device
-/// up in MAC loopback, ring the TX tail, and poll both descriptors to `DD`.
+/// up in PHY loopback, ring the TX tail, and poll both descriptors to `DD`.
 ///
 /// This is the live slice's checked path. Descriptors are stored through
 /// [`store_tx_descriptor_in`]/[`store_rx_descriptor_in`], so each ring slice
@@ -1790,8 +1850,13 @@ fn poll_rx_done(ring: &[u8], limit: u32) -> Result<RxDescriptor, NicBringupError
 /// the ring. Both completion polls are bounded; a timeout (or any bring-up
 /// failure) resets the device before returning, mirroring [`bring_up_nic`].
 ///
-/// The link is not raised here because MAC loopback completes internally; the
-/// caller still owns the frames and must free them after inspecting the RX
+/// The link is raised and the transceiver put into internal loopback via
+/// [`enable_phy_loopback`]: `RCTL.LBM` is a no-op on QEMU's 82540EM (REVIEW
+/// #1333 F1). The TX frame must be addressed to [`LOOPBACK_FRAME_DST`] (broadcast)
+/// because the receive-address registers are outside the mapped BAR window
+/// (REVIEW #1333 F2); a unicast frame is filtered out and `DD` never sets.
+///
+/// The caller still owns the frames and must free them after inspecting the RX
 /// buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn run_loopback_probe<M, C>(
@@ -1841,7 +1906,8 @@ where
         wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
         program_rx_ring_with_tail(mmio, rx, 1)?;
         program_tx_ring(mmio, tx)?;
-        enable_receiver_loopback(mmio)?;
+        enable_receiver(mmio)?;
+        enable_phy_loopback(mmio)?;
         enable_transmitter(mmio)
     })();
     if let Err(err) = bring_up {
@@ -2876,15 +2942,45 @@ mod tests {
     }
 
     #[test]
-    fn receiver_loopback_sets_lbm_and_keeps_enable_bam() {
-        let mut mmio = Recorder::default();
-        enable_receiver_loopback(&mut mmio).unwrap();
+    fn phy_loopback_writes_bmcr_loopback_over_mdic() {
+        let mut mmio = RegFile::new();
+        enable_phy_loopback(&mut mmio).unwrap();
+        let expected = (E1000_PHY_ADDR << 21)
+            | (E1000_MII_BMCR << 16)
+            | E1000_MII_BMCR_LOOPBACK
+            | E1000_MDIC_OP_WRITE;
+        assert_eq!(mmio.wrote(E1000_REG_MDIC), Some(expected));
         assert_eq!(
-            mmio.writes,
-            std::vec![(
-                E1000_REG_RCTL,
-                E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_LBM_MAC
-            )]
+            mmio.wrote(E1000_REG_RCTL),
+            None,
+            "PHY loopback must not rely on the no-op RCTL.LBM bit (REVIEW #1333 F1)"
+        );
+    }
+
+    #[test]
+    fn phy_loopback_fails_closed_on_mdic_error() {
+        let mut mmio = RegFile::new().with_mdic_failure();
+        assert_eq!(
+            enable_phy_loopback(&mut mmio),
+            Err(NicBringupError::MdicError)
+        );
+    }
+
+    #[test]
+    fn phy_loopback_fails_closed_when_the_phy_never_answers() {
+        let mut mmio = RegFile::new().with_mdic_stall();
+        assert_eq!(
+            enable_phy_loopback(&mut mmio),
+            Err(NicBringupError::MdicTimeout)
+        );
+    }
+
+    #[test]
+    fn phy_loopback_fails_closed_on_refused_write() {
+        let mut mmio = RegFile::new().refusing(E1000_REG_MDIC);
+        assert_eq!(
+            enable_phy_loopback(&mut mmio),
+            Err(NicBringupError::WriteRefused)
         );
     }
 
@@ -2933,6 +3029,8 @@ mod tests {
         regs: std::collections::BTreeMap<u32, u32>,
         writes: std::vec::Vec<(u32, u32)>,
         refuse_write: Option<u32>,
+        mdic_fail: bool,
+        mdic_stall: bool,
     }
 
     impl RegFile {
@@ -2943,6 +3041,8 @@ mod tests {
                 regs,
                 writes: std::vec::Vec::new(),
                 refuse_write: None,
+                mdic_fail: false,
+                mdic_stall: false,
             }
         }
 
@@ -2953,6 +3053,16 @@ mod tests {
 
         fn refusing(mut self, offset: u32) -> Self {
             self.refuse_write = Some(offset);
+            self
+        }
+
+        fn with_mdic_failure(mut self) -> Self {
+            self.mdic_fail = true;
+            self
+        }
+
+        fn with_mdic_stall(mut self) -> Self {
+            self.mdic_stall = true;
             self
         }
 
@@ -3000,6 +3110,14 @@ mod tests {
             }
             let stored = if offset == E1000_REG_CTRL {
                 value & !E1000_CTRL_RST
+            } else if offset == E1000_REG_MDIC {
+                if self.mdic_fail {
+                    value | E1000_MDIC_ERROR
+                } else if self.mdic_stall {
+                    value & !E1000_MDIC_READY
+                } else {
+                    value | E1000_MDIC_READY
+                }
             } else {
                 value
             };
@@ -3026,6 +3144,8 @@ mod tests {
             regs: std::collections::BTreeMap::new(),
             writes: std::vec::Vec::new(),
             refuse_write: None,
+            mdic_fail: false,
+            mdic_stall: false,
         };
         assert!(!link_is_up(&absent), "an unreadable STATUS is not link-up");
     }
@@ -3043,6 +3163,8 @@ mod tests {
             regs: std::collections::BTreeMap::new(),
             writes: std::vec::Vec::new(),
             refuse_write: None,
+            mdic_fail: false,
+            mdic_stall: false,
         };
         assert_eq!(set_link_up(&mut mmio), Err(NicBringupError::ReadRefused));
         assert!(mmio.writes.is_empty(), "no write on a refused read");
@@ -3073,6 +3195,8 @@ mod tests {
             regs: std::collections::BTreeMap::new(),
             writes: std::vec::Vec::new(),
             refuse_write: None,
+            mdic_fail: false,
+            mdic_stall: false,
         };
         let mut clock = stepped_clock(1_000_000);
         assert_eq!(

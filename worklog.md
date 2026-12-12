@@ -11112,3 +11112,35 @@ Format per entry (per `implementation-guide.md` Â§31):
   `from_kernel_root` windows and `NicRingSpec::from_frame` specs, releasing the
   frames) lands next; gate still OFF and REVIEW #1327 F1 remains open until the
   live QEMU run passes.
+
+## S16 slice5k: PHY-loopback fix before the live caller (board #126, 2026-12-11)
+
+- **Decision:** replace the `RCTL.LBM` MAC-loopback path used by
+  `run_loopback_probe` with a real *PHY* loopback: `enable_phy_loopback` writes
+  `BMCR.LOOPBACK` (`0x4000`) to MII register 0 of PHY address 1 over `MDIC`
+  (`0x0020`, OP=write), polling `MDIC.R`/`MDIC.E` with a bounded limit. The
+  probe now enables the receiver normally (`RCTL.EN | BAM`) and enters PHY
+  loopback; `E1000_RCTL_LBM_MAC` / `enable_receiver_loopback` are removed as
+  misleading no-ops on this device.
+- **Why:** REVIEW #1333 F1 — QEMU's legacy `e1000` (82540EM, did `0x100e`, the
+  pinned identity) loops a frame back only when `MII_BMCR_LOOPBACK` is set;
+  `RCTL.LBM` is merely stored, so the live probe would have completed TX and
+  then `RxTimeout`ed. F2 also requires broadcast addressing because `RAL0`/
+  `RAH0` (`0x5400`) sit outside the 4-page BAR window; added
+  `LOOPBACK_FRAME_DST` and documented the requirement on `run_loopback_probe`.
+- **Alternatives:** switch to `-device e1000e` (rejected: different did breaks
+  the pinned identity gate); program `RAL0`/`RAH0` (rejected: outside the
+  mapped 4-page window; would need a larger window for one probe); keep both
+  loopback paths (rejected: dead, misleading code).
+- **Expected result:** host tests pin the exact `MDIC` write encoding (PHY 1,
+  reg 0, `BMCR.LOOPBACK`, OP write), assert no `RCTL` write is needed, and pin
+  fail-closed `MdicError` / `MdicTimeout` / `WriteRefused` behavior. No live
+  QEMU run yet.
+- **Measured result (2026-12-11, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 68 passed / 0 failed; `cargo fmt --all -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. No
+  boot/QEMU change.
+- **Final decision:** merged as incremental progress on #126; gate still OFF.
+  Next: the guest `live_nic_ring` caller using broadcast frames, then one QEMU
+  run must show RX `ok=1` (or disconfirm this fix). REVIEW #1327 F1 stays open
+  until that live run.
