@@ -11055,3 +11055,29 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** merged as incremental progress on #126 with the gate still
   OFF. REVIEW #1327 F1 (source-lock the live TX/RX path to `from_frame` from a
   `from_kernel_root` window) remains part of the live slice acceptance.
+
+## S16 slice5i: correct multi-page ring-window guidance (REVIEW #1329 F3, board #126, 2026-12-11)
+
+- **Decision:** reword the `from_frame` guidance from "mint one single-frame
+  window per allocated frame" to "mint one window rooted at the ring's first
+  frame whose length covers the whole ring", and add a positive multi-page test.
+- **Why:** `E1000_MAX_RING_BYTES` is 64 KiB (16 pages) and `from_frame` only
+  requires `window.base() == frame_base` plus `window.contains_range(frame_base,
+  frame_len)`. A literal 4 KiB per-frame window would hit
+  `RingNotIdentityMapped` live for any ring larger than one page; the old
+  wording could steer an implementer into exactly that. The previous test only
+  pinned the `frame_len == PAGE_SIZE` case.
+- **Alternatives:** leave the wording as-is and rely on the live slice to
+  discover it (rejected: cheap to pin now); document but do not test (rejected:
+  a later refactor could regress it silently).
+- **Expected result:** the `from_frame` test now also mints a spec from a
+  two-page region window rooted at the first frame with `frame_len == 2 *
+  PAGE_SIZE`, asserting `Ok`, `base() == region_base`, `len() == 2 * PAGE_SIZE`;
+  the existing containment-only refusal still holds.
+- **Measured result (2026-12-11, Win11, host):** `cargo test -p baseos-kernel
+  net::` = 61 passed / 0 failed; `cargo fmt -p baseos-kernel -- --check` exit 0;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean. No boot/QEMU
+  change.
+- **Final decision:** merged as incremental progress on #126; gate still OFF.
+  REVIEW #1327 F1 (live `from_frame` from a real `from_kernel_root` window)
+  remains open for the live slice.

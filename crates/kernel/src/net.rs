@@ -1189,11 +1189,16 @@ impl NicRingSpec {
     /// silently accepted.
     ///
     /// The `window.base() == frame_base` rule intentionally refuses a *larger*
-    /// region window that merely contains `frame_base` (base < frame), even
-    /// though containment alone would be safe. That is fail-closed so one frame
-    /// can never borrow a sibling frame's proof; the live path must therefore
-    /// mint one single-frame window per allocated frame (REVIEW #1327 F2,
-    /// pinned by [`tests::ring_spec_from_frame_requires_the_windows_own_frame`]).
+    /// region window whose base lies below the frame and merely *contains* it
+    /// (base < frame), even though containment alone would be safe. That is
+    /// fail-closed so one frame can never borrow a sibling frame's proof. The
+    /// live path therefore mints the window from the ring's **first** allocated
+    /// frame: `frame_base` is that first frame's base and `frame_len` is the
+    /// whole ring length, so the window may legitimately span multiple
+    /// contiguous frames (up to [`E1000_MAX_RING_BYTES`]) -- it must start at
+    /// the first frame and cover `frame_len`, not be a bare 4 KiB per-frame
+    /// window (REVIEW #1327 F2, REVIEW #1329 F3, pinned by
+    /// [`tests::ring_spec_from_frame_requires_the_windows_own_frame`]).
     pub fn from_frame(
         window: IdentityWindow,
         frame_base: u64,
@@ -2502,6 +2507,14 @@ mod tests {
             Err(NicBringupError::RingFrameMismatch),
             "a containing region window must still be refused (mint one per frame)"
         );
+
+        // REVIEW #1329 F3: a ring larger than one page is minted from a single
+        // window whose base is the FIRST frame and whose length covers the whole
+        // ring (here two contiguous frames). It is *not* a per-frame 4 KiB
+        // window; that wording would fail live for any multi-page ring.
+        let multi = NicRingSpec::from_frame(region_window, region_base, PAGE_SIZE * 2).unwrap();
+        assert_eq!(multi.base(), region_base);
+        assert_eq!(multi.len(), PAGE_SIZE * 2);
     }
 
     #[test]
