@@ -65,7 +65,8 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
-    find_nic, read_nic_identity, reset_device, run_loopback_probe, write_nic_line, NicBringupError,
+    find_nic, read_nic_identity, reset_device, run_loopback_burst, run_loopback_probe, write_nic_line,
+    NicBringupError,
     NicDiscoveryError, NicIdentity, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
 };
 #[cfg(not(test))]
@@ -5915,6 +5916,11 @@ const NIC_RING_RX_BUFFER_LEN: u16 = 2048;
 #[cfg(not(test))]
 const NIC_RING_MAGIC: &[u8; 16] = b"BASEOS-NIC-RING!";
 
+/// Frames in the sustained polling burst (S16 residual, board #128): eight
+/// sequential TX/RX frames over descriptor slots `0..8` in one bring-up.
+#[cfg(not(test))]
+const NIC_SVC_FRAMES: u32 = 8;
+
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
@@ -6594,6 +6600,7 @@ enum LiveNicError {
     Bringup(NicBringupError),
     RxFrame,
     FrameRelease,
+    ResetFailed,
 }
 
 #[cfg(not(test))]
@@ -6612,6 +6619,7 @@ impl LiveNicError {
             Self::Bringup(err) => err.token(),
             Self::RxFrame => "rx-frame",
             Self::FrameRelease => "frame-release",
+            Self::ResetFailed => "reset-failed",
         }
     }
 }
@@ -6625,12 +6633,23 @@ struct LiveNicRing {
     rx_len: u16,
     rx_errors: u8,
     magic_ok: bool,
+    svc_tx: u32,
+    svc_rx: u32,
+    svc_len: u16,
+    svc_err: u32,
+    svc_lost: u32,
+    svc_polls: u32,
+    svc_ticks: u64,
 }
 
 /// Emit `NIC-RING ok=<0|1> tx=<0|1> rx=<0|1> len=<dec> err=<dec>
-/// frames=<dec> free=<0|1>`. `ok=1` requires both completions, the RX magic
-/// at offset 14, zero RX errors, and every DMA frame returned; any failure
-/// prints `NIC-RING ok=0 reason=<token>` fail-closed.
+/// frames=<dec> free=<0|1>`, then on success the burst witness
+/// `NIC-SVC ok=<0|1> tx=<dec> rx=<dec> len=<dec> err=<dec> lost=<dec>
+/// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`. `NIC-RING ok=1` requires
+/// both completions, the RX magic at offset 14, zero RX errors, and every DMA
+/// frame returned; `NIC-SVC ok=1` additionally requires all
+/// [`NIC_SVC_FRAMES`] burst frames clean with a nonzero poll/tick count; any
+/// failure prints `NIC-RING ok=0 reason=<token>` fail-closed.
 #[cfg(not(test))]
 fn write_nic_ring_line<E>(
     result: Result<LiveNicRing, LiveNicError>,
@@ -6651,6 +6670,34 @@ fn write_nic_ring_line<E>(
             write_u64_dec(emit, u64::from(ring.rx_len))?;
             write_str(emit, " err=")?;
             write_u64_dec(emit, u64::from(ring.rx_errors))?;
+            write_str(emit, " frames=")?;
+            write_u64_dec(emit, free.frames as u64)?;
+            write_str(emit, " free=")?;
+            write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")?;
+            let svc_ok = ring.svc_tx == NIC_SVC_FRAMES
+                && ring.svc_rx == NIC_SVC_FRAMES
+                && ring.svc_lost == 0
+                && ring.svc_err == 0
+                && ring.svc_polls > 0
+                && ring.svc_ticks > 0
+                && free.ok();
+            write_str(emit, "NIC-SVC ok=")?;
+            write_u64_dec(emit, u64::from(svc_ok))?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(ring.svc_tx))?;
+            write_str(emit, " rx=")?;
+            write_u64_dec(emit, u64::from(ring.svc_rx))?;
+            write_str(emit, " len=")?;
+            write_u64_dec(emit, u64::from(ring.svc_len))?;
+            write_str(emit, " err=")?;
+            write_u64_dec(emit, u64::from(ring.svc_err))?;
+            write_str(emit, " lost=")?;
+            write_u64_dec(emit, u64::from(ring.svc_lost))?;
+            write_str(emit, " polls=")?;
+            write_u64_dec(emit, u64::from(ring.svc_polls))?;
+            write_str(emit, " ticks=")?;
+            write_u64_dec(emit, ring.svc_ticks)?;
             write_str(emit, " frames=")?;
             write_u64_dec(emit, free.frames as u64)?;
             write_str(emit, " free=")?;
@@ -6800,7 +6847,7 @@ unsafe fn live_nic_ring(
         wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
     };
     let mut clock = || unsafe { read_tsc_fenced() };
-    let outcome = run_loopback_probe(
+    let outcome = match run_loopback_probe(
         &mut mmio,
         tx_spec,
         tx_ring,
@@ -6813,15 +6860,60 @@ unsafe fn live_nic_ring(
         &mut clock,
         &mut settle,
         NIC_RING_POLLS,
-    )
-    .map_err(LiveNicError::Bringup)?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => match reset_device(&mut mmio) {
+            Ok(()) => return Err(LiveNicError::Bringup(err)),
+            Err(_) => return Err(LiveNicError::ResetFailed),
+        },
+    };
 
     let magic_ok = outcome.rx_len as usize >= 14 + NIC_RING_MAGIC.len()
         && rx_frame[14..14 + NIC_RING_MAGIC.len()] == *NIC_RING_MAGIC;
     // Never leave the device enabled over frames the wrapper releases next.
-    reset_device(&mut mmio).map_err(LiveNicError::Bringup)?;
+    // A failed reset after armed rings maps to ResetFailed, which the wrapper
+    // turns into a fail-closed frame leak instead of a release (REVIEW #1341 F1).
+    if reset_device(&mut mmio).is_err() {
+        return Err(LiveNicError::ResetFailed);
+    }
     if !outcome.tx_done || !outcome.rx_done || outcome.rx_errors != 0 || !magic_ok {
         return Err(LiveNicError::RxFrame);
+    }
+
+    // Sustained polling burst on the same frames (board #128): one more
+    // bring-up + settle, then NIC_SVC_FRAMES sequential frames serviced by
+    // polling. The RX buffer is re-zeroed so no one-shot byte can satisfy
+    // the per-frame magic check.
+    rx_frame.fill(0);
+    let mut settle_burst = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let mut clock_burst = || unsafe { read_tsc_fenced() };
+    let svc = match run_loopback_burst(
+        &mut mmio,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        rx_frame,
+        NIC_RING_RX_BUFFER_LEN,
+        NIC_RING_MAGIC,
+        NIC_SVC_FRAMES,
+        &mut clock_burst,
+        &mut settle_burst,
+        NIC_RING_POLLS,
+    ) {
+        Ok(svc) => svc,
+        Err(err) => match reset_device(&mut mmio) {
+            Ok(()) => return Err(LiveNicError::Bringup(err)),
+            Err(_) => return Err(LiveNicError::ResetFailed),
+        },
+    };
+    if reset_device(&mut mmio).is_err() {
+        return Err(LiveNicError::ResetFailed);
     }
     Ok(LiveNicRing {
         tx_done: outcome.tx_done,
@@ -6829,6 +6921,13 @@ unsafe fn live_nic_ring(
         rx_len: outcome.rx_len,
         rx_errors: outcome.rx_errors,
         magic_ok,
+        svc_tx: svc.tx_ok,
+        svc_rx: svc.rx_ok,
+        svc_len: svc.last_rx_len,
+        svc_err: svc.rx_errors,
+        svc_lost: svc.lost,
+        svc_polls: svc.polls,
+        svc_ticks: svc.elapsed,
     })
 }
 
@@ -6847,6 +6946,18 @@ unsafe fn live_nic_ring_probe(
     let before = alloc.free_pages();
     let mut frames = ProbeRuns::new();
     let mut result = unsafe { live_nic_ring(info, alloc, &mut frames) };
+    if matches!(result, Err(LiveNicError::ResetFailed)) {
+        // The device may still be enabled over the tracked DMA frames:
+        // leaking them (fail-closed `free=0`) beats returning pages the
+        // device can still DMA into to the allocator (REVIEW #1341 F1).
+        let free = NvmeFree {
+            before,
+            after: alloc.free_pages(),
+            frames: frames.len,
+            released: false,
+        };
+        return (result, free);
+    }
     let free = release_probe_frames(alloc, &mut frames, before);
     if result.is_ok() && !free.ok() {
         result = Err(LiveNicError::FrameRelease);
@@ -11488,9 +11599,10 @@ mod tests {
         let magic = body
             .find(concat!("rx_frame[14..14 + ", "NIC_RING_MAGIC.len()]"))
             .expect("the RX magic must be checked at offset 14");
-        let reset = body
+        let reset = body[magic..]
             .find(concat!("reset_", "device(&mut mmio)"))
-            .expect("the device must be reset before its frames are released");
+            .expect("the device must be reset before its frames are released")
+            + magic;
         assert!(
             pin < bar0
                 && bar0 < alloc_tx_ring
@@ -11533,6 +11645,62 @@ mod tests {
                 "Infallible>(&info, &mut alloc, &mut emit)"
             )),
             "efi_main must emit the NIC-RING witness over the threaded allocator"
+        );
+    }
+
+    /// S16 residual (board #128, REVIEW #1341 F1): the live path must run the
+    /// sustained burst after the one-shot probe, and a failed post-ring reset
+    /// must leak the tracked frames fail-closed instead of releasing them to
+    /// the allocator while the device may still DMA into them. The `NIC-SVC`
+    /// witness line must be emitted with its loss/poll/tick fields.
+    #[test]
+    fn live_nic_svc_binds_burst_and_reset_failure_leak() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_ring("))
+            .expect("live_nic_ring must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_ring_probe("))
+            .expect("the live_nic_ring_probe wrapper must exist");
+        let body = &rest[..wrap_at];
+        let burst = body
+            .find(concat!("run_loopback_", "burst("))
+            .expect("the live path must run the sustained burst service");
+        let frames = body[burst..]
+            .find(concat!("NIC_SVC_", "FRAMES"))
+            .expect("the burst must be bounded by NIC_SVC_FRAMES")
+            + burst;
+        assert!(
+            burst < frames,
+            "the burst call must pass NIC_SVC_FRAMES"
+        );
+        assert!(
+            body.contains(concat!("LiveNicError::", "ResetFailed")),
+            "a failed reset after armed rings must map to ResetFailed"
+        );
+        assert!(
+            SRC.contains(concat!("\"NIC-", "SVC ok=\"")),
+            "the NIC-SVC witness must be emitted"
+        );
+        assert!(
+            SRC.contains(concat!("\" lost=", "\"")),
+            "the NIC-SVC witness must carry the lost count"
+        );
+        let wrap = &SRC[func + wrap_at..];
+        let emit_at = wrap
+            .find(concat!("unsafe fn ", "probe_live_nic_ring<E>("))
+            .expect("probe_live_nic_ring must exist");
+        let wrap_body = &wrap[..emit_at];
+        let leak = wrap_body
+            .find(concat!("LiveNicError::", "ResetFailed"))
+            .expect("the wrapper must special-case ResetFailed");
+        let release = wrap_body
+            .find(concat!("release_probe_", "frames(alloc, &mut frames, before)"))
+            .expect("the wrapper must still release on non-ResetFailed paths");
+        assert!(
+            leak < release && wrap_body.contains("released: false"),
+            "ResetFailed must leak fail-closed before any release runs"
         );
     }
 }
