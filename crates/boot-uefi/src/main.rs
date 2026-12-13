@@ -5921,6 +5921,12 @@ const NIC_RING_MAGIC: &[u8; 16] = b"BASEOS-NIC-RING!";
 #[cfg(not(test))]
 const NIC_SVC_FRAMES: u32 = 8;
 
+/// Expected magic for the live loss-injection burst (S16 residual, board #128):
+/// it deliberately differs from the magic the looped-back frame carries, so the
+/// live lost counter must fire (`lost>0`) and the service must stop + reset.
+#[cfg(not(test))]
+const NIC_LOSS_MAGIC: &[u8; 16] = b"BASEOS-NIC-LOSS!";
+
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
@@ -6640,16 +6646,23 @@ struct LiveNicRing {
     svc_lost: u32,
     svc_polls: u32,
     svc_ticks: u64,
+    loss_tx: u32,
+    loss_rx: u32,
+    loss_lost: u32,
+    loss_err: u32,
 }
 
 /// Emit `NIC-RING ok=<0|1> tx=<0|1> rx=<0|1> len=<dec> err=<dec>
 /// frames=<dec> free=<0|1>`, then on success the burst witness
 /// `NIC-SVC ok=<0|1> tx=<dec> rx=<dec> len=<dec> err=<dec> lost=<dec>
-/// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`. `NIC-RING ok=1` requires
-/// both completions, the RX magic at offset 14, zero RX errors, and every DMA
-/// frame returned; `NIC-SVC ok=1` additionally requires all
-/// [`NIC_SVC_FRAMES`] burst frames clean with a nonzero poll/tick count; any
-/// failure prints `NIC-RING ok=0 reason=<token>` fail-closed.
+/// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`, then the live
+/// loss-injection witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec> lost=<dec>
+/// err=<dec>`. `NIC-RING ok=1` requires both completions, the RX magic at
+/// offset 14, zero RX errors, and every DMA frame returned; `NIC-SVC ok=1`
+/// additionally requires all [`NIC_SVC_FRAMES`] burst frames clean with a
+/// nonzero poll/tick count; `NIC-LOSS ok=1` requires the negative to land —
+/// one frame transmitted, none accepted, exactly one lost; any failure prints
+/// `NIC-RING ok=0 reason=<token>` fail-closed.
 #[cfg(not(test))]
 fn write_nic_ring_line<E>(
     result: Result<LiveNicRing, LiveNicError>,
@@ -6702,6 +6715,19 @@ fn write_nic_ring_line<E>(
             write_u64_dec(emit, free.frames as u64)?;
             write_str(emit, " free=")?;
             write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")?;
+            let loss_ok =
+                ring.loss_tx == 1 && ring.loss_rx == 0 && ring.loss_lost == 1 && free.ok();
+            write_str(emit, "NIC-LOSS ok=")?;
+            write_u64_dec(emit, u64::from(loss_ok))?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(ring.loss_tx))?;
+            write_str(emit, " rx=")?;
+            write_u64_dec(emit, u64::from(ring.loss_rx))?;
+            write_str(emit, " lost=")?;
+            write_u64_dec(emit, u64::from(ring.loss_lost))?;
+            write_str(emit, " err=")?;
+            write_u64_dec(emit, u64::from(ring.loss_err))?;
             write_str(emit, "\n")
         }
         Err(err) => {
@@ -6915,6 +6941,43 @@ unsafe fn live_nic_ring(
     if reset_device(&mut mmio).is_err() {
         return Err(LiveNicError::ResetFailed);
     }
+
+    // Live loss injection (board #128): one more one-frame burst whose expected
+    // magic differs from the magic the looped-back frame carries, so the live
+    // service must count exactly one lost frame, accept none, and stop + reset.
+    // This witnesses the `lost > 0` counting path on real hardware, not only in
+    // the host fake-device tests.
+    rx_frame.fill(0);
+    let mut settle_loss = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let mut clock_loss = || unsafe { read_tsc_fenced() };
+    let loss = match run_loopback_burst(
+        &mut mmio,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        rx_frame,
+        NIC_RING_RX_BUFFER_LEN,
+        NIC_LOSS_MAGIC,
+        1,
+        &mut clock_loss,
+        &mut settle_loss,
+        NIC_RING_POLLS,
+    ) {
+        Ok(loss) => loss,
+        Err(err) => match reset_device(&mut mmio) {
+            Ok(()) => return Err(LiveNicError::Bringup(err)),
+            Err(_) => return Err(LiveNicError::ResetFailed),
+        },
+    };
+    if reset_device(&mut mmio).is_err() {
+        return Err(LiveNicError::ResetFailed);
+    }
     Ok(LiveNicRing {
         tx_done: outcome.tx_done,
         rx_done: outcome.rx_done,
@@ -6928,6 +6991,10 @@ unsafe fn live_nic_ring(
         svc_lost: svc.lost,
         svc_polls: svc.polls,
         svc_ticks: svc.elapsed,
+        loss_tx: loss.tx_ok,
+        loss_rx: loss.rx_ok,
+        loss_lost: loss.lost,
+        loss_err: loss.rx_errors,
     })
 }
 
@@ -11702,5 +11769,54 @@ mod tests {
             leak < release && wrap_body.contains("released: false"),
             "ResetFailed must leak fail-closed before any release runs"
         );
+    }
+
+    /// S16 residual (board #128): the live path must run a deliberate
+    /// loss-injection burst whose expected magic differs from the looped-back
+    /// frame, then reset the device, so the `lost > 0` counting path is
+    /// witnessed on hardware (not only in the host fake-device tests). The
+    /// `NIC-LOSS` witness must carry tx/rx/lost/err.
+    #[test]
+    fn live_nic_loss_injection_binds_wrong_magic_and_reset() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_ring("))
+            .expect("live_nic_ring must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_ring_probe("))
+            .expect("the live_nic_ring_probe wrapper must exist");
+        let body = &rest[..wrap_at];
+        let magic = body
+            .find(concat!("NIC_LOSS_", "MAGIC"))
+            .expect("the loss burst must pass the wrong-magic constant");
+        let burst = body[..magic]
+            .rfind(concat!("run_loopback_", "burst("))
+            .expect("the loss burst must run the sustained burst service");
+        let frame_count = body[magic..]
+            .find(concat!("NIC_RING_POLLS", ","))
+            .map(|at| magic + at)
+            .expect("the loss burst must pass NIC_RING_POLLS after the magic");
+        assert!(
+            burst < magic && magic < frame_count,
+            "run_loopback_burst(.. NIC_LOSS_MAGIC, 1, ..) must run after the clean burst"
+        );
+        assert!(
+            body[magic..frame_count].contains("NIC_LOSS_MAGIC,\n        1,"),
+            "the loss burst must attempt exactly one frame"
+        );
+        assert!(
+            SRC.contains(concat!("\"NIC-", "LOSS ok=\"")),
+            "the NIC-LOSS witness must be emitted"
+        );
+        for field in [" tx=", " rx=", " lost=", " err="] {
+            assert!(
+                SRC.split(concat!("\"NIC-", "LOSS ok=\""))
+                    .nth(1)
+                    .expect("NIC-LOSS witness present")
+                    .contains(field),
+                "the NIC-LOSS witness must carry the {field} field"
+            );
+        }
     }
 }

@@ -137,6 +137,7 @@ $nh = Get-Pat "nvmeHwPat"
 $nic = Get-Pat "nicHwPat"
 $nring = Get-Pat "nicRingPat"
 $nsvc = Get-Pat "nicSvcPat"
+$nloss = Get-Pat "nicLossPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -382,6 +383,14 @@ if (($nring -notlike '*NIC-RING ok=1 *') -or (-not $nring.Contains('tx=1[ \t]rx=
 # required; `polls`/`ticks` are shape-only (device/timing dependent).
 if (($nsvc -notlike '*NIC-SVC ok=1 *') -or (-not $nsvc.Contains('tx=8[ \t]rx=8')) -or (-not $nsvc.Contains('lost=0[ \t]polls=\d+[ \t]ticks=\d+[ \t]frames=4[ \t]free=1(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-SVC pattern missing ok=1/tx=8/rx=8/lost=0/polls/ticks/frames=4/free=1 tightening: $nsvc)"
+  exit 1
+}
+# S16 residual (board #128): the live loss-injection gate must bind ok=1 to one
+# transmitted / none accepted / exactly one lost frame, so a clean burst
+# (lost=0) or an over-count cannot pass as the negative. Literal space after
+# `ok=1` stops `ok=10`; `err` is shape-only; `(\s|$)` ends the line.
+if (($nloss -notlike '*NIC-LOSS ok=1 *') -or (-not $nloss.Contains('tx=1[ \t]rx=0[ \t]lost=1[ \t]err=\d+(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-LOSS pattern missing ok=1/tx=1/rx=0/lost=1/err tightening: $nloss)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -712,6 +721,14 @@ $cases = @(
   @("NSVC-notfree", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=0`n", $false, "unreleased frames fail"),
   @("NSVC-ten", $nsvc, "NIC-SVC ok=10 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "ok=10 fails"),
   @("NSVC-split", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68`n err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "newline-split fails"),
+  @("NLOSS-good", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1`n", $true, "live loss-injection witness passes"),
+  @("NLOSS-ok0", $nloss, "NIC-LOSS ok=0 tx=1 rx=0 lost=1 err=1`n", $false, "ok=0 fails fail-closed"),
+  @("NLOSS-lost0", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=0 err=0`n", $false, "a clean burst (lost=0) is not a loss witness"),
+  @("NLOSS-rx1", $nloss, "NIC-LOSS ok=1 tx=1 rx=1 lost=1 err=1`n", $false, "an accepted frame fails the negative"),
+  @("NLOSS-tx0", $nloss, "NIC-LOSS ok=1 tx=0 rx=0 lost=1 err=1`n", $false, "missing TX completion fails"),
+  @("NLOSS-lost2", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=2 err=2`n", $false, "loss over-count fails"),
+  @("NLOSS-ten", $nloss, "NIC-LOSS ok=10 tx=1 rx=0 lost=1 err=1`n", $false, "ok=10 fails"),
+  @("NLOSS-split", $nloss, "NIC-LOSS ok=1 tx=1 rx=0`n lost=1 err=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),

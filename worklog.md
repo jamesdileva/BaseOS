@@ -11337,3 +11337,29 @@ Format per entry (per `implementation-guide.md` §31):
   #128 residual rather than over-claimed. Note: the `NSVC-*` gate requires
   `ticks>0` only (rdtsc is uncalibrated in-guest), so it proves elapsed
   non-zero, not an absolute CPU-cost threshold.
+
+## S16 residual: live loss-injection negative (board #128, REVIEW #1346 minor, 2026-12-12)
+
+- **What:** the live NIC path now runs a deliberate loss-injection burst after
+  the clean `NIC-SVC` burst: one frame is transmitted with an expected magic
+  (`NIC_LOSS_MAGIC`, `BASEOS-NIC-LOSS!`) that differs from the magic the
+  looped-back frame carries (`NIC_RING_MAGIC`). The live `run_loopback_burst`
+  must accept none and count exactly one lost frame, then reset the device.
+  New witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec> lost=<dec> err=<dec>`;
+  `ok=1` requires `tx=1 rx=0 lost=1`. Gate pattern + `NLOSS-*` battery
+  (ok=0, lost=0/2, rx=1, tx=0, ok=10, newline-split all fail-closed).
+- **Why:** REVIEW #1346 minor noted the live path only ever witnessed `lost=0`;
+  the `lost > 0` count was host-tested against a fake device. This makes the
+  DoD "packet loss test" line rest on a live negative, not only a host test.
+- **Alternatives:** (a) disable RX mid-burst for a true drop — rejected this
+  slice: needs a fault hook/refactor of `run_loopback_burst`'s bring-up, a
+  larger change; the wrong-magic injection exercises the same live lost-counter
+  + stop + reset path with no kernel surface change. (b) leave the gap as a
+  residual — kept as a *remaining* note (a true RX-disabled drop is still not
+  witnessed live) but the primary gap (no live `lost>0`) is closed.
+- **Expected:** live boot prints `NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1`.
+- **Measured:** QEMU q35 e1000 boot PASS, `NIC-LOSS ok=1 tx=1 rx=0 lost=1
+  err=1`; hosts: boot-uefi 91/91, gates 334/334, kernel suite green, fmt/clippy
+  clean (no new warnings).
+- **Final:** live lost-counting is witnessed; #128 stays active for the true
+  RX-disabled drop, calibrated CPU-overhead, IRQ servicing, ring-wrap/wire-peer.
