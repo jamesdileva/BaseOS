@@ -11122,7 +11122,7 @@ Format per entry (per `implementation-guide.md` §31):
   probe now enables the receiver normally (`RCTL.EN | BAM`) and enters PHY
   loopback; `E1000_RCTL_LBM_MAC` / `enable_receiver_loopback` are removed as
   misleading no-ops on this device.
-- **Why:** REVIEW #1333 F1 � QEMU's legacy `e1000` (82540EM, did `0x100e`, the
+- **Why:** REVIEW #1333 F1 - QEMU's legacy `e1000` (82540EM, did `0x100e`, the
   pinned identity) loops a frame back only when `MII_BMCR_LOOPBACK` is set;
   `RCTL.LBM` is merely stored, so the live probe would have completed TX and
   then `RxTimeout`ed. F2 also requires broadcast addressing because `RAL0`/
@@ -11303,3 +11303,37 @@ Format per entry (per `implementation-guide.md` §31):
   before/after CPU-overhead comparison, the ring-wrap/concurrency and
   wire-peer TX/RX slices, and the explicit IRQ-servicing alternative. #122
   NVMe zero-copy remains backlog.
+
+## S16 close: polling-vs-IRQ scope decision + loss-injection residual (REVIEW #1346 R5, board #128, 2026-12-12)
+
+- **Decision (R5, polling-vs-IRQ):** S16's network service model is
+  **polling**, and IRQ-servicing is **explicitly out of scope for S16**; it is
+  moved wholly into #128 residual rather than left as a silently unmet S16
+  work item. This resolves the second half of REVIEW #1346 R5 (the first half,
+  loopback-vs-wire, was D#5689).
+- **Why:** the UEFI boot path runs with interrupts masked and has no
+  NIC-vector IDT/APIC routing wired; `live_nic_ring`/`run_loopback_burst`
+  deliberately `mask_irq` and service descriptors by polling. An IRQ-service
+  slice is not a small add-on — it needs a registered IDT vector, interrupt
+  controller (APIC/IOAPIC or legacy PIC) routing for the e1000's PCI line, an
+  ICR read-to-claim handler, and spurious-irq handling — a distinct
+  bring-up larger than the S16 close-out slice. Polling is the smallest
+  end-to-end service that satisfies the roadmap's RX/TX-queue and packet
+  receive/transmit work items today.
+- **Alternatives:** (a) land a full IRQ-service slice before closing S16 —
+  rejected: expands S16 scope and serializes the sprint on interrupt-controller
+  bring-up; (b) leave the roadmap `Interrupts` item unaddressed without a
+  recorded decision — rejected: that is exactly the silent-close R5 flagged.
+- **Final:** polling is the accepted S16 service model; IRQ servicing is an
+  explicit #128 residual item, not an implied S16 deliverable. When the
+  interrupt-controller path lands, the service loop here is the reference
+  consumer to convert from poll to completion-IRQ.
+- **Loss-injection residual (REVIEW #1346 minor):** the live path currently
+  witnesses only `lost=0`. The `lost > 0` counting path is host-tested
+  (drop-at-slot, magic-mismatch, bad-geometry) against a fake device, but no
+  live negative injects a loss (e.g. disabling RX mid-burst). So the DoD
+  "packet loss test" line rests on a falsifiable host test plus a live
+  `lost=0` witness; a live loss-injection negative is recorded as explicit
+  #128 residual rather than over-claimed. Note: the `NSVC-*` gate requires
+  `ticks>0` only (rdtsc is uncalibrated in-guest), so it proves elapsed
+  non-zero, not an absolute CPU-cost threshold.
