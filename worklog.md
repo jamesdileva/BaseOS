@@ -11381,8 +11381,12 @@ Format per entry (per `implementation-guide.md` §31):
 - **Expected:** live boot still prints `NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1`;
   a hypothetical err=0 drop now fails the gate.
 - **Measured:** gates self-test 335/335 (was 334, +NLOSS-err0); boot-uefi host
-  tests 91/91; `cargo fmt --all -- --check` clean. Live QEMU boot not re-run this
-  slice (host-verifiable gate change only); value path unchanged on the real device.
+  tests 91/91; `cargo fmt --all -- --check` clean. The device-side witness DID
+  change (`main.rs` now ANDs `ring.loss_err > 0` into `loss_ok`), so this was
+  re-verified live: QEMU q35 e1000 boot PASS, `NIC-LOSS ok=1 tx=1 rx=0 lost=1
+  err=1` under the new AND. This matches the prior live capture (worklog 11361,
+  which already measured `err=1`), so the tightening preserves the `ok=1` result
+  while making an `err=0` drop fail closed.
 - **Final:** the live witness now proves the content-mismatch lost-count path,
   not merely a live `lost>0`. #128 stays active for the true RX-disabled drop,
   calibrated CPU-overhead, IRQ servicing, ring-wrap/wire-peer (F2 redundant
