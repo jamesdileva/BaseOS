@@ -136,6 +136,7 @@ $mc = Get-Pat "mcfgPat"
 $nh = Get-Pat "nvmeHwPat"
 $nic = Get-Pat "nicHwPat"
 $nring = Get-Pat "nicRingPat"
+$nsvc = Get-Pat "nicSvcPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -372,6 +373,15 @@ if (($nic -notlike '*NIC-HW ok=1 *') -or (-not $nic.Contains('vid=0x8086 did=0x1
 # line-terminal `free=1(\s|$)` are all required.
 if (($nring -notlike '*NIC-RING ok=1 *') -or (-not $nring.Contains('tx=1[ \t]rx=1')) -or (-not $nring.Contains('err=0[ \t]frames=4[ \t]free=1(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-RING pattern missing ok=1/tx=1/rx=1/err=0/frames=4/free=1 tightening: $nring)"
+  exit 1
+}
+# S16 residual (board #128): the sustained burst gate must bind ok=1 to all
+# eight frames completing, no loss/errors, and all four frames returned, so a
+# partial burst, a dropped frame, or a leaked DMA frame cannot pass. Literal
+# space after `ok=1`, same-line counts, and the line-terminal free=1 are
+# required; `polls`/`ticks` are shape-only (device/timing dependent).
+if (($nsvc -notlike '*NIC-SVC ok=1 *') -or (-not $nsvc.Contains('tx=8[ \t]rx=8')) -or (-not $nsvc.Contains('lost=0[ \t]polls=\d+[ \t]ticks=\d+[ \t]frames=4[ \t]free=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-SVC pattern missing ok=1/tx=8/rx=8/lost=0/polls/ticks/frames=4/free=1 tightening: $nsvc)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -692,6 +702,16 @@ $cases = @(
   @("NIR-nolen", $nring, "NIC-RING ok=1 tx=1 rx=1 err=0 frames=4 free=1`n", $false, "missing device-written len fails"),
   @("NIR-ten", $nring, "NIC-RING ok=10 tx=1 rx=1 len=64 err=0 frames=4 free=1`n", $false, "ok=10 fails"),
   @("NIR-split", $nring, "NIC-RING ok=1 tx=1 rx=1`n len=64 err=0 frames=4 free=1`n", $false, "newline-split fails"),
+  @("NSVC-good", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=3284604 frames=4 free=1`n", $true, "sustained burst witness passes"),
+  @("NSVC-ok0", $nsvc, "NIC-SVC ok=0 reason=rx-timeout`n", $false, "ok=0 fails fail-closed"),
+  @("NSVC-tx7", $nsvc, "NIC-SVC ok=1 tx=7 rx=8 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "missing a TX completion fails"),
+  @("NSVC-rx7", $nsvc, "NIC-SVC ok=1 tx=8 rx=7 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "missing an RX completion fails"),
+  @("NSVC-lost1", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68 err=0 lost=1 polls=16 ticks=1 frames=4 free=1`n", $false, "a lost frame fails"),
+  @("NSVC-err1", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68 err=1 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "nonzero RX errors fail"),
+  @("NSVC-nolen", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "missing device-written len fails"),
+  @("NSVC-notfree", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=0`n", $false, "unreleased frames fail"),
+  @("NSVC-ten", $nsvc, "NIC-SVC ok=10 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "ok=10 fails"),
+  @("NSVC-split", $nsvc, "NIC-SVC ok=1 tx=8 rx=8 len=68`n err=0 lost=0 polls=16 ticks=1 frames=4 free=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
