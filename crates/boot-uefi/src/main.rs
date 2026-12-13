@@ -65,7 +65,8 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
-    find_nic, read_nic_identity, write_nic_line, NicDiscoveryError, NicIdentity,
+    find_nic, read_nic_identity, reset_device, run_loopback_probe, write_nic_line, NicBringupError,
+    NicDiscoveryError, NicIdentity, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -110,6 +111,8 @@ use baseos_kernel::thread::{
     rbp_preserved_with_save,
 };
 use baseos_kernel::thread::{run_on_thread_stack, swap_target, Thread, ThreadState};
+#[cfg(not(test))]
+use baseos_kernel::timer::wait_pit_ms;
 use baseos_kernel::uart::{com1_write_byte, uart_init, write_ustack_report};
 use baseos_kernel::user_supervisor_fetch_target;
 use baseos_serial_marker::write_marker;
@@ -5884,6 +5887,34 @@ const NVME_BAR0_WINDOW: u64 = 2 * PAGE_SIZE;
 #[cfg(not(test))]
 const NIC_BAR0_WINDOW: u64 = PAGE_SIZE;
 
+/// S16 slice5m: BAR0 window proven for the live ring probe. The ring
+/// registers (`RDBAL` at `0x2800`, `TDBAL` at `0x3800`, doorbells through
+/// `0x3818`) sit outside the identity slice's first page, so the ring probe
+/// proves four pages (`0x4000`) instead; the `MmioWindowReader` still
+/// bounds-checks every access.
+#[cfg(not(test))]
+const NIC_RING_BAR0_WINDOW: u64 = 4 * PAGE_SIZE;
+
+/// Poll bound for the one-shot loopback TX/RX completion polls.
+#[cfg(not(test))]
+const NIC_RING_POLLS: u32 = 1_000_000;
+
+/// Bytes in the broadcast loopback frame (header + magic, padded here to the
+/// 64-byte Ethernet minimum so the length never depends on TX padding).
+#[cfg(not(test))]
+const NIC_RING_FRAME_LEN: u16 = 64;
+
+/// RX descriptor buffer length handed to the device (its 2048-byte default
+/// buffer size); the received frame is far smaller.
+#[cfg(not(test))]
+const NIC_RING_RX_BUFFER_LEN: u16 = 2048;
+
+/// Magic the loopback frame carries at offset 14 (dst+src+EtherType). The
+/// received buffer must contain it there, so a completion bit set over the
+/// wrong DMA target cannot pass.
+#[cfg(not(test))]
+const NIC_RING_MAGIC: &[u8; 16] = b"BASEOS-NIC-RING!";
+
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
@@ -6549,6 +6580,294 @@ unsafe fn probe_live_nic<E>(
     write_nic_line(unsafe { live_nic_identity(info) }, emit)
 }
 
+/// S16 slice5m: fail-closed live-ring failure (never panics).
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+enum LiveNicError {
+    Mcfg,
+    EcamWindow,
+    Discovery(NicDiscoveryError),
+    UnexpectedId,
+    Bar0Window,
+    Alloc,
+    Frames,
+    Bringup(NicBringupError),
+    RxFrame,
+    FrameRelease,
+}
+
+#[cfg(not(test))]
+impl LiveNicError {
+    /// Stable fail-closed reason token for the `NIC-RING` witness.
+    #[must_use]
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Mcfg => "mcfg",
+            Self::EcamWindow => "ecam-window",
+            Self::Discovery(err) => err.token(),
+            Self::UnexpectedId => "unexpected-id",
+            Self::Bar0Window => "bar0-window",
+            Self::Alloc => "alloc",
+            Self::Frames => "frames",
+            Self::Bringup(err) => err.token(),
+            Self::RxFrame => "rx-frame",
+            Self::FrameRelease => "frame-release",
+        }
+    }
+}
+
+/// S16 slice5m: one completed live loopback TX/RX pair.
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+struct LiveNicRing {
+    tx_done: bool,
+    rx_done: bool,
+    rx_len: u16,
+    rx_errors: u8,
+    magic_ok: bool,
+}
+
+/// Emit `NIC-RING ok=<0|1> tx=<0|1> rx=<0|1> len=<dec> err=<dec>
+/// frames=<dec> free=<0|1>`. `ok=1` requires both completions, the RX magic
+/// at offset 14, zero RX errors, and every DMA frame returned; any failure
+/// prints `NIC-RING ok=0 reason=<token>` fail-closed.
+#[cfg(not(test))]
+fn write_nic_ring_line<E>(
+    result: Result<LiveNicRing, LiveNicError>,
+    free: NvmeFree,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    match result {
+        Ok(ring) => {
+            let ok =
+                ring.tx_done && ring.rx_done && ring.magic_ok && ring.rx_errors == 0 && free.ok();
+            write_str(emit, "NIC-RING ok=")?;
+            write_u64_dec(emit, u64::from(ok))?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(ring.tx_done))?;
+            write_str(emit, " rx=")?;
+            write_u64_dec(emit, u64::from(ring.rx_done))?;
+            write_str(emit, " len=")?;
+            write_u64_dec(emit, u64::from(ring.rx_len))?;
+            write_str(emit, " err=")?;
+            write_u64_dec(emit, u64::from(ring.rx_errors))?;
+            write_str(emit, " frames=")?;
+            write_u64_dec(emit, free.frames as u64)?;
+            write_str(emit, " free=")?;
+            write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")
+        }
+        Err(err) => {
+            write_str(emit, "NIC-RING ok=0 reason=")?;
+            write_str(emit, err.token())?;
+            write_str(emit, "\n")
+        }
+    }
+}
+
+/// S16 slice5m: wire the e1000 descriptor rings onto live DMA and run one
+/// PHY-loopback TX/RX pair.
+///
+/// Discovery, the e1000 identity pin, and the ECAM rail mirror
+/// [`live_nic_identity`]; the ring registers sit outside its one-page BAR
+/// window, so this probe proves [`NIC_RING_BAR0_WINDOW`] instead. TX/RX ring
+/// and frame buffers are four one-page frames from the threaded allocator,
+/// each proven identity+writable by its own `IdentityWindow` and minted via
+/// [`NicRingSpec::from_frame`]. The frame is broadcast-addressed
+/// ([`LOOPBACK_FRAME_DST`], admitted by `RCTL.BAM`; the receive-address
+/// registers are outside the proven window). The settle closure waits
+/// [`NIC_RX_FLUSH_SETTLE_MS`] on the PIT so QEMU's `RCTL`-armed receive
+/// flush timer expires before the TX doorbell (REVIEW #1335 F4, #1337).
+/// The device is reset before returning, so it never points at frames the
+/// caller is about to release.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread: reads live `CR3` and dereferences the
+/// firmware page tables through [`phys_to_table_ptr`] (see
+/// [`live_mcfg_window`]). The caller must not switch address spaces before
+/// the returned outcome is consumed.
+#[cfg(not(test))]
+unsafe fn live_nic_ring(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    frames: &mut ProbeRuns,
+) -> Result<LiveNicRing, LiveNicError> {
+    let window = unsafe { live_mcfg_window(info) }.map_err(|_| LiveNicError::Mcfg)?;
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let lookup = |base| phys_to_table_ptr(info, base);
+    // SAFETY: same active-root reader as `live_nic_identity`.
+    let Some(ecam_window) = (unsafe {
+        IdentityReadWindow::from_kernel_root(&root, window.base, ECAM_BUS_STRIDE, lookup)
+    }) else {
+        return Err(LiveNicError::EcamWindow);
+    };
+    let ecam = EcamWindowReader::new(window, IdentityReadPhys::new(ecam_window));
+    let function = find_nic(&ecam).map_err(LiveNicError::Discovery)?;
+    if !function.is_e1000() {
+        return Err(LiveNicError::UnexpectedId);
+    }
+    // SAFETY: same active-root reader; the four-page window covers the ring
+    // registers the one-page identity window cannot reach.
+    let Some(bar0) = (unsafe {
+        IdentityWindow::from_kernel_root(&root, function.bar0, NIC_RING_BAR0_WINDOW, lookup)
+    }) else {
+        return Err(LiveNicError::Bar0Window);
+    };
+    let Some(mut mmio) =
+        MmioWindowReader::new(function.bar0, NIC_RING_BAR0_WINDOW, IdentityPhys::new(bar0))
+    else {
+        return Err(LiveNicError::Bar0Window);
+    };
+
+    let Some(tx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicError::Alloc);
+    };
+    let Some(rx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicError::Alloc);
+    };
+    let Some(tx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicError::Alloc);
+    };
+    let Some(rx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicError::Alloc);
+    };
+
+    // SAFETY: same active-root reader; each frame is proven identity +
+    // writable so its physical DMA base is also a valid VA of the same bytes.
+    let Some(tx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicError::Frames);
+    };
+    let Some(rx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicError::Frames);
+    };
+    let Some(tx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicError::Frames);
+    };
+    let Some(rx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicError::Frames);
+    };
+
+    let tx_spec = NicRingSpec::from_frame(tx_ring_win, tx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicError::Bringup)?;
+    let rx_spec = NicRingSpec::from_frame(rx_ring_win, rx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicError::Bringup)?;
+
+    // SAFETY: each window proved the whole page identity-mapped writable RAM
+    // the allocator just handed out exclusively, so a page-length slice at
+    // VA == PA cannot alias or fault.
+    let tx_ring = unsafe {
+        core::slice::from_raw_parts_mut(tx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX ring.
+    let rx_ring = unsafe {
+        core::slice::from_raw_parts_mut(rx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the TX frame.
+    let tx_frame = unsafe {
+        core::slice::from_raw_parts_mut(tx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX frame.
+    let rx_frame = unsafe {
+        core::slice::from_raw_parts_mut(rx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    if tx_ring.as_ptr() as u64 != tx_ring_win.base()
+        || rx_ring.as_ptr() as u64 != rx_ring_win.base()
+        || tx_frame.as_ptr() as u64 != tx_frame_win.base()
+        || rx_frame.as_ptr() as u64 != rx_frame_win.base()
+    {
+        return Err(LiveNicError::Frames);
+    }
+    tx_ring.fill(0);
+    rx_ring.fill(0);
+    rx_frame.fill(0);
+    tx_frame.fill(0xA5);
+    tx_frame[..6].copy_from_slice(LOOPBACK_FRAME_DST.as_bytes());
+    tx_frame[6] = 0x02;
+    tx_frame[12] = 0x08;
+    tx_frame[14..14 + NIC_RING_MAGIC.len()].copy_from_slice(NIC_RING_MAGIC);
+
+    // The settle binds the F4 budget at the call site: PIT millisecond wait
+    // for exactly the named constant, never a literal or a no-op.
+    let mut settle = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let mut clock = || unsafe { read_tsc_fenced() };
+    let outcome = run_loopback_probe(
+        &mut mmio,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        NIC_RING_RX_BUFFER_LEN,
+        &mut clock,
+        &mut settle,
+        NIC_RING_POLLS,
+    )
+    .map_err(LiveNicError::Bringup)?;
+
+    let magic_ok = outcome.rx_len as usize >= 14 + NIC_RING_MAGIC.len()
+        && rx_frame[14..14 + NIC_RING_MAGIC.len()] == *NIC_RING_MAGIC;
+    // Never leave the device enabled over frames the wrapper releases next.
+    reset_device(&mut mmio).map_err(LiveNicError::Bringup)?;
+    if !outcome.tx_done || !outcome.rx_done || outcome.rx_errors != 0 || !magic_ok {
+        return Err(LiveNicError::RxFrame);
+    }
+    Ok(LiveNicRing {
+        tx_done: outcome.tx_done,
+        rx_done: outcome.rx_done,
+        rx_len: outcome.rx_len,
+        rx_errors: outcome.rx_errors,
+        magic_ok,
+    })
+}
+
+/// S16 slice5m: drive [`live_nic_ring`] under a frame tracker and always
+/// return the DMA frames afterwards (mirrors the NVMe probe wrapper). A
+/// successful probe whose frames did not all come back becomes
+/// [`LiveNicError::FrameRelease`] so the gate fails closed on a leak.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_ring`]).
+#[cfg(not(test))]
+unsafe fn live_nic_ring_probe(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+) -> (Result<LiveNicRing, LiveNicError>, NvmeFree) {
+    let before = alloc.free_pages();
+    let mut frames = ProbeRuns::new();
+    let mut result = unsafe { live_nic_ring(info, alloc, &mut frames) };
+    let free = release_probe_frames(alloc, &mut frames, before);
+    if result.is_ok() && !free.ok() {
+        result = Err(LiveNicError::FrameRelease);
+    }
+    (result, free)
+}
+
+/// S16 slice5m: emit the live `NIC-RING` witness (see [`live_nic_ring`]).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_ring`]).
+#[cfg(not(test))]
+unsafe fn probe_live_nic_ring<E>(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    let (result, free) = unsafe { live_nic_ring_probe(info, alloc) };
+    write_nic_ring_line(result, free, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -6848,6 +7167,14 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // `NIC-HW ok=1 ... vid=0x8086 did=0x100e ...`; every refusal
                 // names its fail-closed class.
                 let _ = probe_live_nic::<Infallible>(&info, &mut emit);
+                // S16 slice5m: allocate TX/RX rings + frames from the same
+                // threaded allocator, mint ring specs from per-frame identity
+                // windows, settle the RCTL flush timer on the PIT, and run
+                // one broadcast PHY-loopback pair. Emits `NIC-RING ok=1
+                // tx=1 rx=1 ... frames=4 free=1` only when both descriptors
+                // complete, the RX magic lands at offset 14, and every frame
+                // is returned (the device is reset first).
+                let _ = probe_live_nic_ring::<Infallible>(&info, &mut alloc, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
@@ -11091,6 +11418,121 @@ mod tests {
         assert!(
             pin < bar0 && bar0 < mmio && mmio < status && status < emit,
             "the identity pin must precede BAR0/MMIO/status and the witness emit"
+        );
+    }
+
+    /// S16 slice5m (REVIEW #1337): bind the F4 settle at the live call site.
+    /// The host ordering test in `net` cannot prove the settle blocks
+    /// ~1200 ms (a no-op closure passes it), so pin source-side that the
+    /// closure passes BOTH `wait_pit_ms` and `NIC_RX_FLUSH_SETTLE_MS`, then
+    /// that the probe runs with broadcast frames minted from per-frame
+    /// identity windows, the RX magic is checked at offset 14, the device
+    /// is reset, and the wrapper releases every tracked frame before emit.
+    /// Needles via concat so this test's own source cannot self-match.
+    #[test]
+    fn live_nic_ring_binds_settle_broadcast_and_magic_check() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_ring("))
+            .expect("live_nic_ring must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_ring_probe("))
+            .expect("the live_nic_ring_probe wrapper must exist");
+        let body = &rest[..wrap_at];
+        let pin = body
+            .find(concat!("if !function.", "is_e1000()"))
+            .expect("the ring path must pin the e1000 identity");
+        let bar0 = body
+            .find(concat!(
+                "IdentityWindow::from_kernel_root(&root, function.",
+                "bar0, NIC_RING_BAR0_WINDOW"
+            ))
+            .expect("the ring path must mint the four-page BAR0 window");
+        let alloc_tx_ring = body
+            .find(concat!(
+                "let Some(tx_ring_phys) = frames.",
+                "alloc(alloc, 1)"
+            ))
+            .expect("the TX ring frame must come from the tracker");
+        let alloc_rx_ring = body
+            .find(concat!(
+                "let Some(rx_ring_phys) = frames.",
+                "alloc(alloc, 1)"
+            ))
+            .expect("the RX ring frame must come from the tracker");
+        let alloc_tx_frame = body
+            .find(concat!(
+                "let Some(tx_frame_phys) = frames.",
+                "alloc(alloc, 1)"
+            ))
+            .expect("the TX frame must come from the tracker");
+        let alloc_rx_frame = body
+            .find(concat!(
+                "let Some(rx_frame_phys) = frames.",
+                "alloc(alloc, 1)"
+            ))
+            .expect("the RX frame must come from the tracker");
+        let from_frame = body
+            .find(concat!("NicRingSpec::", "from_frame("))
+            .expect("ring specs must be minted via from_frame");
+        let broadcast = body
+            .find(concat!("LOOPBACK_", "FRAME_DST"))
+            .expect("the frame must be broadcast-addressed");
+        let settle = body
+            .find(concat!("wait_pit_ms(", "NIC_RX_FLUSH_SETTLE_MS)"))
+            .expect("the settle closure must wait NIC_RX_FLUSH_SETTLE_MS on the PIT");
+        let probe = body
+            .find(concat!("run_loopback_", "probe("))
+            .expect("the live path must run the loopback probe");
+        let magic = body
+            .find(concat!("rx_frame[14..14 + ", "NIC_RING_MAGIC.len()]"))
+            .expect("the RX magic must be checked at offset 14");
+        let reset = body
+            .find(concat!("reset_", "device(&mut mmio)"))
+            .expect("the device must be reset before its frames are released");
+        assert!(
+            pin < bar0
+                && bar0 < alloc_tx_ring
+                && alloc_tx_ring < alloc_rx_ring
+                && alloc_rx_ring < alloc_tx_frame
+                && alloc_tx_frame < alloc_rx_frame,
+            "identity pin -> BAR0 window -> four tracked frames must run in order"
+        );
+        assert!(
+            alloc_rx_frame < from_frame
+                && from_frame < broadcast
+                && broadcast < settle
+                && settle < probe
+                && probe < magic
+                && magic < reset,
+            "from_frame -> broadcast -> PIT settle -> probe -> RX magic -> reset must run in order"
+        );
+        // The wrapper must return every tracked frame, and `efi_main` must
+        // emit through it (a release-free success would leak DMA frames).
+        let wrap = &SRC[func + wrap_at..];
+        let emit_at = wrap
+            .find(concat!("unsafe fn ", "probe_live_nic_ring<E>("))
+            .expect("probe_live_nic_ring must exist");
+        let wrap_body = &wrap[..emit_at];
+        assert!(
+            wrap_body.contains(concat!(
+                "release_probe_",
+                "frames(alloc, &mut frames, before)"
+            )),
+            "the NIC ring wrapper must release via release_probe_frames"
+        );
+        let emit_body = &wrap[emit_at..];
+        assert!(
+            emit_body.contains(concat!("live_nic_ring_probe(", "info, alloc)")),
+            "probe_live_nic_ring must drive the tracked wrapper"
+        );
+        assert!(
+            SRC.contains(concat!(
+                "probe_live_nic_ring::<",
+                "Infallible>(&info, &mut alloc, &mut emit)"
+            )),
+            "efi_main must emit the NIC-RING witness over the threaded allocator"
         );
     }
 }

@@ -11178,3 +11178,49 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final decision:** merged as the F4 prerequisite for the live caller. Next:
   wire `live_nic_ring` with the settle closure, broadcast frame, and RX magic
   check, then one QEMU run must show `NIC-RING ok=1` / RX `ok=1`.
+
+## S16 slice5m: live e1000 ring loopback over DMA (board #126, 2026-12-12)
+
+- **Decision:** wire `live_nic_ring` in `boot-uefi`: locate the pinned e1000
+  over the MCFG ECAM rail, prove a four-page BAR0 window (the ring registers
+  at `0x2800`/`0x3800` sit outside the identity slice's first page), allocate
+  TX/RX ring + TX/RX frame pages through `ProbeRuns`, mint each ring spec via
+  `NicRingSpec::from_frame` over its own PAGE_SIZE `IdentityWindow`, fill a
+  64-byte broadcast frame carrying `BASEOS-NIC-RING!` at offset 14, and run
+  `run_loopback_probe` with the settle closure bound at the call site as
+  `wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS)`. Success requires both descriptor
+  completions, zero RX errors, and the RX magic at offset 14; the device is
+  reset before the wrapper returns the four frames via
+  `release_probe_frames`. Emits
+  `NIC-RING ok=1 tx=1 rx=1 len=<dec> err=0 frames=4 free=1` and hard-requires
+  it in `boot-uefi.ps1` with NIR-* negative cases in the gates test.
+- **Why:** REVIEW #1337 - slice5l left F4 correct but unproven: the settle
+  callback had no live caller, so a no-op or wrong-ms closure would silently
+  resurrect the dropped-frame bug. This slice binds the closure, the
+  broadcast addressing, the per-frame identity windows, and the RX-content
+  check in the one live path, and a source-lock test pins the order
+  pin -> BAR0 window -> four tracked frames -> `from_frame` -> broadcast ->
+  PIT settle -> probe -> RX magic at `[14..]` -> reset -> release.
+- **Alternatives:** reuse the one-page identity window (rejected: `RDBAL`/
+  `TDBAL`/doorbells are outside it); program `RAL0` for a unicast frame
+  (rejected: `0x5400` is outside even the four-page window; `RCTL.BAM` admits
+  broadcast); check only descriptor completion (rejected: a DD over the
+  wrong DMA target would pass; the magic pins the received bytes).
+- **Expected result:** one QEMU q35 boot with `-device e1000` shows
+  `NIC-RING ok=1 tx=1 rx=1 ... frames=4 free=1` and `UEFI BOOT PASS` with no
+  other gate regressed.
+- **Measured result (2026-12-12, Win11):** host `cargo test -p baseos-kernel
+  --lib` = 605 passed / 0 failed / 1 ignored; `cargo test -p
+  baseos-boot-uefi` = 89 passed (incl. the new source-lock test); `cargo fmt
+  --all -- --check` exit 0; `cargo clippy -p baseos-kernel --all-targets --
+  -D warnings` clean; x86_64-unknown-uefi build OK. Gates test 316/316 PASS
+  (10 new NIR cases). Live QEMU (q35, `-device e1000,netdev=nic0`):
+  `NIC-HW ok=1 bdf=24 bar0=0x81040000 vid=0x8086 did=0x100e ...` and
+  `NIC-RING ok=1 tx=1 rx=1 len=68 err=0 frames=4 free=1` (len=68 is the
+  device-reported RX length for the 64-byte frame incl. FCS); `UEFI BOOT
+  PASS`, no regressions.
+- **Final decision:** merged; F4 is now live-proven (the PIT settle expires
+  the flush timer and the looped frame lands with its magic intact), closing
+  REVIEW #1335 F4 / #1337. Next on #126: whatever the roadmap still owes for
+  the NIC slice (polling/interrupt servicing beyond the one-shot proof), or
+  move to the next roadmap sprint; #122 NVMe zero-copy remains backlog.

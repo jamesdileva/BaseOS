@@ -135,6 +135,7 @@ $nv = Get-Pat "nvmePat"
 $mc = Get-Pat "mcfgPat"
 $nh = Get-Pat "nvmeHwPat"
 $nic = Get-Pat "nicHwPat"
+$nring = Get-Pat "nicRingPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -362,6 +363,15 @@ if ((-not $nh.Contains('NVME-HW ok=1 stage=identify')) -or (-not $nh.Contains('p
 # line-terminal `(\s|$)` are all required.
 if (($nic -notlike '*NIC-HW ok=1 *') -or (-not $nic.Contains('vid=0x8086 did=0x100e')) -or (-not $nic.Contains('status=0x[0-9a-f]+(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-HW pattern missing ok=1/vid=0x8086/did=0x100e/status tightening: $nic)"
+  exit 1
+}
+# S16 slice5m (board #126): the live ring gate must bind ok=1 to both DD
+# completions, zero RX errors, and all four frames returned, so a TX-only
+# completion, a dropped loopback frame, or a leaked DMA frame cannot pass.
+# Literal space after `ok=1`, same-line completion fields, and the
+# line-terminal `free=1(\s|$)` are all required.
+if (($nring -notlike '*NIC-RING ok=1 *') -or (-not $nring.Contains('tx=1[ \t]rx=1')) -or (-not $nring.Contains('err=0[ \t]frames=4[ \t]free=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-RING pattern missing ok=1/tx=1/rx=1/err=0/frames=4/free=1 tightening: $nring)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -672,6 +682,16 @@ $cases = @(
   @("NIC-nostatus", $nic, "NIC-HW ok=1 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000`n", $false, "missing status fails"),
   @("NIC-ten", $nic, "NIC-HW ok=10 bdf=16 bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000 status=0x80080783`n", $false, "ok=10 fails"),
   @("NIC-split", $nic, "NIC-HW ok=1 bdf=16`n bar0=0xfe000000 vid=0x8086 did=0x100e class=0x2000000 status=0x80080783`n", $false, "newline-split fails"),
+  @("NIR-good", $nring, "NIC-RING ok=1 tx=1 rx=1 len=64 err=0 frames=4 free=1`n", $true, "live loopback ring witness passes"),
+  @("NIR-ok0", $nring, "NIC-RING ok=0 reason=rx-timeout`n", $false, "ok=0 fails fail-closed"),
+  @("NIR-tx0", $nring, "NIC-RING ok=1 tx=0 rx=1 len=64 err=0 frames=4 free=1`n", $false, "missing TX completion fails"),
+  @("NIR-rx0", $nring, "NIC-RING ok=1 tx=1 rx=0 len=64 err=0 frames=4 free=1`n", $false, "missing RX completion fails"),
+  @("NIR-err1", $nring, "NIC-RING ok=1 tx=1 rx=1 len=64 err=1 frames=4 free=1`n", $false, "nonzero RX errors fail"),
+  @("NIR-frames3", $nring, "NIC-RING ok=1 tx=1 rx=1 len=64 err=0 frames=3 free=1`n", $false, "short frame count fails"),
+  @("NIR-notfree", $nring, "NIC-RING ok=1 tx=1 rx=1 len=64 err=0 frames=4 free=0`n", $false, "unreleased frames fail"),
+  @("NIR-nolen", $nring, "NIC-RING ok=1 tx=1 rx=1 err=0 frames=4 free=1`n", $false, "missing device-written len fails"),
+  @("NIR-ten", $nring, "NIC-RING ok=10 tx=1 rx=1 len=64 err=0 frames=4 free=1`n", $false, "ok=10 fails"),
+  @("NIR-split", $nring, "NIC-RING ok=1 tx=1 rx=1`n len=64 err=0 frames=4 free=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
