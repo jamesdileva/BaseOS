@@ -11224,3 +11224,82 @@ Format per entry (per `implementation-guide.md` §31):
   REVIEW #1335 F4 / #1337. Next on #126: whatever the roadmap still owes for
   the NIC slice (polling/interrupt servicing beyond the one-shot proof), or
   move to the next roadmap sprint; #122 NVMe zero-copy remains backlog.
+
+## S16 residual: sustained polling burst, packet-loss witness, NIC-SVC gate (board #128, 2026-12-12)
+
+- **Decision:** add `run_loopback_burst` to `net.rs`: one bring-up (order
+  `mask_irq -> TIPG -> link -> RX ring+tail -> TX ring -> enable receiver ->
+  settle -> PHY loopback -> enable transmitter`), then service `frame_count`
+  sequential TX/RX frames on descriptor slots `0..frame_count`, polling each
+  TX then RX descriptor to `DD` before ringing the next tail. Each RX slot is
+  pre-armed pointing at the one shared `rx_buffer` (the caller reuses a single
+  TX/RX frame pair because every frame is inspected before the next is rung).
+  A frame is clean only when TX reported `DD`, RX `DD` has no error bits, the
+  device length is within `[tx_len, rx_len]`, and `expected_magic` sits at
+  offset 14; a `DD` over the wrong DMA target therefore counts as `lost`, not
+  a pass. The burst returns a counted `NicBurstOutcome`
+  (`attempted/tx_ok/rx_ok/lost/rx_errors/polls/elapsed/last_rx_len`), stops at
+  the first lost frame, best-effort resets, and reports `Ok` with `lost > 0`
+  so a partial burst is witnessed instead of folded into a bare error token.
+  Wire it into `live_nic_ring` after the one-shot probe (re-zeroing the RX
+  buffer first so no one-shot byte can satisfy the burst magic), bounded by
+  `NIC_SVC_FRAMES = 8`, and emit
+  `NIC-SVC ok=1 tx=8 rx=8 len=<dec> err=0 lost=0 polls=<dec> ticks=<dec> frames=4 free=1`.
+  `boot-uefi.ps1` now hard-requires the `NIC-SVC` line (shape-only on
+  `len`/`polls`/`ticks`, exact on `tx=8 rx=8 lost=0 err=0 frames=4 free=1`),
+  with ten `NSVC-*` negative cases in the gates test. Fold in REVIEW #1341 F1:
+  a post-ring `reset_device` failure now maps to `LiveNicError::ResetFailed`
+  and the wrapper leaks the tracked frames fail-closed (`free=0`) instead of
+  releasing pages the device may still DMA into.
+- **Why:** #126 proved only a one-shot loopback; roadmap S16 still owed
+  service beyond one shot, a packet-loss witness, and a CPU-overhead metric.
+  A sustained polling service is the smallest end-to-end alternative to
+  interrupt servicing on the masked-IRQ boot path, and counting `lost`
+  against a fake device plus a fail-closed live gate turns packet loss into a
+  witnessed, falsifiable number rather than a claim.
+- **PHY-loopback-vs-wire decision:** accepted PHY loopback as the S16
+  TX/RX proof. **Why:** QEMU e1000 PHY loopback drives the real TX/RX
+  descriptor engines, doorbells, and DMA into the guest buffer and the device
+  writes the completion length (`len=68` = 64-byte frame + FCS), so the
+  descriptor/DMA path under test is identical to wire RX except for the media;
+  a wire peer needs a second QEMU/host endpoint and a socket/tap backend that
+  the bare-metal boot gate has no peer for. **Alternatives:** (a) `-netdev
+  socket` with a second QEMU peer (rejected this slice: new harness + peer
+  process, out of a boot-gate slice); (b) `-netdev user` self-echo (rejected:
+  QEMU user-net does not loop a device's own frames back to it); (c) block on a
+  wire peer before closing S16 (rejected: serializes the sprint on harness
+  work). **Final:** loopback is the accepted S16 receive/transmit proof; a
+  wire-peer TX/RX slice is recorded as explicit residual, not silently
+  claimed.
+- **Scope recorded (REVIEW #1343 R2):** the burst is one bring-up over eight
+  sequential frames reusing one TX/RX buffer pair on slots `0..8`. It proves
+  clean sequential completion and honest drop counting against a fake device;
+  it does **not** exercise ring wrap (8 stays below the ring descriptor
+  count), concurrent TX/RX pressure, overwrite-before-poll on distinct
+  buffers, or a wire peer. Those remain explicit #128 residual.
+- **CPU overhead (first measurement):** the burst reports `polls` (total
+  descriptor polls in the service loop, 2 per clean frame = 16 for 8 frames)
+  and `ticks` (service-loop elapsed in `rdtsc` units, bring-up/settle/reset
+  excluded) from live QEMU. This is a first CPU-overhead witness; the
+  roadmap's before/after comparison (e.g. per-frame bring-up vs one shared
+  bring-up) is still owed and remains #128 residual.
+- **Expected result:** host `run_loopback_burst` tests pin clean-burst counts
+  (`attempted=4 tx=4 rx=4 lost=0 polls=8`), drop-at-slot-1
+  (`attempted=2 tx=2 rx=1 lost=1 polls=2+1+3`), magic-mismatch
+  (`rx_errors=1 lost=1`), and bad-geometry refusal without ringing the tail;
+  the source-lock pins burst-after-probe, `NIC_SVC_FRAMES`, `ResetFailed`, the
+  `NIC-SVC` line, and the fail-closed leak before release. One QEMU q35 boot
+  shows `NIC-SVC ok=1` with `UEFI BOOT PASS`.
+- **Measured result (2026-12-12, Win11):** host `cargo test -p baseos-kernel
+  net::` = 73 passed / 0 failed (4 new burst tests); `cargo test -p
+  baseos-boot-uefi` = 90 passed (incl. the new source-lock test); `cargo fmt
+  --all -- --check` exit 0; `cargo clippy -p baseos-kernel --all-targets --
+  -D warnings` clean; x86_64-unknown-uefi build OK; gates test 326/326 PASS
+  (10 new `NSVC-*` cases). Live QEMU (q35, `-device e1000,netdev=nic0`):
+  `NIC-SVC ok=1 tx=8 rx=8 len=68 err=0 lost=0 polls=16 ticks=2847168
+  frames=4 free=1`; `UEFI BOOT PASS`, no regressions.
+- **Final decision:** merged as the #128 polling-service + packet-loss slice
+  with the NIC-SVC gate. #128 stays open for the remaining residual: the
+  before/after CPU-overhead comparison, the ring-wrap/concurrency and
+  wire-peer TX/RX slices, and the explicit IRQ-servicing alternative. #122
+  NVMe zero-copy remains backlog.
