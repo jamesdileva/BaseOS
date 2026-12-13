@@ -3379,7 +3379,11 @@ mod tests {
         rig
     }
 
-    fn burst_device(rig: &mut BurstRig, drop_slot: Option<u32>, corrupt_magic: bool) -> BurstDevice {
+    fn burst_device(
+        rig: &mut BurstRig,
+        drop_slot: Option<u32>,
+        corrupt_magic: bool,
+    ) -> BurstDevice {
         let mut regs = std::collections::BTreeMap::new();
         regs.insert(E1000_REG_STATUS, E1000_STATUS_LU);
         regs.insert(E1000_REG_CTRL, 0);
@@ -3396,10 +3400,10 @@ mod tests {
     }
 
     fn burst_specs(rig: &BurstRig) -> (NicRingSpec, NicRingSpec) {
-        let tx = NicRingSpec::from_buffer(identity_window_for(&rig.tx_ring.0), &rig.tx_ring.0)
-            .unwrap();
-        let rx = NicRingSpec::from_buffer(identity_window_for(&rig.rx_ring.0), &rig.rx_ring.0)
-            .unwrap();
+        let tx =
+            NicRingSpec::from_buffer(identity_window_for(&rig.tx_ring.0), &rig.tx_ring.0).unwrap();
+        let rx =
+            NicRingSpec::from_buffer(identity_window_for(&rig.rx_ring.0), &rig.rx_ring.0).unwrap();
         (tx, rx)
     }
 

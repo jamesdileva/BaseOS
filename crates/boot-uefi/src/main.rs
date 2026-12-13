@@ -65,9 +65,9 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
-    find_nic, read_nic_identity, reset_device, run_loopback_burst, run_loopback_probe, write_nic_line,
-    NicBringupError,
-    NicDiscoveryError, NicIdentity, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
+    find_nic, read_nic_identity, reset_device, run_loopback_burst, run_loopback_probe,
+    write_nic_line, NicBringupError, NicDiscoveryError, NicIdentity, NicRingSpec,
+    LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -11671,10 +11671,7 @@ mod tests {
             .find(concat!("NIC_SVC_", "FRAMES"))
             .expect("the burst must be bounded by NIC_SVC_FRAMES")
             + burst;
-        assert!(
-            burst < frames,
-            "the burst call must pass NIC_SVC_FRAMES"
-        );
+        assert!(burst < frames, "the burst call must pass NIC_SVC_FRAMES");
         assert!(
             body.contains(concat!("LiveNicError::", "ResetFailed")),
             "a failed reset after armed rings must map to ResetFailed"
@@ -11696,7 +11693,10 @@ mod tests {
             .find(concat!("LiveNicError::", "ResetFailed"))
             .expect("the wrapper must special-case ResetFailed");
         let release = wrap_body
-            .find(concat!("release_probe_", "frames(alloc, &mut frames, before)"))
+            .find(concat!(
+                "release_probe_",
+                "frames(alloc, &mut frames, before)"
+            ))
             .expect("the wrapper must still release on non-ResetFailed paths");
         assert!(
             leak < release && wrap_body.contains("released: false"),
