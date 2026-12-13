@@ -386,11 +386,12 @@ if (($nsvc -notlike '*NIC-SVC ok=1 *') -or (-not $nsvc.Contains('tx=8[ \t]rx=8')
   exit 1
 }
 # S16 residual (board #128): the live loss-injection gate must bind ok=1 to one
-# transmitted / none accepted / exactly one lost frame, so a clean burst
-# (lost=0) or an over-count cannot pass as the negative. Literal space after
-# `ok=1` stops `ok=10`; `err` is shape-only; `(\s|$)` ends the line.
-if (($nloss -notlike '*NIC-LOSS ok=1 *') -or (-not $nloss.Contains('tx=1[ \t]rx=0[ \t]lost=1[ \t]err=\d+(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NIC-LOSS pattern missing ok=1/tx=1/rx=0/lost=1/err tightening: $nloss)"
+# transmitted / none accepted / exactly one lost frame AND a nonzero RX-error
+# count, so a clean burst (lost=0), an over-count, or a true RX-timeout drop
+# (err=0) cannot pass as the content-mismatch negative (REVIEW #1350 F1).
+# Literal space after `ok=1` stops `ok=10`; `(\s|$)` ends the line.
+if (($nloss -notlike '*NIC-LOSS ok=1 *') -or (-not $nloss.Contains('tx=1[ \t]rx=0[ \t]lost=1[ \t]err=[1-9]\d*(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-LOSS pattern missing ok=1/tx=1/rx=0/lost=1/err>0 tightening: $nloss)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -724,6 +725,7 @@ $cases = @(
   @("NLOSS-good", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1`n", $true, "live loss-injection witness passes"),
   @("NLOSS-ok0", $nloss, "NIC-LOSS ok=0 tx=1 rx=0 lost=1 err=1`n", $false, "ok=0 fails fail-closed"),
   @("NLOSS-lost0", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=0 err=0`n", $false, "a clean burst (lost=0) is not a loss witness"),
+  @("NLOSS-err0", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=0`n", $false, "a true RX drop (err=0) is not the content-mismatch witness"),
   @("NLOSS-rx1", $nloss, "NIC-LOSS ok=1 tx=1 rx=1 lost=1 err=1`n", $false, "an accepted frame fails the negative"),
   @("NLOSS-tx0", $nloss, "NIC-LOSS ok=1 tx=0 rx=0 lost=1 err=1`n", $false, "missing TX completion fails"),
   @("NLOSS-lost2", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=2 err=2`n", $false, "loss over-count fails"),

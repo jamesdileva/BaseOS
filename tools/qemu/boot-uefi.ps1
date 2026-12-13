@@ -536,11 +536,12 @@ if ($serialText -and $serialText.Contains($marker)) {
   $nicSvcPat = "NIC-SVC ok=1 tx=8[ \t]rx=8[ \t]len=\d+[ \t]err=0[ \t]lost=0[ \t]polls=\d+[ \t]ticks=\d+[ \t]frames=4[ \t]free=1(\s|$)"
   # S16 residual (board #128): a deliberate live loss-injection burst whose
   # expected magic differs from the looped-back frame must witness the
-  # `lost > 0` counting path on real hardware. Value gate: literal space after
-  # `ok=1` stops `ok=10`; `tx=1 rx=0 lost=1` pin one transmitted, none accepted,
-  # exactly one lost; `err` stays a shape field (the content mismatch also
-  # increments it). `(\s|$)` ends the line.
-  $nicLossPat = "NIC-LOSS ok=1 tx=1[ \t]rx=0[ \t]lost=1[ \t]err=\d+(\s|$)"
+  # content-mismatch counting path on real hardware. Value gate: literal space
+  # after `ok=1` stops `ok=10`; `tx=1 rx=0 lost=1` pin one transmitted, none
+  # accepted, exactly one lost; `err=[1-9]\d*` requires the mismatch to have
+  # bumped the RX-error counter, so a true RX-timeout drop (which leaves
+  # `err=0`) cannot satisfy the witness (REVIEW #1350 F1). `(\s|$)` ends it.
+  $nicLossPat = "NIC-LOSS ok=1 tx=1[ \t]rx=0[ \t]lost=1[ \t]err=[1-9]\d*(\s|$)"
   # S13 slice5b (board #98, closes REVIEW #1201 F3 at the live call site): the
   # boot must create an I/O queue over the persisted admin queue and complete a
   # real Read of LBA 0 whose DMA buffer starts with the seeded magic. Value

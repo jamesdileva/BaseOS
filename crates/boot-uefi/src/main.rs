@@ -6660,8 +6660,10 @@ struct LiveNicRing {
 /// err=<dec>`. `NIC-RING ok=1` requires both completions, the RX magic at
 /// offset 14, zero RX errors, and every DMA frame returned; `NIC-SVC ok=1`
 /// additionally requires all [`NIC_SVC_FRAMES`] burst frames clean with a
-/// nonzero poll/tick count; `NIC-LOSS ok=1` requires the negative to land —
-/// one frame transmitted, none accepted, exactly one lost; any failure prints
+/// nonzero poll/tick count; `NIC-LOSS ok=1` requires the wrong-magic negative
+/// to land — one frame transmitted, none accepted, exactly one lost, and a
+/// nonzero RX-error count, so an RX-timeout/drop (which leaves `err=0`) cannot
+/// stand in for the content-mismatch branch; any failure prints
 /// `NIC-RING ok=0 reason=<token>` fail-closed.
 #[cfg(not(test))]
 fn write_nic_ring_line<E>(
@@ -6716,8 +6718,11 @@ fn write_nic_ring_line<E>(
             write_str(emit, " free=")?;
             write_u64_dec(emit, u64::from(free.ok()))?;
             write_str(emit, "\n")?;
-            let loss_ok =
-                ring.loss_tx == 1 && ring.loss_rx == 0 && ring.loss_lost == 1 && free.ok();
+            let loss_ok = ring.loss_tx == 1
+                && ring.loss_rx == 0
+                && ring.loss_lost == 1
+                && ring.loss_err > 0
+                && free.ok();
             write_str(emit, "NIC-LOSS ok=")?;
             write_u64_dec(emit, u64::from(loss_ok))?;
             write_str(emit, " tx=")?;
@@ -11801,8 +11806,12 @@ mod tests {
             burst < magic && magic < frame_count,
             "run_loopback_burst(.. NIC_LOSS_MAGIC, 1, ..) must run after the clean burst"
         );
+        let magic_to_count: std::string::String = body[magic..frame_count]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(
-            body[magic..frame_count].contains("NIC_LOSS_MAGIC,\n        1,"),
+            magic_to_count.contains(concat!("NIC_LOSS_", "MAGIC,1,")),
             "the loss burst must attempt exactly one frame"
         );
         assert!(

@@ -11363,3 +11363,27 @@ Format per entry (per `implementation-guide.md` §31):
   clean (no new warnings).
 - **Final:** live lost-counting is witnessed; #128 stays active for the true
   RX-disabled drop, calibrated CPU-overhead, IRQ servicing, ring-wrap/wire-peer.
+
+## S16 residual: NIC-LOSS witness binds the content-mismatch branch (REVIEW #1350 F1, board #128, 2026-12-12)
+
+- **What:** REVIEW #1350 F1: the `NIC-LOSS` gate pattern accepted `err=0`, so it
+  could not distinguish the wrong-magic content-mismatch branch (which bumps
+  `rx_errors`) from a true RX-timeout/drop (which leaves `err=0`). Tightened the
+  witness on both sides: the guest `loss_ok` now also requires `loss_err > 0`,
+  and `$nicLossPat` / the gate self-test pin `err=[1-9]\d*`. Added `NLOSS-err0`
+  (lost=1, err=0) as a fail-closed negative. Also made the source-text assertion
+  whitespace-tolerant (F2) so it no longer keys on exact rustfmt indentation.
+- **Why:** the commit/worklog claim "witnesses the content-mismatch branch" was
+  stronger than what the gate enforced; the fix makes the enforced gate match
+  the claim instead of re-wording it.
+- **Alternatives:** reword the witness/comments to "mismatch or drop" — rejected,
+  that surrenders the specific branch coverage the slice exists for.
+- **Expected:** live boot still prints `NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1`;
+  a hypothetical err=0 drop now fails the gate.
+- **Measured:** gates self-test 335/335 (was 334, +NLOSS-err0); boot-uefi host
+  tests 91/91; `cargo fmt --all -- --check` clean. Live QEMU boot not re-run this
+  slice (host-verifiable gate change only); value path unchanged on the real device.
+- **Final:** the live witness now proves the content-mismatch lost-count path,
+  not merely a live `lost>0`. #128 stays active for the true RX-disabled drop,
+  calibrated CPU-overhead, IRQ servicing, ring-wrap/wire-peer (F2 redundant
+  `reset_device` left as documented-harmless defensive reset).
