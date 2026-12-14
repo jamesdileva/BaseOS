@@ -11391,3 +11391,43 @@ Format per entry (per `implementation-guide.md` §31):
   not merely a live `lost>0`. #128 stays active for the true RX-disabled drop,
   calibrated CPU-overhead, IRQ servicing, ring-wrap/wire-peer (F2 redundant
   `reset_device` left as documented-harmless defensive reset).
+
+## S16 residual: live RX-disabled device-drop witness (board #129, 2026-12-13)
+
+- **What:** wired the kernel-side `run_rx_disabled_drop` probe (committed in
+  `024edb4`) into the live NIC path. After the loss burst, `live_nic_ring` now
+  enables the receiver, reads `RCTL.EN` back (must be set), disables it, reads
+  it back again (must be clear), sends the good-magic frame, and proves the
+  armed RX descriptor stayed untouched (`DD=0`, no error bits); it then
+  re-enables the receiver and re-sends the identical frame, which must land.
+  New `LiveNicRing` drop fields feed a new witness
+  `NIC-DROP ok=<0|1> en=<0|1> dis=<0|1> tx=<0|1> dd=<0|1> acc=<0|1> err=<dec>
+  ptx=<0|1> prx=<0|1> pacc=<0|1>`; `ok=1` requires the full `passed()`
+  conjunction plus all DMA frames returned. Extended `$nicDropPat` in
+  `boot-uefi.ps1`, added the `NIC-DROP` gate row + PASS/MISSING summaries, and
+  added the `NDROP-*` self-test battery (ok=0, en=0, dis=1, tx=0, dd=1, acc=1,
+  err=1, ptx=0, prx=0, pacc=0, ok=10, newline-split all fail-closed) plus a
+  boot-uefi source-lock test that the call runs after the loss burst and
+  expects the good magic.
+- **Why:** REVIEW #1357 established that `lost=1 err=1` from the wrong-magic
+  injection proves the content-mismatch counting branch, not a real device
+  drop; "no RX completion" alone is indistinguishable from an RX timeout. This
+  slice gives the DoD packet-loss line a live, falsifiable device-drop witness
+  where the negative is attributable to `RCTL.EN=0` alone.
+- **Alternatives:** (a) keep the wrong-magic injection as the only live loss
+  proof — rejected: it never clears `RCTL.EN`; (b) infer the drop from a
+  timeout — rejected: same `err=0` ambiguity the kernel probe exists to avoid.
+  Chose the enabled-then-disabled readback plus after-re-enable positive, which
+  brackets the negative on both sides.
+- **Expected:** live boot prints `NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0
+  err=0 ptx=1 prx=1 pacc=1` after `NIC-LOSS`.
+- **Measured:** QEMU q35 e1000 boot PASS with exactly that line; boot-uefi host
+  tests 92/92 (+1 source-lock); gate self-test 348/348 (+13 `NDROP-*`);
+  `cargo fmt --all -- --check` clean; `cargo clippy -p baseos-kernel
+  --all-targets -- -D warnings` and
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings`
+  both exit 0.
+- **Final:** the live NIC path now witnesses a true RX-disabled drop on
+  hardware, closing the last loss-model gap from #128/#129. Remaining #128
+  work: calibrated CPU overhead (`>ticks`), IRQ servicing, ring-wrap/
+  concurrency, and wire-peer send/receive.

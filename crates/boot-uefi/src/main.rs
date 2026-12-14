@@ -66,8 +66,8 @@ use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
     find_nic, read_nic_identity, reset_device, run_loopback_burst, run_loopback_probe,
-    write_nic_line, NicBringupError, NicDiscoveryError, NicIdentity, NicRingSpec,
-    LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
+    run_rx_disabled_drop, write_nic_line, NicBringupError, NicDiscoveryError, NicIdentity,
+    NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -6650,6 +6650,15 @@ struct LiveNicRing {
     loss_rx: u32,
     loss_lost: u32,
     loss_err: u32,
+    drop_en_before: bool,
+    drop_en_after: bool,
+    drop_tx: bool,
+    drop_rx_dd: bool,
+    drop_accepted: bool,
+    drop_err: u8,
+    drop_pos_tx: bool,
+    drop_pos_rx: bool,
+    drop_pos_accepted: bool,
 }
 
 /// Emit `NIC-RING ok=<0|1> tx=<0|1> rx=<0|1> len=<dec> err=<dec>
@@ -6657,13 +6666,19 @@ struct LiveNicRing {
 /// `NIC-SVC ok=<0|1> tx=<dec> rx=<dec> len=<dec> err=<dec> lost=<dec>
 /// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`, then the live
 /// loss-injection witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec> lost=<dec>
-/// err=<dec>`. `NIC-RING ok=1` requires both completions, the RX magic at
+/// err=<dec>`, then the RX-disabled drop witness `NIC-DROP ok=<0|1> en=<0|1>
+/// dis=<0|1> tx=<0|1> dd=<0|1> acc=<0|1> err=<dec> ptx=<0|1> prx=<0|1>
+/// pacc=<0|1>`. `NIC-RING ok=1` requires both completions, the RX magic at
 /// offset 14, zero RX errors, and every DMA frame returned; `NIC-SVC ok=1`
 /// additionally requires all [`NIC_SVC_FRAMES`] burst frames clean with a
 /// nonzero poll/tick count; `NIC-LOSS ok=1` requires the wrong-magic negative
 /// to land — one frame transmitted, none accepted, exactly one lost, and a
 /// nonzero RX-error count, so an RX-timeout/drop (which leaves `err=0`) cannot
-/// stand in for the content-mismatch branch; any failure prints
+/// stand in for the content-mismatch branch; `NIC-DROP ok=1` requires the
+/// enabled-then-disabled receiver readback (`en=1 dis=0`) to bracket a frame
+/// the device transmitted but that left the armed RX descriptor untouched with
+/// no error bits, plus the after-re-enable positive (`ptx=1 prx=1 pacc=1`), so
+/// the drop is attributable to `RCTL.EN=0` alone. Any failure prints
 /// `NIC-RING ok=0 reason=<token>` fail-closed.
 #[cfg(not(test))]
 fn write_nic_ring_line<E>(
@@ -6733,6 +6748,37 @@ fn write_nic_ring_line<E>(
             write_u64_dec(emit, u64::from(ring.loss_lost))?;
             write_str(emit, " err=")?;
             write_u64_dec(emit, u64::from(ring.loss_err))?;
+            write_str(emit, "\n")?;
+            let drop_ok = ring.drop_en_before
+                && !ring.drop_en_after
+                && ring.drop_tx
+                && !ring.drop_rx_dd
+                && !ring.drop_accepted
+                && ring.drop_err == 0
+                && ring.drop_pos_tx
+                && ring.drop_pos_rx
+                && ring.drop_pos_accepted
+                && free.ok();
+            write_str(emit, "NIC-DROP ok=")?;
+            write_u64_dec(emit, u64::from(drop_ok))?;
+            write_str(emit, " en=")?;
+            write_u64_dec(emit, u64::from(ring.drop_en_before))?;
+            write_str(emit, " dis=")?;
+            write_u64_dec(emit, u64::from(ring.drop_en_after))?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(ring.drop_tx))?;
+            write_str(emit, " dd=")?;
+            write_u64_dec(emit, u64::from(ring.drop_rx_dd))?;
+            write_str(emit, " acc=")?;
+            write_u64_dec(emit, u64::from(ring.drop_accepted))?;
+            write_str(emit, " err=")?;
+            write_u64_dec(emit, u64::from(ring.drop_err))?;
+            write_str(emit, " ptx=")?;
+            write_u64_dec(emit, u64::from(ring.drop_pos_tx))?;
+            write_str(emit, " prx=")?;
+            write_u64_dec(emit, u64::from(ring.drop_pos_rx))?;
+            write_str(emit, " pacc=")?;
+            write_u64_dec(emit, u64::from(ring.drop_pos_accepted))?;
             write_str(emit, "\n")
         }
         Err(err) => {
@@ -6983,6 +7029,38 @@ unsafe fn live_nic_ring(
     if reset_device(&mut mmio).is_err() {
         return Err(LiveNicError::ResetFailed);
     }
+
+    // Live RX-disabled drop witness (board #129): enable the receiver, prove it
+    // stuck, disable it, prove that stuck, then send the good-magic frame the
+    // device would otherwise loop back. A disabled receiver must leave the
+    // armed RX descriptor untouched (no DD, no error bits), and the identical
+    // frame must land after the receiver is re-enabled — so the negative is
+    // attributable to RCTL.EN=0 alone (REVIEW #1357), not to an RX timeout,
+    // which also leaves err=0.
+    rx_frame.fill(0);
+    let mut settle_drop = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let mut clock_drop = || unsafe { read_tsc_fenced() };
+    let drop = match run_rx_disabled_drop(
+        &mut mmio,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        rx_frame,
+        NIC_RING_RX_BUFFER_LEN,
+        NIC_RING_MAGIC,
+        &mut clock_drop,
+        &mut settle_drop,
+        NIC_RING_POLLS,
+    ) {
+        Ok(drop) => drop,
+        Err(err) => return Err(LiveNicError::Bringup(err)),
+    };
     Ok(LiveNicRing {
         tx_done: outcome.tx_done,
         rx_done: outcome.rx_done,
@@ -7000,6 +7078,15 @@ unsafe fn live_nic_ring(
         loss_rx: loss.rx_ok,
         loss_lost: loss.lost,
         loss_err: loss.rx_errors,
+        drop_en_before: drop.rctl_en_before_disable,
+        drop_en_after: drop.rctl_en_after_disable,
+        drop_tx: drop.tx_done,
+        drop_rx_dd: drop.rx_dd,
+        drop_accepted: drop.rx_accepted,
+        drop_err: drop.rx_errors,
+        drop_pos_tx: drop.positive_tx_done,
+        drop_pos_rx: drop.positive_rx_done,
+        drop_pos_accepted: drop.positive_accepted,
     })
 }
 
@@ -11825,6 +11912,59 @@ mod tests {
                     .expect("NIC-LOSS witness present")
                     .contains(field),
                 "the NIC-LOSS witness must carry the {field} field"
+            );
+        }
+    }
+
+    /// S16 residual (board #129): the live path must run the RX-disabled drop
+    /// witness after the loss burst, carrying the good-magic frame and a real
+    /// poll bound, so `RCTL.EN=0` drops a frame the loopback would otherwise
+    /// deliver. The `NIC-DROP` witness must carry the enabled/disabled
+    /// readback, the negative descriptor and error fields, and the
+    /// after-re-enable positive.
+    #[test]
+    fn live_nic_drop_witness_binds_rx_disable_and_positive() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_ring("))
+            .expect("live_nic_ring must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_ring_probe("))
+            .expect("the live_nic_ring_probe wrapper must exist");
+        let body = &rest[..wrap_at];
+        let drop_at = body
+            .find(concat!("run_rx_disabled_", "drop("))
+            .expect("the live path must run the RX-disabled drop witness");
+        let loss_at = body
+            .find(concat!("NIC_LOSS_", "MAGIC"))
+            .expect("the loss burst must still run");
+        assert!(
+            loss_at < drop_at,
+            "the RX-disabled drop witness must run after the loss burst"
+        );
+        let call_end = body[drop_at..]
+            .find(concat!("NIC_RING_", "POLLS", ","))
+            .map(|at| drop_at + at)
+            .expect("the drop witness must pass NIC_RING_POLLS");
+        let call: std::string::String = body[drop_at..call_end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            call.contains(concat!("NIC_RING_", "MAGIC,")),
+            "the drop witness must expect the good loopback magic for its after-positive"
+        );
+        let witness = SRC
+            .split(concat!("\"NIC-", "DROP ok=\""))
+            .nth(1)
+            .expect("the NIC-DROP witness must be emitted");
+        for field in [
+            " en=", " dis=", " tx=", " dd=", " acc=", " err=", " ptx=", " prx=", " pacc=",
+        ] {
+            assert!(
+                witness.contains(field),
+                "the NIC-DROP witness must carry the {field} field"
             );
         }
     }

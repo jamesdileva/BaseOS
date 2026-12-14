@@ -138,6 +138,7 @@ $nic = Get-Pat "nicHwPat"
 $nring = Get-Pat "nicRingPat"
 $nsvc = Get-Pat "nicSvcPat"
 $nloss = Get-Pat "nicLossPat"
+$ndrop = Get-Pat "nicDropPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -392,6 +393,17 @@ if (($nsvc -notlike '*NIC-SVC ok=1 *') -or (-not $nsvc.Contains('tx=8[ \t]rx=8')
 # Literal space after `ok=1` stops `ok=10`; `(\s|$)` ends the line.
 if (($nloss -notlike '*NIC-LOSS ok=1 *') -or (-not $nloss.Contains('tx=1[ \t]rx=0[ \t]lost=1[ \t]err=[1-9]\d*(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-LOSS pattern missing ok=1/tx=1/rx=0/lost=1/err>0 tightening: $nloss)"
+  exit 1
+}
+# S16 residual (board #129): the true RX-disabled drop gate must bind ok=1 to
+# the measured enabled-then-disabled RCTL.EN readback (`en=1 dis=0`), a
+# transmitted frame that left the armed RX descriptor untouched (`tx=1 dd=0
+# acc=0 err=0`), and the after-re-enable positive (`ptx=1 prx=1 pacc=1`), so a
+# disable write that did not stick, an RX completion while disabled, a
+# timeout/no-TX, or a missing positive all fail. Literal space after `ok=1`
+# stops `ok=10`; `(\s|$)` ends the line.
+if (($ndrop -notlike '*NIC-DROP ok=1 *') -or (-not $ndrop.Contains('en=1[ \t]dis=0[ \t]tx=1[ \t]dd=0[ \t]acc=0[ \t]err=0[ \t]ptx=1[ \t]prx=1[ \t]pacc=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-DROP pattern missing ok=1/en=1/dis=0/tx=1/dd=0/acc=0/err=0/ptx=1/prx=1/pacc=1 tightening: $ndrop)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -731,6 +743,19 @@ $cases = @(
   @("NLOSS-lost2", $nloss, "NIC-LOSS ok=1 tx=1 rx=0 lost=2 err=2`n", $false, "loss over-count fails"),
   @("NLOSS-ten", $nloss, "NIC-LOSS ok=10 tx=1 rx=0 lost=1 err=1`n", $false, "ok=10 fails"),
   @("NLOSS-split", $nloss, "NIC-LOSS ok=1 tx=1 rx=0`n lost=1 err=1`n", $false, "newline-split fails"),
+  @("NDROP-good", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $true, "live RX-disabled drop witness passes"),
+  @("NDROP-ok0", $ndrop, "NIC-DROP ok=0 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "ok=0 fails fail-closed"),
+  @("NDROP-en0", $ndrop, "NIC-DROP ok=1 en=0 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "an enable that did not stick fails"),
+  @("NDROP-dis1", $ndrop, "NIC-DROP ok=1 en=1 dis=1 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "a disable that did not stick fails"),
+  @("NDROP-tx0", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=0 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "missing TX completion fails"),
+  @("NDROP-dd1", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=1 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "an RX completion while disabled fails"),
+  @("NDROP-acc1", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=1 err=0 ptx=1 prx=1 pacc=1`n", $false, "an accepted frame fails the drop"),
+  @("NDROP-err1", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=1 ptx=1 prx=1 pacc=1`n", $false, "nonzero RX error bits fail"),
+  @("NDROP-ptx0", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=0 prx=1 pacc=1`n", $false, "missing after-positive TX fails"),
+  @("NDROP-prx0", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=0 pacc=1`n", $false, "missing after-positive RX fails"),
+  @("NDROP-pacc0", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=0`n", $false, "an after-positive that did not land cannot attribute the drop"),
+  @("NDROP-ten", $ndrop, "NIC-DROP ok=10 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "ok=10 fails"),
+  @("NDROP-split", $ndrop, "NIC-DROP ok=1 en=1 dis=0`n tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
