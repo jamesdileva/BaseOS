@@ -1558,6 +1558,16 @@ pub fn enable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError
     write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE)
 }
 
+/// Clear `RCTL.EN` while preserving the other receive bits, so an
+/// enabled-then-disabled receiver is exercised rather than a never-enabled one.
+///
+/// The caller MUST read `RCTL` back after this write (the [`run_rx_disabled_drop`]
+/// witness does) because a write that silently did not stick must not be
+/// mistaken for a disabled receiver.
+pub fn disable_receiver<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_RCTL, E1000_RCTL_VALUE & !E1000_RCTL_EN)
+}
+
 /// Put the transceiver into internal PHY loopback by writing `BMCR.LOOPBACK`
 /// (`0x4000`) to MII register 0 of PHY address 1 over `MDIC`.
 ///
@@ -1843,6 +1853,25 @@ fn poll_rx_slot(
         core::hint::spin_loop();
     }
     Err(NicBringupError::RxTimeout)
+}
+
+/// Poll an RX slot for the whole bound and report whether the device ever set
+/// `DD` (rather than failing on a timeout). A disabled receiver must leave the
+/// descriptor untouched, so "no `DD` by the end of the bound" is the positive
+/// drop evidence and a `DD` is the failure; see [`run_rx_disabled_drop`].
+fn poll_rx_until_dd(
+    ring: &[u8],
+    slot: usize,
+    limit: u32,
+) -> Result<Option<RxDescriptor>, NicBringupError> {
+    for _ in 0..limit {
+        let descriptor = load_rx_descriptor(ring, slot)?;
+        if descriptor.status & RX_DESC_STATUS_DD != 0 {
+            return Ok(Some(descriptor));
+        }
+        core::hint::spin_loop();
+    }
+    Ok(None)
 }
 
 /// Destination the one-shot loopback frame must use.
@@ -2172,6 +2201,265 @@ where
         let _ = reset_device(mmio);
     }
     Ok(outcome)
+}
+
+/// Counted result of the RX-disabled drop witness (S16 residual, board #129).
+///
+/// `rctl_en_before_disable` is the real MMIO readback of `RCTL.EN` right after
+/// the receiver was enabled; `rctl_en_after_disable` is the real readback after
+/// `RCTL.EN` was cleared. Both are measured, never intended values: a write
+/// that did not stick shows up here instead of dressing a live receiver as a
+/// drop. The negative frame's outcome is `tx_done` (the device consumed it) vs
+/// `rx_dd`/`rx_accepted` (a disabled receiver never fills the armed
+/// descriptor); the positive control is `positive_*`, the same frame sent
+/// again after `RCTL.EN` is restored, which proves the loopback path itself was
+/// alive throughout so the negative can be attributed to `EN=0` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicRxdDropOutcome {
+    /// `RCTL.EN` read back after the enable write (expected `true`).
+    pub rctl_en_before_disable: bool,
+    /// `RCTL.EN` read back after the disable write (expected `false`).
+    pub rctl_en_after_disable: bool,
+    /// TX descriptor reported `DD` for the negative frame.
+    pub tx_done: bool,
+    /// The negative frame's RX descriptor had `DD` set.
+    pub rx_dd: bool,
+    /// The negative frame was received AND carried `expected_magic`.
+    pub rx_accepted: bool,
+    /// Device-written RX error bits for the negative frame (0 if no `DD`).
+    pub rx_errors: u8,
+    /// TX descriptor reported `DD` for the after-positive frame.
+    pub positive_tx_done: bool,
+    /// The after-positive frame's RX descriptor had `DD` set.
+    pub positive_rx_done: bool,
+    /// The after-positive frame was received AND carried `expected_magic`.
+    pub positive_accepted: bool,
+    /// Device-written length of the after-positive RX completion.
+    pub positive_len: u16,
+    /// Device-written RX error bits for the after-positive frame.
+    pub positive_errors: u8,
+}
+
+impl NicRxdDropOutcome {
+    /// The falsifiable pass line: the receiver was really enabled then really
+    /// disabled, the device consumed the dropped frame's TX, the armed RX
+    /// descriptor stayed untouched with no RX error bits, and the identical
+    /// frame was received after re-enabling the receiver. Any deviation — a
+    /// disable write that did not stick, an RX completion while disabled, a TX
+    /// timeout, or a positive that never landed — fails.
+    pub fn passed(&self) -> bool {
+        self.rctl_en_before_disable
+            && !self.rctl_en_after_disable
+            && self.tx_done
+            && !self.rx_dd
+            && !self.rx_accepted
+            && self.rx_errors == 0
+            && self.positive_tx_done
+            && self.positive_rx_done
+            && self.positive_accepted
+            && self.positive_errors == 0
+    }
+}
+
+/// True-dropped-frame witness: prove that clearing `RCTL.EN` drops a frame the
+/// device otherwise loops back, bracketed by a genuine enable/disable transition
+/// and an after-positive.
+///
+/// This is the falsifiable replacement for inferring a drop from "no RX
+/// completion" (an RX timeout leaves `err=0`, exactly like a real drop, so
+/// absence alone is not evidence — REVIEW #1357). The sequence is:
+///
+/// 1. Bring the device up, arm the RX ring, enable TX and PHY loopback, and
+///    enable the receiver as [`run_loopback_probe`] does.
+/// 2. Read `RCTL.EN` back (must be set), then clear it and read it back again
+///    (must be clear). This is an *enabled-then-disabled* receiver, not a
+///    never-enabled one.
+/// 3. After `settle`, send the identical broadcast frame and poll TX to `DD`;
+///    the armed RX descriptor must stay `DD=0` with no RX error bits.
+/// 4. After `settle`, restore `RCTL.EN` and re-send the identical frame; the
+///    RX descriptor must now complete with `expected_magic`. Without this
+///    after-positive the negative is not attributable to `EN=0`.
+///
+/// `settle` is called once after the disable write and once after the
+/// re-enable write; both MUST block at least [`NIC_RX_FLUSH_SETTLE_MS`] of
+/// `QEMU_CLOCK_VIRTUAL` time so QEMU's `RCTL`-armed flush timer is not itself
+/// the reason a frame is dropped (REVIEW #1335 F4). `rx_frame` is the backing
+/// slice of `rx_buffer` (same checked-backing rule as the rings) so the magic
+/// check reads the bytes the device DMAs into. The device is reset before
+/// returning, so it never points at caller frames after this function.
+#[allow(clippy::too_many_arguments)]
+pub fn run_rx_disabled_drop<M, C, S>(
+    mmio: &mut M,
+    tx: NicRingSpec,
+    tx_ring: &mut [u8],
+    tx_frame: u64,
+    tx_len: u16,
+    rx: NicRingSpec,
+    rx_ring: &mut [u8],
+    rx_buffer: u64,
+    rx_frame: &[u8],
+    rx_len: u16,
+    expected_magic: &[u8],
+    clock: &mut C,
+    settle: &mut S,
+    poll_limit: u32,
+) -> Result<NicRxdDropOutcome, NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+    S: FnMut(),
+{
+    if poll_limit == 0 || tx.descriptors() < 2 || rx.descriptors() < 2 {
+        return Err(NicBringupError::BadSlot);
+    }
+    if expected_magic.is_empty()
+        || (tx_len as usize) < 14 + expected_magic.len()
+        || rx_len < tx_len
+        || rx_frame.len() < (rx_len as usize)
+    {
+        return Err(NicBringupError::BadSlot);
+    }
+    if rx_frame.as_ptr() as u64 != rx_buffer {
+        return Err(NicBringupError::RingBackingMismatch);
+    }
+
+    let tx_descriptor = TxDescriptor {
+        buffer_addr: tx_frame,
+        length: tx_len,
+        cso: 0,
+        cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+        status: 0,
+        css: 0,
+        special: 0,
+    };
+    store_tx_descriptor_in(tx, tx_ring, 0, tx_descriptor)?;
+    store_rx_descriptor_in(
+        rx,
+        rx_ring,
+        0,
+        RxDescriptor {
+            buffer_addr: rx_buffer,
+            length: rx_len,
+            checksum: 0,
+            status: 0,
+            errors: 0,
+            special: 0,
+        },
+    )?;
+
+    let outcome = (|| -> Result<NicRxdDropOutcome, NicBringupError> {
+        mask_nic_interrupts(mmio)?;
+        set_tipg(mmio)?;
+        set_link_up(mmio)?;
+        wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
+        program_rx_ring_with_tail(mmio, rx, 1)?;
+        program_tx_ring(mmio, tx)?;
+        enable_transmitter(mmio)?;
+        enable_phy_loopback(mmio)?;
+
+        // Enabled-then-disabled: prove the enable stuck, then clear it.
+        enable_receiver(mmio)?;
+        let before = mmio
+            .read_u32(E1000_REG_RCTL)
+            .ok_or(NicBringupError::ReadRefused)?;
+        let rctl_en_before_disable = before & E1000_RCTL_EN != 0;
+        if !rctl_en_before_disable {
+            // The enable write did not take: a later "no RX" is not a drop.
+            return Err(NicBringupError::ReadRefused);
+        }
+        disable_receiver(mmio)?;
+        // The disable RCTL write re-arms QEMU's flush timer; wait it out so the
+        // only remaining reason the frame is not received is RCTL.EN=0.
+        settle();
+        let after = mmio
+            .read_u32(E1000_REG_RCTL)
+            .ok_or(NicBringupError::ReadRefused)?;
+        let rctl_en_after_disable = after & E1000_RCTL_EN != 0;
+
+        // Negative: the frame leaves the device, but a disabled receiver must
+        // never fill the armed RX descriptor.
+        if !mmio.write_u32(E1000_REG_TDT, 1) {
+            return Err(NicBringupError::WriteRefused);
+        }
+        let tx_done = match poll_tx_slot(tx_ring, 0, poll_limit) {
+            Ok(_) => true,
+            Err(NicBringupError::TxTimeout) => false,
+            Err(err) => return Err(err),
+        };
+        let negative = if tx_done {
+            poll_rx_until_dd(rx_ring, 0, poll_limit)?
+        } else {
+            None
+        };
+        let (rx_dd, rx_errors, rx_accepted) = match negative {
+            Some(descriptor) => {
+                let magic_ok = descriptor.length as usize >= 14 + expected_magic.len()
+                    && rx_frame[14..14 + expected_magic.len()] == *expected_magic;
+                (true, descriptor.errors, descriptor.errors == 0 && magic_ok)
+            }
+            None => (false, 0, false),
+        };
+
+        // After-positive: restore the receiver, settle, and re-send the same
+        // frame. Only when this lands can the negative be attributed to EN=0.
+        let mut positive_tx_done = false;
+        let mut positive_rx_done = false;
+        let mut positive_accepted = false;
+        let mut positive_len = 0u16;
+        let mut positive_errors = 0u8;
+        if !rctl_en_after_disable {
+            enable_receiver(mmio)?;
+            settle();
+            store_tx_descriptor_in(tx, tx_ring, 1, tx_descriptor)?;
+            if !mmio.write_u32(E1000_REG_TDT, 2) {
+                return Err(NicBringupError::WriteRefused);
+            }
+            positive_tx_done = match poll_tx_slot(tx_ring, 1, poll_limit) {
+                Ok(_) => true,
+                Err(NicBringupError::TxTimeout) => false,
+                Err(err) => return Err(err),
+            };
+            if positive_tx_done {
+                match poll_rx_slot(rx_ring, 0, poll_limit) {
+                    Ok((descriptor, _)) => {
+                        positive_rx_done = descriptor.status & RX_DESC_STATUS_DD != 0;
+                        positive_len = descriptor.length;
+                        positive_errors = descriptor.errors;
+                        let magic_ok = descriptor.length as usize >= 14 + expected_magic.len()
+                            && rx_frame[14..14 + expected_magic.len()] == *expected_magic;
+                        positive_accepted = positive_rx_done && positive_errors == 0 && magic_ok;
+                    }
+                    Err(NicBringupError::RxTimeout) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(NicRxdDropOutcome {
+            rctl_en_before_disable,
+            rctl_en_after_disable,
+            tx_done,
+            rx_dd,
+            rx_accepted,
+            rx_errors,
+            positive_tx_done,
+            positive_rx_done,
+            positive_accepted,
+            positive_len,
+            positive_errors,
+        })
+    })();
+
+    match outcome {
+        Ok(outcome) => match reset_device(mmio) {
+            Ok(()) => Ok(outcome),
+            Err(err) => Err(err),
+        },
+        Err(err) => {
+            let _ = reset_device(mmio);
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3965,5 +4253,258 @@ mod tests {
             recv < settle && settle < phy && phy < tx,
             "receiver enable -> settle -> PHY loopback -> transmitter must run in order"
         );
+    }
+
+    /// Configurable fake e1000 that gates RX on the *stored* `RCTL.EN` bit, so
+    /// the host test can independently flip each failure mode the drop witness
+    /// must reject. TX/RX completions are written on the `TDT` doorbell exactly
+    /// like [`BurstDevice`], except RX always targets the ring head (the
+    /// negative frame leaves the head parked at slot 0 for the after-positive).
+    struct DropDevice {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+        tx_ring: *mut u8,
+        rx_ring: *mut u8,
+        tx_frame: *const u8,
+        rx_frame: *mut u8,
+        rx_head: usize,
+        /// `false` models a disable write that silently does not clear `EN`.
+        disable_clears_en: bool,
+        /// `true` models a broken drop that still completes RX with `EN=0`.
+        rx_when_disabled: bool,
+        /// `false` models a TX descriptor that never reports `DD`.
+        tx_completes: bool,
+        /// Device-written RX error bits for the negative frame.
+        negative_errors: u8,
+        /// `false` models the after-positive frame never being received.
+        positive_completes: bool,
+    }
+
+    impl DropDevice {
+        fn wrote(&self, offset: u32) -> Option<u32> {
+            self.writes
+                .iter()
+                .rev()
+                .find(|entry| entry.0 == offset)
+                .map(|entry| entry.1)
+        }
+    }
+
+    impl crate::nvme::provider_sealed::Sealed for DropDevice {}
+
+    impl crate::nvme::Mmio for DropDevice {
+        const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Fixture;
+
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            self.regs.get(&offset).copied()
+        }
+
+        fn read_u64(&self, _offset: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    impl crate::nvme::MmioWrite for DropDevice {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            self.writes.push((offset, value));
+            if offset == E1000_REG_TDT && value > 0 {
+                let slot = (value - 1) as usize;
+                // SAFETY: the test owns the rings/frames for the whole call and
+                // publishes their raw pointers only to this shim.
+                unsafe {
+                    let tx_off = slot * E1000_DESCRIPTOR_LEN;
+                    let tx_len = u16::from_le_bytes([
+                        *self.tx_ring.add(tx_off + 8),
+                        *self.tx_ring.add(tx_off + 9),
+                    ]);
+                    if self.tx_completes {
+                        *self.tx_ring.add(tx_off + 12) |= TX_DESC_STATUS_DD;
+                    }
+                    let enabled = self
+                        .regs
+                        .get(&E1000_REG_RCTL)
+                        .is_some_and(|v| v & E1000_RCTL_EN != 0);
+                    let want_rx = (enabled || self.rx_when_disabled)
+                        && (value != 2 || self.positive_completes);
+                    if want_rx {
+                        core::ptr::copy_nonoverlapping(
+                            self.tx_frame,
+                            self.rx_frame,
+                            tx_len as usize,
+                        );
+                        let rx_off = self.rx_head * E1000_DESCRIPTOR_LEN;
+                        let rx_len = tx_len + 4;
+                        *self.rx_ring.add(rx_off + 8) = rx_len as u8;
+                        *self.rx_ring.add(rx_off + 9) = (rx_len >> 8) as u8;
+                        *self.rx_ring.add(rx_off + 12) = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
+                        *self.rx_ring.add(rx_off + 13) =
+                            if value == 1 { self.negative_errors } else { 0 };
+                        self.rx_head += 1;
+                    }
+                }
+                self.regs.insert(offset, value);
+                return true;
+            }
+            let stored = if offset == E1000_REG_CTRL {
+                value & !E1000_CTRL_RST
+            } else if offset == E1000_REG_MDIC {
+                value | E1000_MDIC_READY
+            } else if offset == E1000_REG_RCTL
+                && value & E1000_RCTL_EN == 0
+                && !self.disable_clears_en
+            {
+                value | E1000_RCTL_EN
+            } else {
+                value
+            };
+            self.regs.insert(offset, stored);
+            true
+        }
+    }
+
+    fn drop_device(rig: &mut BurstRig) -> DropDevice {
+        let mut regs = std::collections::BTreeMap::new();
+        regs.insert(E1000_REG_STATUS, E1000_STATUS_LU);
+        regs.insert(E1000_REG_CTRL, 0);
+        DropDevice {
+            regs,
+            writes: std::vec::Vec::new(),
+            tx_ring: rig.tx_ring.0.as_mut_ptr(),
+            rx_ring: rig.rx_ring.0.as_mut_ptr(),
+            tx_frame: rig.tx_frame.0.as_ptr(),
+            rx_frame: rig.rx_frame.0.as_mut_ptr(),
+            rx_head: 0,
+            disable_clears_en: true,
+            rx_when_disabled: false,
+            tx_completes: true,
+            negative_errors: 0,
+            positive_completes: true,
+        }
+    }
+
+    /// Run the witness on `rig`/`device`, returning the outcome plus the number
+    /// of times the settle closure ran (two on a real enable/disable/re-enable
+    /// transition; one when the disable did not stick and the positive is
+    /// skipped).
+    fn run_drop(rig: &mut BurstRig, device: &mut DropDevice) -> (NicRxdDropOutcome, u32) {
+        let (tx, rx) = burst_specs(rig);
+        let mut clock = stepped_clock(1_000);
+        let mut settles = 0u32;
+        let mut settle = || settles += 1;
+        let outcome = run_rx_disabled_drop(
+            device,
+            tx,
+            &mut rig.tx_ring.0,
+            rig.tx_frame.0.as_ptr() as u64,
+            64,
+            rx,
+            &mut rig.rx_ring.0,
+            rig.rx_frame.0.as_ptr() as u64,
+            &rig.rx_frame.0,
+            2048,
+            b"BASEOS-NIC-RING!",
+            &mut clock,
+            &mut settle,
+            16,
+        )
+        .unwrap();
+        (outcome, settles)
+    }
+
+    #[test]
+    fn rxd_drop_witness_proves_enabled_then_disabled_drop_with_after_positive() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        let (outcome, settles) = run_drop(&mut rig, &mut device);
+        assert_eq!(
+            settles, 2,
+            "the witness must settle after the disable and the re-enable"
+        );
+        assert!(outcome.rctl_en_before_disable);
+        assert!(!outcome.rctl_en_after_disable);
+        assert!(outcome.tx_done);
+        assert!(
+            !outcome.rx_dd,
+            "a disabled receiver must leave the armed descriptor untouched"
+        );
+        assert!(!outcome.rx_accepted);
+        assert_eq!(outcome.rx_errors, 0);
+        assert!(outcome.positive_tx_done);
+        assert!(outcome.positive_rx_done, "the after-positive must land");
+        assert!(outcome.positive_accepted);
+        assert_eq!(outcome.positive_len, 68);
+        assert_eq!(outcome.positive_errors, 0);
+        assert!(outcome.passed());
+        assert_eq!(
+            device.wrote(E1000_REG_RCTL),
+            Some(E1000_RCTL_VALUE),
+            "the device must be left re-enabled as the positive control set it"
+        );
+    }
+
+    #[test]
+    fn rxd_drop_witness_fails_when_disable_does_not_stick() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        device.disable_clears_en = false;
+        let (outcome, _) = run_drop(&mut rig, &mut device);
+        assert!(
+            outcome.rctl_en_after_disable,
+            "the RCTL readback must expose the write that did not stick"
+        );
+        assert!(
+            !outcome.passed(),
+            "a still-enabled receiver must not be dressed as a drop"
+        );
+    }
+
+    #[test]
+    fn rxd_drop_witness_fails_when_disabled_receiver_still_completes() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        device.rx_when_disabled = true;
+        let (outcome, _) = run_drop(&mut rig, &mut device);
+        assert!(!outcome.rctl_en_after_disable);
+        assert!(outcome.rx_dd, "a completion while EN=0 is a failed drop");
+        assert!(outcome.rx_accepted);
+        assert!(!outcome.passed());
+    }
+
+    #[test]
+    fn rxd_drop_witness_fails_on_negative_rx_error_bits() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        device.rx_when_disabled = true;
+        device.negative_errors = 0x20;
+        let (outcome, _) = run_drop(&mut rig, &mut device);
+        assert!(outcome.rx_dd);
+        assert_eq!(outcome.rx_errors, 0x20);
+        assert!(!outcome.passed());
+    }
+
+    #[test]
+    fn rxd_drop_witness_fails_when_tx_never_completes() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        device.tx_completes = false;
+        let (outcome, _) = run_drop(&mut rig, &mut device);
+        assert!(!outcome.tx_done);
+        assert!(!outcome.passed());
+    }
+
+    #[test]
+    fn rxd_drop_witness_fails_without_the_after_positive() {
+        let mut rig = burst_rig();
+        let mut device = drop_device(&mut rig);
+        device.positive_completes = false;
+        let (outcome, _) = run_drop(&mut rig, &mut device);
+        assert!(!outcome.rctl_en_after_disable);
+        assert!(!outcome.rx_dd);
+        assert!(outcome.positive_tx_done);
+        assert!(
+            !outcome.positive_rx_done,
+            "without the after-positive the drop is not attributable to EN=0"
+        );
+        assert!(!outcome.passed());
     }
 }
