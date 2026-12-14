@@ -1805,23 +1805,16 @@ pub struct NicLoopbackOutcome {
     pub rx_len: u16,
     /// Device-written RX error bits.
     pub rx_errors: u8,
+    /// Descriptor-poll ticks spent servicing this one frame (the TX doorbell
+    /// plus both completion polls), in caller `clock` units. Excludes bring-up
+    /// and the receiver settle, so it lines up with [`NicBurstOutcome::elapsed`]
+    /// which is measured over the burst's service loop only.
+    pub service_ticks: u64,
+    /// Descriptor polls spent servicing this one frame (TX + RX).
+    pub service_polls: u32,
 }
 
-/// Fault the TX or RX descriptor never completed, resetting the device so the
-/// half-enabled rings cannot be reused.
-fn loopback_poll_result<T, M: Mmio + MmioWrite>(
-    mmio: &mut M,
-    polled: Result<T, NicBringupError>,
-) -> Result<T, NicBringupError> {
-    match polled {
-        Ok(value) => Ok(value),
-        Err(err) => {
-            let _ = reset_device(mmio);
-            Err(err)
-        }
-    }
-}
-
+#[cfg(test)]
 fn poll_tx_done(ring: &[u8], limit: u32) -> Result<bool, NicBringupError> {
     poll_tx_slot(ring, 0, limit).map(|_| true)
 }
@@ -1836,6 +1829,7 @@ fn poll_tx_slot(ring: &[u8], slot: usize, limit: u32) -> Result<u32, NicBringupE
     Err(NicBringupError::TxTimeout)
 }
 
+#[cfg(test)]
 fn poll_rx_done(ring: &[u8], limit: u32) -> Result<RxDescriptor, NicBringupError> {
     poll_rx_slot(ring, 0, limit).map(|(descriptor, _)| descriptor)
 }
@@ -1979,18 +1973,37 @@ where
         return Err(err);
     }
     // Descriptor 0 was posted above, so the tail advances by exactly one.
+    // The service window opens with the doorbell and closes after both polls so
+    // it measures the same per-frame work the sustained burst times inside its
+    // loop, excluding bring-up and the receiver settle.
+    let service_start = clock();
     if !mmio.write_u32(E1000_REG_TDT, 1) {
         let _ = reset_device(mmio);
         return Err(NicBringupError::WriteRefused);
     }
 
-    let tx_done = loopback_poll_result(mmio, poll_tx_done(tx_ring, poll_limit))?;
-    let completed = loopback_poll_result(mmio, poll_rx_done(rx_ring, poll_limit))?;
+    let tx_polls = match poll_tx_slot(tx_ring, 0, poll_limit) {
+        Ok(polls) => polls,
+        Err(err) => {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
+    };
+    let (completed, rx_polls) = match poll_rx_slot(rx_ring, 0, poll_limit) {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
+    };
+    let service_ticks = clock().saturating_sub(service_start);
     Ok(NicLoopbackOutcome {
-        tx_done,
+        tx_done: true,
         rx_done: completed.status & RX_DESC_STATUS_DD != 0,
         rx_len: completed.length,
         rx_errors: completed.errors,
+        service_ticks,
+        service_polls: tx_polls + rx_polls,
     })
 }
 
@@ -2203,6 +2216,77 @@ where
     Ok(outcome)
 }
 
+/// Per-frame service-cost comparison between one standalone one-shot frame and
+/// a shared-bring-up burst of `frames` frames (S16 residual, board #130).
+///
+/// Both inputs are **service-loop** measurements only (the TX doorbell plus the
+/// descriptor polls); bring-up and the receiver settle are excluded from both,
+/// so the comparison is per-frame CPU/service work and not a bring-up or settle
+/// amortization. `per_frame_ticks = shared_ticks / frames`; `ratio_milli =
+/// per_frame_ticks * 1000 / one_ticks` expresses the shared path's per-frame
+/// cost relative to the standalone frame (1000 == equal). `ok` holds when both
+/// arms did real work (`one_ticks`, `shared_ticks`, polls, `frames` all
+/// nonzero), the shared per-frame cost is nonzero, and sharing N frames does
+/// not cost more than [`NIC_COST_MAX_RATIO_MILLI`] per frame versus the
+/// one-shot frame -- i.e. the ring is not re-paying per-frame overhead as N
+/// grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicServiceCost {
+    /// One-shot service-loop ticks for its single frame.
+    pub one_ticks: u64,
+    /// One-shot descriptor polls (TX + RX).
+    pub one_polls: u32,
+    /// Shared-bring-up burst service-loop ticks for all `frames` frames.
+    pub shared_ticks: u64,
+    /// Shared-bring-up burst descriptor polls for all `frames` frames.
+    pub shared_polls: u32,
+    /// Frames the shared burst serviced.
+    pub frames: u32,
+    /// `shared_ticks / frames` (integer, floored).
+    pub per_frame_ticks: u64,
+    /// `per_frame_ticks * 1000 / one_ticks` (integer per-mille; 1000 == equal).
+    pub ratio_milli: u64,
+    /// Fail-closed verdict (see the struct docs).
+    pub ok: bool,
+}
+
+/// Upper bound on `ratio_milli`: the shared path may cost at most twice the
+/// one-shot frame per frame before the CPU-overhead claim fails closed.
+pub const NIC_COST_MAX_RATIO_MILLI: u64 = 2_000;
+
+/// Compute the [`NicServiceCost`] verdict from the two service-loop arms. Pure
+/// and saturating, so the live witness and its host negatives share one rule.
+pub fn measure_service_cost(
+    one_ticks: u64,
+    one_polls: u32,
+    shared_ticks: u64,
+    shared_polls: u32,
+    frames: u32,
+) -> NicServiceCost {
+    let per_frame_ticks = shared_ticks.checked_div(u64::from(frames)).unwrap_or(0);
+    let ratio_milli = per_frame_ticks
+        .saturating_mul(1_000)
+        .checked_div(one_ticks)
+        .unwrap_or(0);
+    let ok = one_ticks > 0
+        && shared_ticks > 0
+        && frames > 0
+        && per_frame_ticks > 0
+        && one_polls > 0
+        && shared_polls > 0
+        && ratio_milli <= NIC_COST_MAX_RATIO_MILLI;
+    NicServiceCost {
+        one_ticks,
+        one_polls,
+        shared_ticks,
+        shared_polls,
+        frames,
+        per_frame_ticks,
+        ratio_milli,
+        ok,
+    }
+}
+
 /// Counted result of the RX-disabled drop witness (S16 residual, board #129).
 ///
 /// `rctl_en_before_disable` is the real MMIO readback of `RCTL.EN` right after
@@ -2357,7 +2441,11 @@ where
         enable_transmitter(mmio)?;
         enable_phy_loopback(mmio)?;
 
-        // Enabled-then-disabled: prove the enable stuck, then clear it.
+        // Enabled-then-disabled: prove the enable stuck, then clear it. This
+        // readback is deliberately un-settled (read immediately after the EN
+        // write, before the flush timer is allowed to expire): it only proves
+        // the RCTL.EN bit was written, not that the receiver is ready to DMA.
+        // The settle below belongs to the *disable* transition.
         enable_receiver(mmio)?;
         let before = mmio
             .read_u32(E1000_REG_RCTL)
@@ -2402,6 +2490,10 @@ where
 
         // After-positive: restore the receiver, settle, and re-send the same
         // frame. Only when this lands can the negative be attributed to EN=0.
+        // The RX ring head (descriptor slot 0) is reused as-is: the disabled
+        // receiver left it unfilled (DD=0), so it is still armed for this
+        // positive - no re-store is needed, only the TX tail is advanced past
+        // the freshly re-armed TX slot 1.
         let mut positive_tx_done = false;
         let mut positive_rx_done = false;
         let mut positive_accepted = false;
@@ -3902,6 +3994,86 @@ mod tests {
         assert!(
             device.tdt_writes().is_empty(),
             "no refused burst may ring the TX tail"
+        );
+    }
+
+    #[test]
+    fn probe_records_service_ticks_and_polls_for_its_one_frame() {
+        let mut rig = burst_rig();
+        let (tx, rx) = burst_specs(&rig);
+        let mut device = burst_device(&mut rig, None, false);
+        let mut clock = stepped_clock(1_000);
+        let mut settled = false;
+        let mut settle = || settled = true;
+        let outcome = run_loopback_probe(
+            &mut device,
+            tx,
+            &mut rig.tx_ring.0,
+            rig.tx_frame.0.as_ptr() as u64,
+            64,
+            rx,
+            &mut rig.rx_ring.0,
+            rig.rx_frame.0.as_ptr() as u64,
+            2048,
+            &mut clock,
+            &mut settle,
+            16,
+        )
+        .unwrap();
+        assert!(settled, "the probe must settle the RCTL flush timer once");
+        assert!(outcome.tx_done && outcome.rx_done);
+        assert_eq!(
+            outcome.service_polls, 2,
+            "both completions land on the first spin, so one TX + one RX poll"
+        );
+        assert!(
+            outcome.service_ticks > 0,
+            "the service window must span the poll loop"
+        );
+    }
+
+    #[test]
+    fn service_cost_equal_frames_ratio_thousand_passes() {
+        let cost = measure_service_cost(1_000, 4, 8_000, 32, 8);
+        assert_eq!(cost.per_frame_ticks, 1_000);
+        assert_eq!(cost.ratio_milli, 1_000);
+        assert!(cost.ok);
+    }
+
+    #[test]
+    fn service_cost_shared_cheaper_per_frame_still_passes() {
+        let cost = measure_service_cost(1_000, 4, 4_000, 32, 8);
+        assert_eq!(cost.per_frame_ticks, 500);
+        assert_eq!(cost.ratio_milli, 500);
+        assert!(
+            cost.ok,
+            "sharing that costs less per frame is not a failure"
+        );
+    }
+
+    #[test]
+    fn service_cost_rejects_zero_and_degenerate_arms() {
+        assert!(!measure_service_cost(0, 4, 8_000, 32, 8).ok, "one=0");
+        assert!(!measure_service_cost(1_000, 4, 0, 0, 8).ok, "shared=0");
+        assert!(!measure_service_cost(1_000, 0, 8_000, 32, 8).ok, "polls1=0");
+        assert!(!measure_service_cost(1_000, 4, 8_000, 0, 8).ok, "pollsN=0");
+        assert!(!measure_service_cost(1_000, 4, 8_000, 32, 0).ok, "frames=0");
+        // A burst under one tick per frame floors per_frame_ticks to zero.
+        assert!(!measure_service_cost(1_000, 4, 4, 32, 8).ok);
+    }
+
+    #[test]
+    fn service_cost_rejects_per_frame_cost_more_than_double() {
+        let cost = measure_service_cost(1_000, 4, 24_000, 32, 8);
+        assert_eq!(cost.ratio_milli, 3_000);
+        assert!(!cost.ok, "3x per-frame service cost must fail closed");
+        assert!(
+            measure_service_cost(1_000, 4, 16_000, 32, 8).ok,
+            "exactly 2x is the inclusive boundary"
+        );
+        assert!(
+            !measure_service_cost(1_000, 4, 16_008, 32, 8).ok,
+            "2001 per-mille is over the boundary (16008/8 = 2001)"
         );
     }
 

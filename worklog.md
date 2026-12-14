@@ -11431,3 +11431,50 @@ Format per entry (per `implementation-guide.md` §31):
   hardware, closing the last loss-model gap from #128/#129. Remaining #128
   work: calibrated CPU overhead (`>ticks`), IRQ servicing, ring-wrap/
   concurrency, and wire-peer send/receive.
+
+## S16 residual: per-frame service-cost witness NIC-COST (board #130, 2026-12-13)
+
+- **What:** added an honest CPU/service-overhead comparison between one
+  standalone one-shot loopback frame and the shared-bring-up sustained burst.
+  `run_loopback_probe` now records its service-loop work (`service_ticks` from
+  the TX doorbell through both completion polls, and `service_polls` = TX + RX
+  polls) in `NicLoopbackOutcome`; bring-up and the receiver settle are excluded,
+  matching `NicBurstOutcome::elapsed` which already excluded them. A new pure
+  `measure_service_cost(one_ticks, one_polls, shared_ticks, shared_polls,
+  frames)` computes `per_frame_ticks = shared_ticks / frames` and
+  `ratio_milli = per_frame_ticks * 1000 / one_ticks`, and holds `ok` only when
+  both arms did real work (all inputs nonzero, per-frame nonzero) and
+  `ratio_milli <= NIC_COST_MAX_RATIO_MILLI` (2000, i.e. the shared path may cost
+  at most 2x the standalone frame per frame). `live_nic_ring` carries the
+  one-shot service measurement into `LiveNicRing`; `write_nic_ring_line` emits
+  `NIC-COST ok=<0|1> model=service one=<dec> polls1=<dec> shared=<dec>
+  pollsN=<dec> burst=<dec> per=<dec> ratio=<dec> free=<0|1>` after `NIC-SVC`.
+- **Why:** the originally-scoped metric (`one_shot_total * N` vs
+  `run_loopback_burst.ticks`) was rejected in REVIEW #1364: the burst arm
+  excludes bring-up+settle by construction, so multiplying a full one-shot call
+  (which includes a 1.2 s virtual settle per call) by N and dividing by a
+  service-only burst measures settle amortization, not per-frame CPU service
+  cost, and `ratio>=2` was near-guaranteed. This slice takes the reviewer's
+  option (b): compare the service loops directly, per frame, at matched
+  (excluded) settle/bring-up, and gate ticks-per-frame. It needs no extra live
+  settles, so the 20 s boot budget is untouched.
+- **Alternatives:** (a) relabel as amortization and gate `N` one-shot settles
+  vs 1 - rejected: not a CPU-overhead claim; (b) run two real one-shot points
+  or a dedicated NIC-COST boot mode - deferred: each extra settle is ~1.2 s real
+  and the boot is already near budget; chosen the service-loop comparison,
+  which is a true per-frame CPU-cost metric with the data already collected.
+- **Expected:** live boot prints `NIC-COST ok=1 model=service ...` right after
+  `NIC-SVC`, with nonzero arms and `free=1`.
+- **Measured:** QEMU q35 e1000 boot PASS. Live line:
+  `NIC-COST ok=1 model=service one=3087144 polls1=2 shared=1917648 pollsN=16
+  burst=8 per=239706 ratio=77 free=1` - the shared path services each frame at
+  ~8% of the cold one-shot frame's service ticks, far under the 2x gate.
+  `cargo test -p baseos-kernel --lib` 620 passed (+4 cost +1 probe-record);
+  `cargo test -p baseos-boot-uefi` 93 passed (+1 source-lock);
+  `tools/qemu/test-boot-uefi-gates.ps1` 358/358 (+10 NC-*); `cargo fmt --all --
+  --check` clean; kernel `--all-targets` and boot-uefi `x86_64-unknown-uefi`
+  clippy both `-D warnings` clean.
+- **Final:** CPU-overhead verification item for #128 is now witnessed by an
+  honest per-frame service-cost gate, not a settle-amortization ratio. Remaining
+  #128 residuals unchanged: IRQ servicing (out of S16 by the polling decision),
+  ring-wrap/concurrency (board #131), and wire-peer send/receive.

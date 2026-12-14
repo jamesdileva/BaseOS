@@ -65,9 +65,9 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
-    find_nic, read_nic_identity, reset_device, run_loopback_burst, run_loopback_probe,
-    run_rx_disabled_drop, write_nic_line, NicBringupError, NicDiscoveryError, NicIdentity,
-    NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
+    find_nic, measure_service_cost, read_nic_identity, reset_device, run_loopback_burst,
+    run_loopback_probe, run_rx_disabled_drop, write_nic_line, NicBringupError, NicDiscoveryError,
+    NicIdentity, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -6646,6 +6646,8 @@ struct LiveNicRing {
     svc_lost: u32,
     svc_polls: u32,
     svc_ticks: u64,
+    one_svc_ticks: u64,
+    one_svc_polls: u32,
     loss_tx: u32,
     loss_rx: u32,
     loss_lost: u32,
@@ -6664,14 +6666,18 @@ struct LiveNicRing {
 /// Emit `NIC-RING ok=<0|1> tx=<0|1> rx=<0|1> len=<dec> err=<dec>
 /// frames=<dec> free=<0|1>`, then on success the burst witness
 /// `NIC-SVC ok=<0|1> tx=<dec> rx=<dec> len=<dec> err=<dec> lost=<dec>
-/// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`, then the live
-/// loss-injection witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec> lost=<dec>
-/// err=<dec>`, then the RX-disabled drop witness `NIC-DROP ok=<0|1> en=<0|1>
-/// dis=<0|1> tx=<0|1> dd=<0|1> acc=<0|1> err=<dec> ptx=<0|1> prx=<0|1>
+/// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`, then the calibrated
+/// service-cost witness `NIC-COST ok=<0|1> model=service one=<dec> polls1=<dec>
+/// shared=<dec> pollsN=<dec> burst=<dec> per=<dec> ratio=<dec> free=<0|1>`, then
+/// the live loss-injection witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec>
+/// lost=<dec> err=<dec>`, then the RX-disabled drop witness `NIC-DROP ok=<0|1>
+/// en=<0|1> dis=<0|1> tx=<0|1> dd=<0|1> acc=<0|1> err=<dec> ptx=<0|1> prx=<0|1>
 /// pacc=<0|1>`. `NIC-RING ok=1` requires both completions, the RX magic at
 /// offset 14, zero RX errors, and every DMA frame returned; `NIC-SVC ok=1`
 /// additionally requires all [`NIC_SVC_FRAMES`] burst frames clean with a
-/// nonzero poll/tick count; `NIC-LOSS ok=1` requires the wrong-magic negative
+/// nonzero poll/tick count; `NIC-COST ok=1` compares the service-loop work of
+/// the one-shot frame against the shared burst per frame (see
+/// [`measure_service_cost`]); `NIC-LOSS ok=1` requires the wrong-magic negative
 /// to land — one frame transmitted, none accepted, exactly one lost, and a
 /// nonzero RX-error count, so an RX-timeout/drop (which leaves `err=0`) cannot
 /// stand in for the content-mismatch branch; `NIC-DROP ok=1` requires the
@@ -6730,6 +6736,33 @@ fn write_nic_ring_line<E>(
             write_u64_dec(emit, ring.svc_ticks)?;
             write_str(emit, " frames=")?;
             write_u64_dec(emit, free.frames as u64)?;
+            write_str(emit, " free=")?;
+            write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")?;
+            let cost = measure_service_cost(
+                ring.one_svc_ticks,
+                ring.one_svc_polls,
+                ring.svc_ticks,
+                ring.svc_polls,
+                NIC_SVC_FRAMES,
+            );
+            let cost_ok = cost.ok && free.ok();
+            write_str(emit, "NIC-COST ok=")?;
+            write_u64_dec(emit, u64::from(cost_ok))?;
+            write_str(emit, " model=service one=")?;
+            write_u64_dec(emit, cost.one_ticks)?;
+            write_str(emit, " polls1=")?;
+            write_u64_dec(emit, u64::from(cost.one_polls))?;
+            write_str(emit, " shared=")?;
+            write_u64_dec(emit, cost.shared_ticks)?;
+            write_str(emit, " pollsN=")?;
+            write_u64_dec(emit, u64::from(cost.shared_polls))?;
+            write_str(emit, " burst=")?;
+            write_u64_dec(emit, u64::from(cost.frames))?;
+            write_str(emit, " per=")?;
+            write_u64_dec(emit, cost.per_frame_ticks)?;
+            write_str(emit, " ratio=")?;
+            write_u64_dec(emit, cost.ratio_milli)?;
             write_str(emit, " free=")?;
             write_u64_dec(emit, u64::from(free.ok()))?;
             write_str(emit, "\n")?;
@@ -7074,6 +7107,8 @@ unsafe fn live_nic_ring(
         svc_lost: svc.lost,
         svc_polls: svc.polls,
         svc_ticks: svc.elapsed,
+        one_svc_ticks: outcome.service_ticks,
+        one_svc_polls: outcome.service_polls,
         loss_tx: loss.tx_ok,
         loss_rx: loss.rx_ok,
         loss_lost: loss.lost,
@@ -11965,6 +12000,63 @@ mod tests {
             assert!(
                 witness.contains(field),
                 "the NIC-DROP witness must carry the {field} field"
+            );
+        }
+    }
+
+    /// S16 residual (board #130): the live path must bind `NIC-COST` to a real
+    /// per-frame service-cost comparison. `live_nic_ring` carries the one-shot
+    /// probe's service-loop ticks/polls into `LiveNicRing`, and
+    /// `write_nic_ring_line` feeds both service-loop arms (one-shot and shared
+    /// burst) to `measure_service_cost`, emitting the raw arms plus the ratio.
+    /// This pins the honest metric: both inputs exclude bring-up/settle, so the
+    /// gate compares per-frame service work, not a settle-amortization ratio.
+    #[test]
+    fn live_nic_cost_binds_one_shot_and_shared_service() {
+        const SRC: &str = include_str!("main.rs");
+        assert!(
+            SRC.contains(concat!("one_svc_", "ticks: outcome.service_", "ticks")),
+            "live_nic_ring must carry the one-shot service ticks into LiveNicRing"
+        );
+        assert!(
+            SRC.contains(concat!("one_svc_", "polls: outcome.service_", "polls")),
+            "live_nic_ring must carry the one-shot service polls into LiveNicRing"
+        );
+        let call = concat!("measure_service_", "cost(");
+        let after = SRC
+            .split(call)
+            .nth(1)
+            .expect("write_nic_ring_line must compute the service cost");
+        for needle in [
+            concat!("ring.one_svc_", "ticks"),
+            concat!("ring.one_svc_", "polls"),
+            concat!("ring.svc_", "ticks"),
+            concat!("ring.svc_", "polls"),
+            concat!("NIC_SVC_", "FRAMES"),
+        ] {
+            assert!(
+                after.contains(needle),
+                "measure_service_cost must receive {needle}"
+            );
+        }
+        let witness = SRC
+            .split(concat!("\"NIC-", "COST ok=\""))
+            .nth(1)
+            .expect("the NIC-COST witness must be emitted");
+        for field in [
+            " model=service",
+            " one=",
+            " polls1=",
+            " shared=",
+            " pollsN=",
+            " burst=",
+            " per=",
+            " ratio=",
+            " free=",
+        ] {
+            assert!(
+                witness.contains(field),
+                "the NIC-COST witness must carry the {field} field"
             );
         }
     }
