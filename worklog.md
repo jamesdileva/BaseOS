@@ -11508,3 +11508,39 @@ Format per entry (per `implementation-guide.md` §31):
   --all-targets -- -D warnings` clean.
 - **Final:** ring wrap is proven on the host at the descriptor/RDT/TDT level;
   live wrap tuning and wire-peer remain open under #128/#131.
+
+## S16 residual: cold-start vs steady per-frame service cost (board #132, 2026-12-14)
+
+- **What:** `run_loopback_burst` now stamps each serviced frame separately:
+  slot 0 -> `first_frame_ticks` (cold), slots `1..` -> `steady_ticks` /
+  `steady_frames`. `measure_service_cost` takes the first/steady samples and
+  derives `per_frame_ticks` only from `steady_ticks / steady_frames`, fails
+  closed when `steady_frames == 0` or `steady_frames != frames - 1`, and adds
+  `cold_ratio_milli` + `cold_start_dominates` (threshold 2000). The `NIC-COST`
+  line now carries `cold=`, `steady=`, `sframes=`, `coldratio=`, `colddom=`;
+  `boot-uefi` plumbs them from the burst outcome through `LiveNicRing`, and the
+  gate regex pins the new nonzero arms plus `colddom=0|1` (+4 NC-* negatives).
+- **Also fixes** a live RX-tail regression from #131: after servicing slot `d`
+  the code set `RDT=(d+1)%N`, so `RDH==RDT` collapsed the device window and it
+  stopped refilling (live `NIC-SVC tx=2 rx=1`). The correct roll is `RDT=d`,
+  leaving an `N-1` window; verified live.
+- **Why:** #130's `ratio=77` could be a cold-start artifact rather than steady
+  per-frame CPU cost; REVIEW #1364/#1374 asked to separate slot 0 from steady
+  and to fail closed without a warm sample.
+- **Alternatives:** a warm second probe (one extra ~1.2 s settle) was rejected
+  in favour of zero-extra-settle per-slot stamps, to stay inside the 20 s boot
+  budget; relabelling without data was rejected.
+- **Expected:** live `NIC-COST ok=1` with a `colddom` flag and the steady ratio
+  gated, no extra settles.
+- **Measured:** QEMU q35 e1000 boot PASS. Live line:
+  `NIC-COST ok=1 model=service one=3104928 polls1=2 shared=2682108 pollsN=16
+  burst=8 per=113297 ratio=36 cold=1502460 steady=793080 sframes=7
+  coldratio=13261 colddom=1 free=1` - slot 0 is ~13x a steady frame, so
+  cold-start dominates and `ratio=36` is a cold-baseline comparison, not a
+  steady per-frame claim. Host: `cargo test -p baseos-kernel` 623 passed;
+  `cargo test -p baseos-boot-uefi` 93 passed; gates 362/362 (+4 NC-*);
+  `cargo fmt --all -- --check` clean; kernel `--all-targets` and boot-uefi
+  `x86_64-unknown-uefi` clippy both `-D warnings` clean.
+- **Final:** #132 discriminator landed and the live RX tail roll is corrected;
+  the per-frame CPU claim is now explicitly cold-dominated on live e1000 while
+  the steady cost stays gated. Wire-peer remains open under #128.

@@ -549,15 +549,18 @@ if ($serialText -and $serialText.Contains($marker)) {
   # RX error bits), so an RX-timeout drop cannot satisfy it; `ptx=1 prx=1 pacc=1`
   # pins the after-re-enable positive that attributes the drop to EN=0 alone.
   $nicDropPat = "NIC-DROP ok=1 en=1[ \t]dis=0[ \t]tx=1[ \t]dd=0[ \t]acc=0[ \t]err=0[ \t]ptx=1[ \t]prx=1[ \t]pacc=1(\s|$)"
-  # S16 residual (board #130): calibrated service-cost comparison between one
-  # standalone one-shot frame and a shared-bring-up burst of NIC_SVC_FRAMES
+  # S16 residual (board #130/#132): calibrated service-cost comparison between
+  # one standalone one-shot frame and a shared-bring-up burst of NIC_SVC_FRAMES
   # frames. Both arms are service-loop ticks/polls only (bring-up and settle
   # excluded), so this is per-frame CPU/service work, not a settle-amortization
-  # ratio. Value gate: literal space after `ok=1` stops `ok=10`; every raw arm
-  # must be nonzero (`one`, `polls1`, `shared`, `pollsN`, `per`, `burst`); the
-  # `ratio` per-mille is enforced <= 2000 in firmware (measure_service_cost),
-  # the regex only pins shape and `free=1`.
-  $nicCostPat = "NIC-COST ok=1 model=service one=[1-9]\d*[ \t]polls1=[1-9]\d*[ \t]shared=[1-9]\d*[ \t]pollsN=[1-9]\d*[ \t]burst=[1-9]\d*[ \t]per=[1-9]\d*[ \t]ratio=\d+[ \t]free=1(\s|$)"
+  # ratio. The burst records slot 0 (cold) separately from the steady slots, and
+  # `per` is derived only from `steady/sframes` so a cold first frame cannot
+  # masquerade as steady cost; `colddom` flags when slot 0 dominates. Value gate:
+  # literal space after `ok=1` stops `ok=10`; every raw arm must be nonzero
+  # (`one`, `polls1`, `shared`, `pollsN`, `per`, `burst`, `cold`, `steady`,
+  # `sframes`); `ratio<=2000` and `sframes==burst-1` are enforced in firmware
+  # (measure_service_cost), the regex only pins shape and `free=1`.
+  $nicCostPat = "NIC-COST ok=1 model=service one=[1-9]\d*[ \t]polls1=[1-9]\d*[ \t]shared=[1-9]\d*[ \t]pollsN=[1-9]\d*[ \t]burst=[1-9]\d*[ \t]per=[1-9]\d*[ \t]ratio=\d+[ \t]cold=[1-9]\d*[ \t]steady=[1-9]\d*[ \t]sframes=[1-9]\d*[ \t]coldratio=\d+[ \t]colddom=[01][ \t]free=1(\s|$)"
   # S13 slice5b (board #98, closes REVIEW #1201 F3 at the live call site): the
   # boot must create an I/O queue over the persisted admin queue and complete a
   # real Read of LBA 0 whose DMA buffer starts with the seeded magic. Value

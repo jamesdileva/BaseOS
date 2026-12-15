@@ -2033,6 +2033,14 @@ pub struct NicBurstOutcome {
     pub polls: u32,
     /// Service-loop elapsed time in caller `clock` units (saturating).
     pub elapsed: u64,
+    /// Service ticks for the first serviced frame (slot 0), measured from the
+    /// top of its loop iteration through both completion polls (board #132).
+    pub first_frame_ticks: u64,
+    /// Summed service ticks for the steady frames (slots `1..frame_count`).
+    pub steady_ticks: u64,
+    /// Number of steady frames whose ticks were summed (`0` when the burst
+    /// serviced only the first frame before stopping).
+    pub steady_frames: u32,
     /// Device-written length of the most recent RX completion (0 if none).
     pub last_rx_len: u16,
 }
@@ -2050,10 +2058,12 @@ pub struct NicBurstOutcome {
 /// pointing at the one `rx_buffer`; the caller reuses a single TX/RX frame
 /// pair across the burst because each frame is inspected before the next is
 /// rung). Each wrapped slot is re-armed (`DD` cleared) just before its frame
-/// and the RX tail `RDT` is advanced modulo `descriptors` after each
-/// completion, so the device refills it on the next lap. Each received
-/// frame must carry `expected_magic` at offset 14 with `rx_len` covering it,
-/// so a `DD` over the wrong DMA target counts as lost instead of passing.
+/// and the RX tail `RDT` is moved to that slot's own index after each
+/// completion, keeping an `N - 1` window so the device refills the slot on the
+/// next lap (moving it to `index + 1` would collapse the window and stall the
+/// next frame). Each received frame must carry `expected_magic` at offset 14
+/// with `rx_len` covering it, so a `DD` over the wrong DMA target counts as
+/// lost instead of passing.
 ///
 /// `rx_frame` is the backing slice of `rx_buffer`: its address must equal
 /// `rx_buffer` and it must cover `rx_len`, the same checked-backing rule the
@@ -2145,11 +2155,15 @@ where
         rx_errors: 0,
         polls: 0,
         elapsed: 0,
+        first_frame_ticks: 0,
+        steady_ticks: 0,
+        steady_frames: 0,
         last_rx_len: 0,
     };
     let start = clock();
     for slot in 0..frame_count {
         outcome.attempted += 1;
+        let frame_start = clock();
         let index = slot as usize % tx_descriptors;
         let rx_index = slot as usize % rx_descriptors;
         // Re-arm the RX descriptor before this frame: after a wrap it still
@@ -2207,16 +2221,14 @@ where
         match poll_rx_slot(rx_ring, rx_index, poll_limit) {
             Ok((completed, polls)) => {
                 outcome.polls += polls;
-                // Advance RDT so the device refills the slot on the next lap.
-                // Keep it inside program_rx_ring_with_tail's [1, descriptors-1]
-                // window: wrap 0 -> descriptors-1 re-arms the whole ring
-                // (REVIEW #1374).
-                let next_tail = (rx_index + 1) % rx_descriptors;
-                let rdt = if next_tail == 0 {
-                    rx_descriptors - 1
-                } else {
-                    next_tail
-                };
+                // Return the just-serviced buffer to the device by moving the RX
+                // tail to this slot's own index. With `RDH == rx_index + 1`, that
+                // leaves an `N - 1`-descriptor window (`{rx_index + 1 ..= rx_index
+                // - 1}`) which re-admits `rx_index` after one full lap. Setting
+                // the tail to `rx_index + 1` instead collapses the window to zero
+                // (`RDH == RDT`), so the device stops refilling and the very next
+                // frame times out -- the live NIC-SVC `tx=2 rx=1` regression.
+                let rdt = rx_index;
                 if !mmio.write_u32(E1000_REG_RDT, rdt as u32) {
                     let _ = reset_device(mmio);
                     return Err(NicBringupError::WriteRefused);
@@ -2235,6 +2247,13 @@ where
                     break;
                 }
                 outcome.rx_ok += 1;
+                let frame_ticks = clock().saturating_sub(frame_start);
+                if slot == 0 {
+                    outcome.first_frame_ticks = frame_ticks;
+                } else {
+                    outcome.steady_ticks = outcome.steady_ticks.saturating_add(frame_ticks);
+                    outcome.steady_frames += 1;
+                }
             }
             Err(NicBringupError::RxTimeout) => {
                 outcome.polls += poll_limit;
@@ -2260,17 +2279,25 @@ where
 /// Both inputs are **service-loop** measurements only (the TX doorbell plus the
 /// descriptor polls); bring-up and the receiver settle are excluded from both,
 /// so the comparison is per-frame CPU/service work and not a bring-up or settle
-/// amortization. `per_frame_ticks = shared_ticks / frames`; `ratio_milli =
-/// per_frame_ticks * 1000 / one_ticks` expresses the shared path's per-frame
-/// cost relative to the standalone frame (1000 == equal). `ok` holds when both
-/// arms did real work (`one_ticks`, `shared_ticks`, polls, `frames` all
-/// nonzero), the shared per-frame cost is nonzero, and sharing N frames does
-/// not cost more than [`NIC_COST_MAX_RATIO_MILLI`] per frame versus the
-/// one-shot frame -- i.e. the ring is not re-paying per-frame overhead as N
-/// grows.
+/// amortization. The burst now records the first frame (slot 0, cold) separately
+/// from the steady frames (`slots 1..`), and the per-frame cost is derived only
+/// from `steady_ticks / steady_frames`, excluding slot 0 (board #132). A zero
+/// `steady_frames` (slot 0 lost, so there is no steady sample) fails closed:
+/// `per_frame_ticks` is 0 and `ok` is false, never divided or claimed.
+///
+/// `ratio_milli = per_frame_ticks * 1000 / one_ticks` expresses the steady warm
+/// per-frame cost relative to the standalone (cold) one-shot frame.
+/// `cold_ratio_milli = first_frame_ticks * 1000 / per_frame_ticks` measures how
+/// much the burst's cold first frame costs versus a steady frame;
+/// `cold_start_dominates` is true when that exceeds
+/// [`NIC_COLD_START_DOMINATES_MILLI`], so the caller relabels the per-frame CPU
+/// claim instead of attributing a cold-start effect to steady service cost
+/// (board #132). `ok` additionally requires a full steady sample
+/// (`steady_frames == frames - 1`) and `ratio_milli <=
+/// [`NIC_COST_MAX_RATIO_MILLI`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NicServiceCost {
-    /// One-shot service-loop ticks for its single frame.
+    /// One-shot service-loop ticks for its single (cold) frame.
     pub one_ticks: u64,
     /// One-shot descriptor polls (TX + RX).
     pub one_polls: u32,
@@ -2278,12 +2305,23 @@ pub struct NicServiceCost {
     pub shared_ticks: u64,
     /// Shared-bring-up burst descriptor polls for all `frames` frames.
     pub shared_polls: u32,
-    /// Frames the shared burst serviced.
+    /// Frames the shared burst attempted.
     pub frames: u32,
-    /// `shared_ticks / frames` (integer, floored).
+    /// Service ticks of the burst's first frame (slot 0, cold).
+    pub first_frame_ticks: u64,
+    /// Summed service ticks of the steady frames (slots `1..`).
+    pub steady_ticks: u64,
+    /// Number of steady frames sampled.
+    pub steady_frames: u32,
+    /// `steady_ticks / steady_frames` (slot 0 excluded, integer floored).
     pub per_frame_ticks: u64,
     /// `per_frame_ticks * 1000 / one_ticks` (integer per-mille; 1000 == equal).
     pub ratio_milli: u64,
+    /// `first_frame_ticks * 1000 / per_frame_ticks` (cold vs steady per-mille).
+    pub cold_ratio_milli: u64,
+    /// True when the cold first frame costs more than
+    /// [`NIC_COLD_START_DOMINATES_MILLI`] per-mille of a steady frame.
+    pub cold_start_dominates: bool,
     /// Fail-closed verdict (see the struct docs).
     pub ok: bool,
 }
@@ -2292,26 +2330,49 @@ pub struct NicServiceCost {
 /// one-shot frame per frame before the CPU-overhead claim fails closed.
 pub const NIC_COST_MAX_RATIO_MILLI: u64 = 2_000;
 
-/// Compute the [`NicServiceCost`] verdict from the two service-loop arms. Pure
-/// and saturating, so the live witness and its host negatives share one rule.
+/// Threshold on `cold_ratio_milli`: when the burst's cold first frame costs
+/// more than twice a steady frame, cold-start dominates and the per-frame CPU
+/// claim is relabeled instead of comparing cold against warm (board #132).
+pub const NIC_COLD_START_DOMINATES_MILLI: u64 = 2_000;
+
+/// Compute the [`NicServiceCost`] verdict from the service-loop arms. Pure and
+/// saturating, so the live witness and its host negatives share one rule.
+#[allow(clippy::too_many_arguments)]
 pub fn measure_service_cost(
     one_ticks: u64,
     one_polls: u32,
     shared_ticks: u64,
     shared_polls: u32,
     frames: u32,
+    first_frame_ticks: u64,
+    steady_ticks: u64,
+    steady_frames: u32,
 ) -> NicServiceCost {
-    let per_frame_ticks = shared_ticks.checked_div(u64::from(frames)).unwrap_or(0);
+    let per_frame_ticks = steady_ticks
+        .checked_div(u64::from(steady_frames))
+        .unwrap_or(0);
     let ratio_milli = per_frame_ticks
         .saturating_mul(1_000)
         .checked_div(one_ticks)
         .unwrap_or(0);
-    let ok = one_ticks > 0
-        && shared_ticks > 0
-        && frames > 0
+    let cold_ratio_milli = first_frame_ticks
+        .saturating_mul(1_000)
+        .checked_div(per_frame_ticks)
+        .unwrap_or(0);
+    let cold_start_dominates = first_frame_ticks > 0
         && per_frame_ticks > 0
+        && cold_ratio_milli > NIC_COLD_START_DOMINATES_MILLI;
+    let full_steady_sample = frames > 0 && steady_frames == frames.saturating_sub(1);
+    let ok = one_ticks > 0
         && one_polls > 0
+        && shared_ticks > 0
         && shared_polls > 0
+        && frames > 0
+        && first_frame_ticks > 0
+        && steady_frames > 0
+        && steady_ticks > 0
+        && per_frame_ticks > 0
+        && full_steady_sample
         && ratio_milli <= NIC_COST_MAX_RATIO_MILLI;
     NicServiceCost {
         one_ticks,
@@ -2319,8 +2380,13 @@ pub fn measure_service_cost(
         shared_ticks,
         shared_polls,
         frames,
+        first_frame_ticks,
+        steady_ticks,
+        steady_frames,
         per_frame_ticks,
         ratio_milli,
+        cold_ratio_milli,
+        cold_start_dominates,
         ok,
     }
 }
@@ -3715,14 +3781,6 @@ mod tests {
     }
 
     impl BurstDevice {
-        fn wrote(&self, offset: u32) -> Option<u32> {
-            self.writes
-                .iter()
-                .rev()
-                .find(|entry| entry.0 == offset)
-                .map(|entry| entry.1)
-        }
-
         fn tdt_writes(&self) -> std::vec::Vec<u32> {
             self.writes
                 .iter()
@@ -3895,12 +3953,19 @@ mod tests {
                 lost: 0,
                 rx_errors: 0,
                 polls: 8,
-                elapsed: 1_000,
+                elapsed: 9_000,
+                first_frame_ticks: 1_000,
+                steady_ticks: 3_000,
+                steady_frames: 3,
                 last_rx_len: 68,
             }
         );
         assert_eq!(device.tdt_writes(), std::vec![0, 1, 2, 3, 4]);
-        assert_eq!(device.wrote(E1000_REG_RDT), Some(4));
+        assert_eq!(
+            device.rdt_writes(),
+            std::vec![4, 0, 1, 2, 3],
+            "RDT returns each serviced slot by moving the tail to its own index"
+        );
         assert_eq!(rig.rx_frame.0[14..30], *b"BASEOS-NIC-RING!");
     }
 
@@ -3952,8 +4017,8 @@ mod tests {
         );
         assert_eq!(
             device.rdt_writes(),
-            std::vec![7, 1, 2, 3, 4, 5, 6, 7, 7, 1],
-            "RDT advances after each RX completion and wraps 0 -> descriptors-1"
+            std::vec![7, 0, 1, 2, 3, 4, 5, 6, 7, 0],
+            "RDT returns each serviced slot by moving the tail to its own index, wrapping 0..descriptors-1"
         );
         assert_eq!(rig.rx_frame.0[14..30], *b"BASEOS-NIC-RING!");
     }
@@ -4160,15 +4225,19 @@ mod tests {
 
     #[test]
     fn service_cost_equal_frames_ratio_thousand_passes() {
-        let cost = measure_service_cost(1_000, 4, 8_000, 32, 8);
+        // 8-frame burst: slot 0 costs 1000 ticks, the 7 steady frames total
+        // 7000 ticks, so the slot-0-excluded per-frame cost is 1000.
+        let cost = measure_service_cost(1_000, 4, 8_000, 32, 8, 1_000, 7_000, 7);
         assert_eq!(cost.per_frame_ticks, 1_000);
         assert_eq!(cost.ratio_milli, 1_000);
+        assert_eq!(cost.cold_ratio_milli, 1_000);
+        assert!(!cost.cold_start_dominates);
         assert!(cost.ok);
     }
 
     #[test]
     fn service_cost_shared_cheaper_per_frame_still_passes() {
-        let cost = measure_service_cost(1_000, 4, 4_000, 32, 8);
+        let cost = measure_service_cost(1_000, 4, 4_000, 32, 8, 500, 3_500, 7);
         assert_eq!(cost.per_frame_ticks, 500);
         assert_eq!(cost.ratio_milli, 500);
         assert!(
@@ -4179,28 +4248,76 @@ mod tests {
 
     #[test]
     fn service_cost_rejects_zero_and_degenerate_arms() {
-        assert!(!measure_service_cost(0, 4, 8_000, 32, 8).ok, "one=0");
-        assert!(!measure_service_cost(1_000, 4, 0, 0, 8).ok, "shared=0");
-        assert!(!measure_service_cost(1_000, 0, 8_000, 32, 8).ok, "polls1=0");
-        assert!(!measure_service_cost(1_000, 4, 8_000, 0, 8).ok, "pollsN=0");
-        assert!(!measure_service_cost(1_000, 4, 8_000, 32, 0).ok, "frames=0");
-        // A burst under one tick per frame floors per_frame_ticks to zero.
-        assert!(!measure_service_cost(1_000, 4, 4, 32, 8).ok);
+        assert!(
+            !measure_service_cost(0, 4, 8_000, 32, 8, 1_000, 7_000, 7).ok,
+            "one=0"
+        );
+        assert!(
+            !measure_service_cost(1_000, 4, 0, 0, 8, 1_000, 7_000, 7).ok,
+            "shared=0"
+        );
+        assert!(
+            !measure_service_cost(1_000, 0, 8_000, 32, 8, 1_000, 7_000, 7).ok,
+            "polls1=0"
+        );
+        assert!(
+            !measure_service_cost(1_000, 4, 8_000, 0, 8, 1_000, 7_000, 7).ok,
+            "pollsN=0"
+        );
+        assert!(
+            !measure_service_cost(1_000, 4, 8_000, 32, 0, 1_000, 7_000, 7).ok,
+            "frames=0"
+        );
+        // A burst under one tick per steady frame floors per_frame_ticks to 0.
+        assert!(!measure_service_cost(1_000, 4, 8_000, 32, 8, 1_000, 4, 7).ok);
+        // No steady sample: slot 0 was the only serviced frame, so the burst
+        // cannot supply a warm per-frame cost and must fail closed.
+        assert!(
+            !measure_service_cost(1_000, 4, 1_000, 32, 1, 1_000, 0, 0).ok,
+            "steady_frames=0 must fail closed"
+        );
+        // A partial steady sample (not frames-1) must also fail closed rather
+        // than divide a truncated burst into a per-frame claim.
+        assert!(
+            !measure_service_cost(1_000, 4, 8_000, 32, 8, 1_000, 5_000, 5).ok,
+            "steady_frames != frames-1 must fail closed"
+        );
     }
 
     #[test]
     fn service_cost_rejects_per_frame_cost_more_than_double() {
-        let cost = measure_service_cost(1_000, 4, 24_000, 32, 8);
+        let cost = measure_service_cost(1_000, 4, 24_000, 32, 8, 1_000, 21_000, 7);
         assert_eq!(cost.ratio_milli, 3_000);
         assert!(!cost.ok, "3x per-frame service cost must fail closed");
         assert!(
-            measure_service_cost(1_000, 4, 16_000, 32, 8).ok,
+            measure_service_cost(1_000, 4, 16_000, 32, 8, 1_000, 14_000, 7).ok,
             "exactly 2x is the inclusive boundary"
         );
         assert!(
-            !measure_service_cost(1_000, 4, 16_008, 32, 8).ok,
-            "2001 per-mille is over the boundary (16008/8 = 2001)"
+            !measure_service_cost(1_000, 4, 16_008, 32, 8, 1_000, 14_007, 7).ok,
+            "2001 per-mille is over the boundary (14007/7 = 2001)"
         );
+    }
+
+    #[test]
+    fn service_cost_flags_cold_start_dominance() {
+        // Cold slot 0 costs 8x a steady frame: the burst cost is cold-dominated.
+        let cold = measure_service_cost(1_000, 4, 15_000, 32, 8, 8_000, 7_000, 7);
+        assert_eq!(cold.per_frame_ticks, 1_000);
+        assert_eq!(cold.cold_ratio_milli, 8_000);
+        assert!(cold.cold_start_dominates);
+        assert!(
+            cold.ok,
+            "the steady arm is still within the cost gate; only the claim is relabeled"
+        );
+        // Exactly 2x cold/steady is the inclusive non-dominance boundary.
+        let boundary = measure_service_cost(1_000, 4, 9_000, 32, 8, 2_000, 7_000, 7);
+        assert_eq!(boundary.cold_ratio_milli, 2_000);
+        assert!(!boundary.cold_start_dominates);
+        // One per-mille over the boundary dominates.
+        let over = measure_service_cost(1_000, 4, 9_001, 32, 8, 2_001, 7_000, 7);
+        assert_eq!(over.cold_ratio_milli, 2_001);
+        assert!(over.cold_start_dominates);
     }
 
     /// Read/write register-file shim implementing both `Mmio` and `MmioWrite`,

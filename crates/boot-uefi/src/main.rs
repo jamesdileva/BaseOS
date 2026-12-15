@@ -6648,6 +6648,9 @@ struct LiveNicRing {
     svc_ticks: u64,
     one_svc_ticks: u64,
     one_svc_polls: u32,
+    svc_first_frame_ticks: u64,
+    svc_steady_ticks: u64,
+    svc_steady_frames: u32,
     loss_tx: u32,
     loss_rx: u32,
     loss_lost: u32,
@@ -6668,7 +6671,8 @@ struct LiveNicRing {
 /// `NIC-SVC ok=<0|1> tx=<dec> rx=<dec> len=<dec> err=<dec> lost=<dec>
 /// polls=<dec> ticks=<dec> frames=<dec> free=<0|1>`, then the calibrated
 /// service-cost witness `NIC-COST ok=<0|1> model=service one=<dec> polls1=<dec>
-/// shared=<dec> pollsN=<dec> burst=<dec> per=<dec> ratio=<dec> free=<0|1>`, then
+/// shared=<dec> pollsN=<dec> burst=<dec> per=<dec> ratio=<dec> cold=<dec>
+/// steady=<dec> sframes=<dec> coldratio=<dec> colddom=<0|1> free=<0|1>`, then
 /// the live loss-injection witness `NIC-LOSS ok=<0|1> tx=<dec> rx=<dec>
 /// lost=<dec> err=<dec>`, then the RX-disabled drop witness `NIC-DROP ok=<0|1>
 /// en=<0|1> dis=<0|1> tx=<0|1> dd=<0|1> acc=<0|1> err=<dec> ptx=<0|1> prx=<0|1>
@@ -6745,6 +6749,9 @@ fn write_nic_ring_line<E>(
                 ring.svc_ticks,
                 ring.svc_polls,
                 NIC_SVC_FRAMES,
+                ring.svc_first_frame_ticks,
+                ring.svc_steady_ticks,
+                ring.svc_steady_frames,
             );
             let cost_ok = cost.ok && free.ok();
             write_str(emit, "NIC-COST ok=")?;
@@ -6763,6 +6770,16 @@ fn write_nic_ring_line<E>(
             write_u64_dec(emit, cost.per_frame_ticks)?;
             write_str(emit, " ratio=")?;
             write_u64_dec(emit, cost.ratio_milli)?;
+            write_str(emit, " cold=")?;
+            write_u64_dec(emit, cost.first_frame_ticks)?;
+            write_str(emit, " steady=")?;
+            write_u64_dec(emit, cost.steady_ticks)?;
+            write_str(emit, " sframes=")?;
+            write_u64_dec(emit, u64::from(cost.steady_frames))?;
+            write_str(emit, " coldratio=")?;
+            write_u64_dec(emit, cost.cold_ratio_milli)?;
+            write_str(emit, " colddom=")?;
+            write_u64_dec(emit, u64::from(cost.cold_start_dominates))?;
             write_str(emit, " free=")?;
             write_u64_dec(emit, u64::from(free.ok()))?;
             write_str(emit, "\n")?;
@@ -7109,6 +7126,9 @@ unsafe fn live_nic_ring(
         svc_ticks: svc.elapsed,
         one_svc_ticks: outcome.service_ticks,
         one_svc_polls: outcome.service_polls,
+        svc_first_frame_ticks: svc.first_frame_ticks,
+        svc_steady_ticks: svc.steady_ticks,
+        svc_steady_frames: svc.steady_frames,
         loss_tx: loss.tx_ok,
         loss_rx: loss.rx_ok,
         loss_lost: loss.lost,
@@ -12033,6 +12053,9 @@ mod tests {
             concat!("ring.svc_", "ticks"),
             concat!("ring.svc_", "polls"),
             concat!("NIC_SVC_", "FRAMES"),
+            concat!("ring.svc_first_frame_", "ticks"),
+            concat!("ring.svc_steady_", "ticks"),
+            concat!("ring.svc_steady_", "frames"),
         ] {
             assert!(
                 after.contains(needle),
@@ -12052,6 +12075,11 @@ mod tests {
             " burst=",
             " per=",
             " ratio=",
+            " cold=",
+            " steady=",
+            " sframes=",
+            " coldratio=",
+            " colddom=",
             " free=",
         ] {
             assert!(

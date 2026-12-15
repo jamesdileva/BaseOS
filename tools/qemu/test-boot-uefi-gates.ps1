@@ -407,13 +407,14 @@ if (($ndrop -notlike '*NIC-DROP ok=1 *') -or (-not $ndrop.Contains('en=1[ \t]dis
   Write-Output "GATE TEST FAIL (NIC-DROP pattern missing ok=1/en=1/dis=0/tx=1/dd=0/acc=0/err=0/ptx=1/prx=1/pacc=1 tightening: $ndrop)"
   exit 1
 }
-# S16 residual (board #130): the NIC-COST gate pins the per-frame service-cost
-# comparison. Literal space after `ok=1` stops `ok=10`; every raw arm is
-# required nonzero (`one`, `polls1`, `shared`, `pollsN`, `burst`, `per`), and
-# `free=1(\s|$)` ends the line. `ratio` is shape-only here; the <=2x bound is
-# enforced in firmware by measure_service_cost and pinned by host unit tests.
-if (($ncost -notlike '*NIC-COST ok=1 model=service *') -or (-not $ncost.Contains('one=[1-9]\d*[ \t]polls1=[1-9]\d*[ \t]shared=[1-9]\d*[ \t]pollsN=[1-9]\d*[ \t]burst=[1-9]\d*[ \t]per=[1-9]\d*[ \t]ratio=\d+[ \t]free=1(\s|$)'))) {
-  Write-Output "GATE TEST FAIL (NIC-COST pattern missing ok=1/model=service/nonzero arms/ratio/free=1 tightening: $ncost)"
+# S16 residual (board #130/#132): the NIC-COST gate pins the per-frame
+# service-cost comparison. Literal space after `ok=1` stops `ok=10`; every raw
+# arm is required nonzero (`one`, `polls1`, `shared`, `pollsN`, `burst`, `per`,
+# `cold`, `steady`, `sframes`), `colddom` must be 0/1, and `free=1(\s|$)` ends
+# the line. `ratio` is shape-only here; the <=2x bound and `sframes==burst-1`
+# are enforced in firmware by measure_service_cost and pinned by host unit tests.
+if (($ncost -notlike '*NIC-COST ok=1 model=service *') -or (-not $ncost.Contains('one=[1-9]\d*[ \t]polls1=[1-9]\d*[ \t]shared=[1-9]\d*[ \t]pollsN=[1-9]\d*[ \t]burst=[1-9]\d*[ \t]per=[1-9]\d*[ \t]ratio=\d+[ \t]cold=[1-9]\d*[ \t]steady=[1-9]\d*[ \t]sframes=[1-9]\d*[ \t]coldratio=\d+[ \t]colddom=[01][ \t]free=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-COST pattern missing ok=1/model=service/nonzero arms/cold+steady/colddom/ratio/free=1 tightening: $ncost)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -766,16 +767,20 @@ $cases = @(
   @("NDROP-pacc0", $ndrop, "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=0`n", $false, "an after-positive that did not land cannot attribute the drop"),
   @("NDROP-ten", $ndrop, "NIC-DROP ok=10 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "ok=10 fails"),
   @("NDROP-split", $ndrop, "NIC-DROP ok=1 en=1 dis=0`n tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1`n", $false, "newline-split fails"),
-  @("NC-good", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=1`n", $true, "per-frame service cost within 2x passes"),
-  @("NC-ok0", $ncost, "NIC-COST ok=0 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=1`n", $false, "ok=0 fails fail-closed"),
-  @("NC-one0", $ncost, "NIC-COST ok=1 model=service one=0 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=0 free=1`n", $false, "zero one-shot ticks fails"),
-  @("NC-shared0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=0 pollsN=0 burst=8 per=0 ratio=0 free=1`n", $false, "zero shared ticks fails"),
-  @("NC-burst0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=0 per=0 ratio=0 free=1`n", $false, "zero burst frame count fails"),
-  @("NC-per0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=0 ratio=0 free=1`n", $false, "zero per-frame ticks fails"),
-  @("NC-polls0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=0 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=1`n", $false, "zero one-shot polls fails"),
-  @("NC-notfree", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=0`n", $false, "unreleased frames fail"),
-  @("NC-ten", $ncost, "NIC-COST ok=10 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=1`n", $false, "ok=10 fails"),
-  @("NC-split", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2`n shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 free=1`n", $false, "newline-split fails"),
+  @("NC-good", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $true, "per-frame service cost within 2x passes"),
+  @("NC-ok0", $ncost, "NIC-COST ok=0 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "ok=0 fails fail-closed"),
+  @("NC-one0", $ncost, "NIC-COST ok=1 model=service one=0 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=0 cold=1000 steady=7000 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "zero one-shot ticks fails"),
+  @("NC-shared0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=0 pollsN=0 burst=8 per=0 ratio=0 cold=1000 steady=7000 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "zero shared ticks fails"),
+  @("NC-burst0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=0 per=0 ratio=0 cold=1000 steady=7000 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "zero burst frame count fails"),
+  @("NC-per0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=0 ratio=0 cold=1000 steady=7000 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "zero per-frame ticks fails"),
+  @("NC-polls0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=0 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "zero one-shot polls fails"),
+  @("NC-cold0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=0 steady=7000 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "missing cold slot-0 sample fails"),
+  @("NC-steady0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=0 sframes=7 coldratio=0 colddom=0 free=1`n", $false, "zero steady ticks fails"),
+  @("NC-sframes0", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=0 coldratio=0 colddom=0 free=1`n", $false, "zero steady frames (no warm sample) fails closed"),
+  @("NC-colddom2", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=8000 steady=7000 sframes=7 coldratio=8000 colddom=2 free=1`n", $false, "non-boolean colddom fails"),
+  @("NC-notfree", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=0`n", $false, "unreleased frames fail"),
+  @("NC-ten", $ncost, "NIC-COST ok=10 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "ok=10 fails"),
+  @("NC-split", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2`n shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),
