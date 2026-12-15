@@ -11566,8 +11566,9 @@ Format per entry (per `implementation-guide.md` §31):
   ~20 lines in the shim and removes that gap.
 - **Expected:** `RDT=(index+1)%N` fails the host burst test; `RDT=index` passes.
 - **Measured:** Temporarily restoring `RDT=(rx_index+1)%rx_descriptors` makes
-  `burst_wraps_*` fail at `attempted == 9` with `left: 2` (the burst stalls
-  after the empty window); reverting to `RDT=rx_index` passes all 6 burst
+  `burst_wraps_*` fail with `assert_eq!(attempted, 9)` firing at `attempted == 2`
+  (`left: 2`) because the burst stalls after the empty window; reverting to
+  `RDT=rx_index` passes all 6 burst
   tests. Full `cargo test -p baseos-kernel` 624 passed / 1 ignored;
   `cargo fmt --all -- --check` clean; `cargo clippy -p baseos-kernel
   --all-targets -D warnings` clean.
