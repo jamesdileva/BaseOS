@@ -3768,6 +3768,13 @@ mod tests {
     /// slot `DD`, copies the TX frame into the RX buffer, and completes the
     /// RX slot with length `tx_len + 4` (FCS, as QEMU reports). `drop_slot`
     /// leaves the RX slot incomplete; `corrupt_magic` flips the magic byte.
+    ///
+    /// The RX side models the e1000's device-owned `[RDH, RDT)` window: a
+    /// received frame only fills the descriptor at `RDH` while the window is
+    /// non-empty, and each completion advances `RDH`. Modelling the window is
+    /// what lets the host suite falsify an RDT-roll regression: an `RDT` that
+    /// collapses the window to `RDH == RDT` stalls the next completion instead
+    /// of silently succeeding (board #133).
     struct BurstDevice {
         regs: std::collections::BTreeMap<u32, u32>,
         writes: std::vec::Vec<(u32, u32)>,
@@ -3775,6 +3782,7 @@ mod tests {
         rx_ring: *mut u8,
         tx_frame: *const u8,
         rx_frame: *mut u8,
+        rdh: u32,
         drop_slot: Option<u32>,
         corrupt_magic: bool,
         tx_doorbell_started: bool,
@@ -3815,6 +3823,11 @@ mod tests {
     impl crate::nvme::MmioWrite for BurstDevice {
         fn write_u32(&mut self, offset: u32, value: u32) -> bool {
             self.writes.push((offset, value));
+            if offset == E1000_REG_RDH {
+                self.rdh = value;
+                self.regs.insert(offset, value);
+                return true;
+            }
             if offset == E1000_REG_TDT {
                 let count = (self.regs.get(&E1000_REG_TDLEN).copied().unwrap_or(0) as usize)
                     / E1000_DESCRIPTOR_LEN;
@@ -3827,7 +3840,13 @@ mod tests {
                 }
                 let slot = ((value as usize) + count - 1) % count;
                 let tx_off = slot * E1000_DESCRIPTOR_LEN;
-                let rx_off = slot * E1000_DESCRIPTOR_LEN;
+                // The receiver fills the descriptor at its head (`RDH`) and only
+                // while the software-armed `[RDH, RDT)` window is non-empty. When
+                // the tail is rolled onto the head the window is empty, so no
+                // completion is written and the driver's RX poll must time out.
+                let rdh = (self.rdh as usize) % count;
+                let rdt = (self.regs.get(&E1000_REG_RDT).copied().unwrap_or(0) as usize) % count;
+                let window_open = rdh != rdt;
                 // SAFETY: the test owns the rings/frames for the whole call
                 // and publishes their raw pointers only to this shim.
                 unsafe {
@@ -3836,7 +3855,8 @@ mod tests {
                         *self.tx_ring.add(tx_off + 9),
                     ]);
                     *self.tx_ring.add(tx_off + 12) |= TX_DESC_STATUS_DD;
-                    if self.drop_slot != Some(slot as u32) {
+                    if window_open && self.drop_slot != Some(rdh as u32) {
+                        let rx_off = rdh * E1000_DESCRIPTOR_LEN;
                         core::ptr::copy_nonoverlapping(
                             self.tx_frame,
                             self.rx_frame,
@@ -3851,6 +3871,10 @@ mod tests {
                         *self.rx_ring.add(rx_off + 12) = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
                         *self.rx_ring.add(rx_off + 13) = 0;
                     }
+                }
+                if window_open {
+                    self.rdh = ((rdh + 1) % count) as u32;
+                    self.regs.insert(E1000_REG_RDH, self.rdh);
                 }
                 self.regs.insert(offset, value);
                 return true;
@@ -3903,6 +3927,7 @@ mod tests {
             rx_ring: rig.rx_ring.0.as_mut_ptr(),
             tx_frame: rig.tx_frame.0.as_ptr(),
             rx_frame: rig.rx_frame.0.as_mut_ptr(),
+            rdh: 0,
             drop_slot,
             corrupt_magic,
             tx_doorbell_started: false,
@@ -4021,6 +4046,40 @@ mod tests {
             "RDT returns each serviced slot by moving the tail to its own index, wrapping 0..descriptors-1"
         );
         assert_eq!(rig.rx_frame.0[14..30], *b"BASEOS-NIC-RING!");
+    }
+
+    #[test]
+    fn burst_device_withholds_rx_completion_when_the_window_is_empty() {
+        let mut rig = burst_rig();
+        let (tx, rx) = burst_specs(&rig);
+        let mut device = burst_device(&mut rig, None, false);
+        program_tx_ring(&mut device, tx).unwrap();
+        // Arm exactly one RX descriptor: RDH=0, RDT=1 leaves the window `{0}`.
+        program_rx_ring_with_tail(&mut device, rx, 1).unwrap();
+        let descriptor = TxDescriptor {
+            buffer_addr: rig.tx_frame.0.as_ptr() as u64,
+            length: 64,
+            cso: 0,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+            status: 0,
+            css: 0,
+            special: 0,
+        };
+        store_tx_descriptor_in(tx, &mut rig.tx_ring.0, 0, descriptor).unwrap();
+        assert!(device.write_u32(E1000_REG_TDT, 1));
+        assert_ne!(
+            rig.rx_ring.0[12], 0,
+            "the armed descriptor at RDH must complete"
+        );
+        // The first completion advanced RDH to 1, so RDH == RDT: the window is
+        // empty and the next frame must be withheld until software re-arms it.
+        store_tx_descriptor_in(tx, &mut rig.tx_ring.0, 1, descriptor).unwrap();
+        assert!(device.write_u32(E1000_REG_TDT, 2));
+        assert_eq!(
+            rig.rx_ring.0[E1000_DESCRIPTOR_LEN + 12],
+            0,
+            "an empty [RDH, RDT) window must withhold the RX completion"
+        );
     }
 
     #[test]

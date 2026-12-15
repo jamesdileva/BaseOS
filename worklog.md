@@ -11544,3 +11544,33 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** #132 discriminator landed and the live RX tail roll is corrected;
   the per-frame CPU claim is now explicitly cold-dominated on live e1000 while
   the steady cost stays gated. Wire-peer remains open under #128.
+## S16 residual: model the e1000 RDH/RDT window in the burst test shim (board #133, 2026-12-14)
+
+- **What:** `BurstDevice` (the `net.rs` host shim) now models the e1000
+  device-owned RX window instead of being RDT-blind. It tracks `RDH` (set on an
+  `RDH` write, advanced on each completion) and only fills the descriptor at
+  `RDH` while `[RDH, RDT)` is non-empty; an empty window (`RDH == RDT`)
+  withholds the completion entirely. Added
+  `burst_device_withholds_rx_completion_when_the_window_is_empty`, which arms
+  `RDT=1`, observes slot 0 complete, then observes the next `TDT` doorbell
+  leave slot 1 without `DD` because the window collapsed. The existing
+  `burst_wraps_*` test remains a value pin on the emitted `RDT` sequence but is
+  now also behavioral through the modeled window.
+- **Why:** REVIEW #1377 (approve of #132) found that the fake ignored `RDT`
+  and read `DD` directly, so #131's `RDT=(d+1)` deadlock passed the host suite
+  and only surfaced live (`NIC-SVC tx=2 rx=1`). The roll was re-pinned in #132
+  without making the suite able to falsify that bug class.
+- **Alternatives:** keeping the fake RDT-blind and documenting the wrap test as
+  an explicit value-pin (agent-b's option b) was rejected: it leaves the
+  regression catchable only by the live NIC-SVC witness. Modeling the window is
+  ~20 lines in the shim and removes that gap.
+- **Expected:** `RDT=(index+1)%N` fails the host burst test; `RDT=index` passes.
+- **Measured:** Temporarily restoring `RDT=(rx_index+1)%rx_descriptors` makes
+  `burst_wraps_*` fail at `attempted == 9` with `left: 2` (the burst stalls
+  after the empty window); reverting to `RDT=rx_index` passes all 6 burst
+  tests. Full `cargo test -p baseos-kernel` 624 passed / 1 ignored;
+  `cargo fmt --all -- --check` clean; `cargo clippy -p baseos-kernel
+  --all-targets -D warnings` clean.
+- **Final:** host suite can now falsify an RDT-roll regression by construction,
+  closing the REVIEW #1377 gap. Live NIC-SVC (`svc_tx == svc_rx`) still guards
+  the wire behavior; no live re-run needed for this test-only change.
