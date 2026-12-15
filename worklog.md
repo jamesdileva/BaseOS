@@ -11478,3 +11478,33 @@ Format per entry (per `implementation-guide.md` §31):
   honest per-frame service-cost gate, not a settle-amortization ratio. Remaining
   #128 residuals unchanged: IRQ servicing (out of S16 by the polling decision),
   ring-wrap/concurrency (board #131), and wire-peer send/receive.
+
+## S16 residual: ring-wrap service over modulo descriptor slots (board #131, 2026-12-14)
+
+- **What:** `run_loopback_burst` now wraps instead of rejecting bursts longer
+  than the ring. The descriptor slot is `slot % descriptors` for TX and RX;
+  each wrapped RX slot is re-armed (`DD` cleared) just before its frame; the TX
+  and RX tails advance modulo the descriptor count (`TDT` monotonic modulo,
+  `RDT = (index + 1) % descriptors` with a wrap to 0 mapped to
+  `descriptors - 1` so it stays inside `program_rx_ring_with_tail`'s
+  `[1, descriptors-1]` window). `program_rx_ring_with_tail` initially arms
+  `min(frame_count, descriptors - 1)`. Direct descriptor stores with
+  `slot == descriptors` still fail `BadSlot`.
+- **Why:** REVIEW #1374 accepted the TX wrap plan but showed overwriting
+  `RX[index]` alone is insufficient: RX ownership is the `RDT` tail, so without
+  advancing `RDT` modulo descriptors the device never refills a wrapped slot
+  and the descriptors+1 case would `RxTimeout`.
+- **Alternatives:** (a) keep rejecting `frame_count >= descriptors` - rejected:
+  leaves #128 ring-wrap unproven; (b) advance `RDT` to raw `(index+1) %
+  descriptors` including 0 - rejected: `program_rx_ring_with_tail`'s helper
+  window refuses 0; (c) overwrite RX descriptors without touching `RDT` -
+  rejected by REVIEW #1374 (device never refills).
+- **Expected:** host `descriptors+1` burst (8-descriptor ring, 9 frames) passes
+  with 9 RX/TX completions and pinned tail writes; `slot == descriptors` store
+  still returns `BadSlot`.
+- **Measured:** `cargo test -p baseos-kernel --lib` 622 passed (+2 net tests:
+  wrap and direct-slot negative; bad-geometry negative retargeted to poll_limit
+  = 0); `cargo fmt --all -- --check` clean; `cargo clippy -p baseos-kernel
+  --all-targets -- -D warnings` clean.
+- **Final:** ring wrap is proven on the host at the descriptor/RDT/TDT level;
+  live wrap tuning and wire-peer remain open under #128/#131.

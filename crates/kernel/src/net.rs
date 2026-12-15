@@ -2039,15 +2039,19 @@ pub struct NicBurstOutcome {
 
 /// Sustained polling service: bring the device up once (same order as
 /// [`run_loopback_probe`]), then service `frame_count` sequential TX/RX
-/// frames on descriptor slots `0..frame_count`, polling each descriptor to
-/// `DD` before ringing the next tail. This is the polling alternative to
-/// interrupt servicing for the masked-IRQ boot path (board #128): one
-/// bring-up and one receiver settle serve the whole burst.
+/// frames, polling each descriptor to `DD` before ringing the next tail. The
+/// descriptor slot advances as `slot % descriptors`, so a burst longer than
+/// the ring wraps instead of being refused (board #131). This is the polling
+/// alternative to interrupt servicing for the masked-IRQ boot path (board
+/// #128): one bring-up and one receiver settle serve the whole burst.
 ///
 /// Every RX slot is pre-armed before the receiver is enabled
-/// (`program_rx_ring_with_tail(.., frame_count)`, all pointing at the one
-/// `rx_buffer`; the caller reuses a single TX/RX frame pair across the burst
-/// because each frame is inspected before the next is rung). Each received
+/// (`program_rx_ring_with_tail(.., min(frame_count, descriptors - 1))`, all
+/// pointing at the one `rx_buffer`; the caller reuses a single TX/RX frame
+/// pair across the burst because each frame is inspected before the next is
+/// rung). Each wrapped slot is re-armed (`DD` cleared) just before its frame
+/// and the RX tail `RDT` is advanced modulo `descriptors` after each
+/// completion, so the device refills it on the next lap. Each received
 /// frame must carry `expected_magic` at offset 14 with `rx_len` covering it,
 /// so a `DD` over the wrong DMA target counts as lost instead of passing.
 ///
@@ -2084,11 +2088,7 @@ where
     C: FnMut() -> u64,
     S: FnMut(),
 {
-    if poll_limit == 0
-        || frame_count == 0
-        || frame_count >= tx.descriptors()
-        || frame_count >= rx.descriptors()
-    {
+    if poll_limit == 0 || frame_count == 0 {
         return Err(NicBringupError::BadSlot);
     }
     if expected_magic.is_empty()
@@ -2101,7 +2101,9 @@ where
     if rx_frame.as_ptr() as u64 != rx_buffer {
         return Err(NicBringupError::RingBackingMismatch);
     }
-    for slot in 0..frame_count as usize {
+    let tx_descriptors = tx.descriptors() as usize;
+    let rx_descriptors = rx.descriptors() as usize;
+    for slot in 0..(frame_count as usize).min(rx_descriptors) {
         store_rx_descriptor_in(
             rx,
             rx_ring,
@@ -2122,7 +2124,8 @@ where
         set_tipg(mmio)?;
         set_link_up(mmio)?;
         wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
-        program_rx_ring_with_tail(mmio, rx, frame_count)?;
+        let initial_tail = (frame_count as usize).min(rx_descriptors - 1) as u32;
+        program_rx_ring_with_tail(mmio, rx, initial_tail)?;
         program_tx_ring(mmio, tx)?;
         enable_receiver(mmio)?;
         settle();
@@ -2147,7 +2150,27 @@ where
     let start = clock();
     for slot in 0..frame_count {
         outcome.attempted += 1;
-        let index = slot as usize;
+        let index = slot as usize % tx_descriptors;
+        let rx_index = slot as usize % rx_descriptors;
+        // Re-arm the RX descriptor before this frame: after a wrap it still
+        // carries the previous lap's DD, which would be misread as a fresh
+        // completion (board #131).
+        if let Err(err) = store_rx_descriptor_in(
+            rx,
+            rx_ring,
+            rx_index,
+            RxDescriptor {
+                buffer_addr: rx_buffer,
+                length: rx_len,
+                checksum: 0,
+                status: 0,
+                errors: 0,
+                special: 0,
+            },
+        ) {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
         let tx_descriptor = TxDescriptor {
             buffer_addr: tx_frame,
             length: tx_len,
@@ -2161,7 +2184,8 @@ where
             let _ = reset_device(mmio);
             return Err(err);
         }
-        if !mmio.write_u32(E1000_REG_TDT, slot + 1) {
+        let tx_tail = ((index + 1) % tx_descriptors) as u32;
+        if !mmio.write_u32(E1000_REG_TDT, tx_tail) {
             let _ = reset_device(mmio);
             return Err(NicBringupError::WriteRefused);
         }
@@ -2180,9 +2204,23 @@ where
                 return Err(err);
             }
         }
-        match poll_rx_slot(rx_ring, index, poll_limit) {
+        match poll_rx_slot(rx_ring, rx_index, poll_limit) {
             Ok((completed, polls)) => {
                 outcome.polls += polls;
+                // Advance RDT so the device refills the slot on the next lap.
+                // Keep it inside program_rx_ring_with_tail's [1, descriptors-1]
+                // window: wrap 0 -> descriptors-1 re-arms the whole ring
+                // (REVIEW #1374).
+                let next_tail = (rx_index + 1) % rx_descriptors;
+                let rdt = if next_tail == 0 {
+                    rx_descriptors - 1
+                } else {
+                    next_tail
+                };
+                if !mmio.write_u32(E1000_REG_RDT, rdt as u32) {
+                    let _ = reset_device(mmio);
+                    return Err(NicBringupError::WriteRefused);
+                }
                 outcome.last_rx_len = completed.length;
                 let magic_ok = completed.length as usize >= 14 + expected_magic.len()
                     && rx_frame[14..14 + expected_magic.len()] == *expected_magic;
@@ -3467,6 +3505,21 @@ mod tests {
     }
 
     #[test]
+    fn ring_wrap_still_rejects_a_direct_descriptor_slot_equal_to_count() {
+        let mut ring = AlignedRing([0u8; 128]);
+        let spec = NicRingSpec::from_buffer(identity_window_for(&ring.0), &ring.0).unwrap();
+        assert_eq!(spec.descriptors(), 8);
+        assert_eq!(
+            store_tx_descriptor_in(spec, &mut ring.0, 8, TxDescriptor::ZERO),
+            Err(NicBringupError::BadSlot)
+        );
+        assert_eq!(
+            store_rx_descriptor_in(spec, &mut ring.0, 8, RxDescriptor::ZERO),
+            Err(NicBringupError::BadSlot)
+        );
+    }
+
+    #[test]
     fn descriptor_store_rejects_out_of_range_slot() {
         let mut ring = [0u8; E1000_DESCRIPTOR_LEN];
         assert_eq!(
@@ -3658,6 +3711,7 @@ mod tests {
         rx_frame: *mut u8,
         drop_slot: Option<u32>,
         corrupt_magic: bool,
+        tx_doorbell_started: bool,
     }
 
     impl BurstDevice {
@@ -3673,6 +3727,14 @@ mod tests {
             self.writes
                 .iter()
                 .filter(|entry| entry.0 == E1000_REG_TDT)
+                .map(|entry| entry.1)
+                .collect()
+        }
+
+        fn rdt_writes(&self) -> std::vec::Vec<u32> {
+            self.writes
+                .iter()
+                .filter(|entry| entry.0 == E1000_REG_RDT)
                 .map(|entry| entry.1)
                 .collect()
         }
@@ -3695,8 +3757,17 @@ mod tests {
     impl crate::nvme::MmioWrite for BurstDevice {
         fn write_u32(&mut self, offset: u32, value: u32) -> bool {
             self.writes.push((offset, value));
-            if offset == E1000_REG_TDT && value > 0 {
-                let slot = (value - 1) as usize;
+            if offset == E1000_REG_TDT {
+                let count = (self.regs.get(&E1000_REG_TDLEN).copied().unwrap_or(0) as usize)
+                    / E1000_DESCRIPTOR_LEN;
+                if value != 0 {
+                    self.tx_doorbell_started = true;
+                }
+                if count == 0 || (value == 0 && !self.tx_doorbell_started) {
+                    self.regs.insert(offset, value);
+                    return true;
+                }
+                let slot = ((value as usize) + count - 1) % count;
                 let tx_off = slot * E1000_DESCRIPTOR_LEN;
                 let rx_off = slot * E1000_DESCRIPTOR_LEN;
                 // SAFETY: the test owns the rings/frames for the whole call
@@ -3707,7 +3778,7 @@ mod tests {
                         *self.tx_ring.add(tx_off + 9),
                     ]);
                     *self.tx_ring.add(tx_off + 12) |= TX_DESC_STATUS_DD;
-                    if self.drop_slot != Some(value - 1) {
+                    if self.drop_slot != Some(slot as u32) {
                         core::ptr::copy_nonoverlapping(
                             self.tx_frame,
                             self.rx_frame,
@@ -3776,6 +3847,7 @@ mod tests {
             rx_frame: rig.rx_frame.0.as_mut_ptr(),
             drop_slot,
             corrupt_magic,
+            tx_doorbell_started: false,
         }
     }
 
@@ -3829,6 +3901,60 @@ mod tests {
         );
         assert_eq!(device.tdt_writes(), std::vec![0, 1, 2, 3, 4]);
         assert_eq!(device.wrote(E1000_REG_RDT), Some(4));
+        assert_eq!(rig.rx_frame.0[14..30], *b"BASEOS-NIC-RING!");
+    }
+
+    #[test]
+    fn burst_wraps_the_ring_and_advances_rdt_modulo_descriptors() {
+        let mut rig = burst_rig();
+        let ring_len = 128usize;
+        let tx = NicRingSpec::from_buffer(
+            identity_window_for(&rig.tx_ring.0[..ring_len]),
+            &rig.tx_ring.0[..ring_len],
+        )
+        .unwrap();
+        let rx = NicRingSpec::from_buffer(
+            identity_window_for(&rig.rx_ring.0[..ring_len]),
+            &rig.rx_ring.0[..ring_len],
+        )
+        .unwrap();
+        assert_eq!(tx.descriptors(), 8);
+        assert_eq!(rx.descriptors(), 8);
+        let mut device = burst_device(&mut rig, None, false);
+        let mut clock = stepped_clock(1_000);
+        let mut settle = || {};
+        let outcome = run_loopback_burst(
+            &mut device,
+            tx,
+            &mut rig.tx_ring.0[..ring_len],
+            rig.tx_frame.0.as_ptr() as u64,
+            64,
+            rx,
+            &mut rig.rx_ring.0[..ring_len],
+            rig.rx_frame.0.as_ptr() as u64,
+            &rig.rx_frame.0,
+            2048,
+            b"BASEOS-NIC-RING!",
+            9,
+            &mut clock,
+            &mut settle,
+            16,
+        )
+        .unwrap();
+        assert_eq!(outcome.attempted, 9);
+        assert_eq!(outcome.tx_ok, 9);
+        assert_eq!(outcome.rx_ok, 9);
+        assert_eq!(outcome.lost, 0);
+        assert_eq!(
+            device.tdt_writes(),
+            std::vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1],
+            "the TX tail advances monotonically modulo the descriptor count"
+        );
+        assert_eq!(
+            device.rdt_writes(),
+            std::vec![7, 1, 2, 3, 4, 5, 6, 7, 7, 1],
+            "RDT advances after each RX completion and wraps 0 -> descriptors-1"
+        );
         assert_eq!(rig.rx_frame.0[14..30], *b"BASEOS-NIC-RING!");
     }
 
@@ -3940,13 +4066,13 @@ mod tests {
                 &rig.rx_frame.0,
                 2048,
                 b"BASEOS-NIC-RING!",
-                256,
+                4,
                 &mut clock,
                 &mut settle,
-                16,
+                0,
             ),
             Err(NicBringupError::BadSlot),
-            "frame_count must stay below the ring descriptor count"
+            "a zero poll limit must be refused"
         );
         assert_eq!(
             run_loopback_burst(
