@@ -11575,3 +11575,51 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** host suite can now falsify an RDT-roll regression by construction,
   closing the REVIEW #1377 gap. Live NIC-SVC (`svc_tx == svc_rx`) still guards
   the wire behavior; no live re-run needed for this test-only change.
+## S16 residual: IRQ-driven RX service core + ISR-only completion counter (board #134/#128, 2026-12-15)
+
+- **What:** first slice of #134 item (1), the host-verifiable core of an
+  interrupt-driven e1000 RX service. Adds the e1000 interrupt register contract
+  (`ICR=0x00C0`, `IMS=0x00D0`, `RXT0=1<<7`, `RXDMT0=1<<4`, `RXO=1<<6`,
+  `E1000_ICR_RX_MASK`, `E1000_IMS_RX`), `enable_rx_interrupts` (IMS write),
+  `claim_nic_interrupt` (ICR read-and-clear, fails closed on an unreadable
+  register), and `service_nic_irq` (the ISR body: claim ICR, record into the
+  counter). Adds `RxIrqCounter`, an ISR-only completion counter whose
+  `record_isr`/`take_pending` both require `&IrqGuard` (the timer
+  `tick_gated`/`take_gated` pattern): an RX cause bit adds one pending
+  completion, a non-RX cause is counted spurious and adds none, task drain is
+  atomic and does not erase history. Adds `NicIrqSource`, `NicIrqBurstOutcome`,
+  and `run_loopback_irq_burst`, which mirrors the polling burst bring-up but
+  waits on ISR-recorded completions instead of spinning on the RX descriptor's
+  `DD` bit; it is bounded, resets on loss, and validates DD/errors/length/magic
+  and the RDT roll like the polling path. Five host tests pin: RX-only cause
+  decoding + drain, IMS/ICR claim/service + fail-closed refusals, frames
+  serviced from ISR completions, fail-closed timeout when no IRQ is delivered
+  (DD present does not shorten the wait), and non-RX causes never waking the
+  loop.
+- **Why:** #134 narrowed #128 to (1) IRQ-driven RX service with an ISR-only
+  completion counter and (2) a true wire packet-loss test; the prior S16 scope
+  decision put IRQ servicing out of S16 because the boot path has no NIC
+  vector/PIC routing. Landing the counter + claim + service loop and its
+  falsifiable negatives first fixes the contract on the host before any
+  interrupt-controller bring-up can hide a bug.
+- **Alternatives:** (a) wait for the full live IDT-vector + PIC/INTx routing
+  slice in one jump (rejected this cycle: large, high-risk hardware bring-up
+  with no host falsifier for the counter contract); (b) reuse the timer IRQ0
+  handler to poll ICR (rejected: timer-driven polling is not a NIC interrupt
+  and would overclaim "IRQ-driven RX"); (c) keep the polling `DD` loop and only
+  add an ISR that increments a stat (rejected: the service loop would still be
+  poll-driven, not counter-driven).
+- **Expected:** `run_loopback_irq_burst` completes all frames when the source
+  delivers RXT0 per frame; times out after the full wait bound when the source
+  delivers nothing even though the descriptor has `DD`; counts a non-RX cause
+  as spurious without waking; `enable_rx_interrupts` writes `IMS=E1000_IMS_RX`.
+- **Measured:** new tests pass; full `cargo test -p baseos-kernel --lib` 629
+  passed / 1 ignored (was 624); `cargo clippy -p baseos-kernel --all-targets`
+  clean; `cargo fmt --check` clean; `cargo build -p baseos-boot-uefi --target
+  x86_64-unknown-uefi` clean. No live QEMU run this slice (host-only; no boot
+  path or gate changed).
+- **Final:** host-verifiable IRQ-service core merged. Remaining for #134 item
+  (1): live wiring - install an IDT vector for the e1000 interrupt, route the
+  device INTx (PIRQ/PIC or MSI) to it, run `service_nic_irq` in the ISR, and
+  drive a live `NIC-IRQ` witness over QEMU. Item (2) wire packet-loss test
+  unchanged. No overclaim: the live gate is still polling (`NIC-SVC`).

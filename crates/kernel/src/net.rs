@@ -70,6 +70,7 @@
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
 
+use crate::cpu::IrqGuard;
 use crate::nvme::{
     pci_vendor_id, Bdf, Ecam, Mmio, MmioWrite, PCI_BAR0_OFFSET, PCI_BAR_FLAG_MASK,
     PCI_BAR_IO_SPACE, PCI_BAR_TYPE_64, PCI_BAR_TYPE_MASK, PCI_CLASS_OFFSET, PCI_NO_VENDOR,
@@ -1032,8 +1033,30 @@ pub const E1000_REG_CTRL: u32 = 0x0000;
 /// BAR0-relative offset of the e1000 device-status register (`STATUS`).
 pub const E1000_REG_STATUS: u32 = 0x0008;
 
+/// BAR0-relative offset of the e1000 interrupt-cause-read register (`ICR`).
+/// A read returns the pending cause bits and clears them (the ISR claim step).
+pub const E1000_REG_ICR: u32 = 0x00C0;
+
+/// BAR0-relative offset of the e1000 interrupt-mask-set register (`IMS`).
+pub const E1000_REG_IMS: u32 = 0x00D0;
+
 /// BAR0-relative offset of the e1000 interrupt-mask-clear register (`IMC`).
 pub const E1000_REG_IMC: u32 = 0x00D8;
+
+/// `ICR.RXDMT0` (bit 4): the RX descriptor ring hit its minimum threshold.
+pub const E1000_ICR_RXDMT0: u32 = 1 << 4;
+
+/// `ICR.RXO` (bit 6): the receiver overran a descriptor.
+pub const E1000_ICR_RXO: u32 = 1 << 6;
+
+/// `ICR.RXT0` (bit 7): the receiver timer fired after a frame arrived.
+pub const E1000_ICR_RXT0: u32 = 1 << 7;
+
+/// Interrupt cause bits that mean at least one RX completion needs service.
+pub const E1000_ICR_RX_MASK: u32 = E1000_ICR_RXT0 | E1000_ICR_RXDMT0 | E1000_ICR_RXO;
+
+/// Interrupt mask the driver sets (`IMS`) to request RX interrupts.
+pub const E1000_IMS_RX: u32 = E1000_ICR_RX_MASK;
 
 /// BAR0-relative offset of the e1000 MDI control register (`MDIC`), used to
 /// read/write the PHY registers.
@@ -1492,6 +1515,102 @@ fn write_reg<M: MmioWrite>(mmio: &mut M, offset: u32, value: u32) -> Result<(), 
 /// Disable every e1000 interrupt source (`IMC` is write-to-clear then mask).
 pub fn mask_nic_interrupts<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
     write_reg(mmio, E1000_REG_IMC, u32::MAX)
+}
+
+/// Enable the e1000 RX interrupt sources (`IMS` write) so a completed receive
+/// raises the NIC interrupt line. The IDT-vector/PIC wiring is the live
+/// caller's job; this only unmasks the device side.
+pub fn enable_rx_interrupts<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
+    write_reg(mmio, E1000_REG_IMS, E1000_IMS_RX)
+}
+
+/// Claim the e1000 interrupt cause by reading `ICR` (the read clears the cause
+/// bits). This is the ISR step before counting a completion.
+pub fn claim_nic_interrupt<M: Mmio>(mmio: &M) -> Result<u32, NicBringupError> {
+    mmio.read_u32(E1000_REG_ICR)
+        .ok_or(NicBringupError::ReadRefused)
+}
+
+/// ISR-only RX completion counter (S16 residual #128/#134).
+///
+/// The NIC interrupt handler claims the cause ([`claim_nic_interrupt`]) and
+/// records one completion per interrupt carrying an RX cause bit
+/// ([`E1000_ICR_RX_MASK`]); task-context service drains [`Self::take_pending`]
+/// under the same [`IrqGuard`] critical section instead of spinning on the RX
+/// descriptor's `DD` bit. Both mutations require the `&IrqGuard` proof token
+/// (the timer `tick_gated`/`take_gated` convention): the ISR side proves
+/// interrupts are masked while it writes, and the task side proves the drain
+/// is atomic against a concurrent arrival. Saturating; never panics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxIrqCounter {
+    pending: u32,
+    completions: u32,
+    spurious: u32,
+}
+
+impl RxIrqCounter {
+    /// Empty counter: no completions recorded and nothing pending.
+    pub const fn new() -> Self {
+        Self {
+            pending: 0,
+            completions: 0,
+            spurious: 0,
+        }
+    }
+
+    /// ISR side: record a claimed `ICR` value. An RX cause bit adds one pending
+    /// completion; a cause with no RX bit is counted spurious and leaves
+    /// `pending` untouched so the service loop never grows a phantom wakeup.
+    pub fn record_isr(&mut self, _gate: &IrqGuard, icr: u32) {
+        if icr & E1000_ICR_RX_MASK == 0 {
+            self.spurious = self.spurious.saturating_add(1);
+            return;
+        }
+        self.pending = self.pending.saturating_add(1);
+        self.completions = self.completions.saturating_add(1);
+    }
+
+    /// Task side: atomically drain and return the pending completion count.
+    pub fn take_pending(&mut self, _gate: &IrqGuard) -> u32 {
+        let pending = self.pending;
+        self.pending = 0;
+        pending
+    }
+
+    /// Total completions the ISR recorded (monotonic, saturating).
+    pub const fn completions(&self) -> u32 {
+        self.completions
+    }
+
+    /// Pending completions not yet drained by the task.
+    pub const fn pending(&self) -> u32 {
+        self.pending
+    }
+
+    /// Interrupts claimed whose cause had no RX bit.
+    pub const fn spurious(&self) -> u32 {
+        self.spurious
+    }
+}
+
+impl Default for RxIrqCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Body the guest ISR runs once the NIC vector is installed: claim the device
+/// interrupt (`ICR` read) and record it in the completion counter under the
+/// interrupt-masked gate. Returns whether an RX completion was recorded.
+pub fn service_nic_irq<M: Mmio>(
+    mmio: &M,
+    counter: &mut RxIrqCounter,
+    gate: &IrqGuard,
+) -> Result<bool, NicBringupError> {
+    let icr = claim_nic_interrupt(mmio)?;
+    let rx = icr & E1000_ICR_RX_MASK != 0;
+    counter.record_isr(gate, icr);
+    Ok(rx)
 }
 
 /// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
@@ -2267,6 +2386,245 @@ where
         }
     }
     outcome.elapsed = clock().saturating_sub(start);
+    if outcome.lost > 0 {
+        let _ = reset_device(mmio);
+    }
+    Ok(outcome)
+}
+
+/// Seam between interrupt delivery and the IRQ-driven RX service loop
+/// (S16 residual #128/#134).
+///
+/// The task loop calls [`take_irq`](Self::take_irq) at each wait step.
+/// Returning `Some(icr)` models the CPU taking the NIC vector: the handler has
+/// claimed that raw `ICR` value and hands it to the loop to record via
+/// [`RxIrqCounter::record_isr`]. Returning `None` means no interrupt arrived at
+/// this step. A device that fills `DD` without raising its line still times out
+/// (fail-closed), which is what separates this loop from the descriptor-polling
+/// [`run_loopback_burst`].
+pub trait NicIrqSource {
+    /// Raw `ICR` value delivered since the last call, if any.
+    fn take_irq(&mut self) -> Option<u32>;
+}
+
+/// Counted result of one interrupt-driven loopback burst (S16 residual #134).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicIrqBurstOutcome {
+    /// Frames attempted.
+    pub attempted: u32,
+    /// Frames whose TX descriptor reported `DD`.
+    pub tx_ok: u32,
+    /// Frames received and validated cleanly.
+    pub rx_ok: u32,
+    /// Attempted frames lost (IRQ wait timeout, error, or content mismatch).
+    pub lost: u32,
+    /// Wait-loop iterations spent across all frames.
+    pub wait_polls: u32,
+    /// Completions the ISR recorded into the counter.
+    pub irq_completions: u32,
+    /// Interrupts claimed whose cause had no RX bit.
+    pub spurious: u32,
+    /// Device-written length of the most recent RX completion (0 if none).
+    pub last_rx_len: u16,
+}
+
+/// Interrupt-driven loopback service: same bring-up order as
+/// [`run_loopback_burst`], but each frame waits for an ISR-recorded completion
+/// in the [`RxIrqCounter`] (delivered through `irq`) instead of polling the RX
+/// descriptor's `DD` bit. `enable_rx_interrupts` arms the device side at the
+/// end of bring-up.
+///
+/// The wait loop is bounded by `poll_limit`; if the source never delivers an RX
+/// cause the frame counts as lost and the device resets best-effort, so a
+/// missing interrupt line fails closed rather than hanging. Once a completion
+/// is drained the descriptor is read once (not spun on) and validated exactly
+/// like the polling burst (DD, errors, length, magic, RDT roll).
+#[allow(clippy::too_many_arguments)]
+pub fn run_loopback_irq_burst<M, C, S, I>(
+    mmio: &mut M,
+    tx: NicRingSpec,
+    tx_ring: &mut [u8],
+    tx_frame: u64,
+    tx_len: u16,
+    rx: NicRingSpec,
+    rx_ring: &mut [u8],
+    rx_buffer: u64,
+    rx_frame: &[u8],
+    rx_len: u16,
+    expected_magic: &[u8],
+    frame_count: u32,
+    clock: &mut C,
+    settle: &mut S,
+    poll_limit: u32,
+    counter: &mut RxIrqCounter,
+    irq: &mut I,
+) -> Result<NicIrqBurstOutcome, NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+    S: FnMut(),
+    I: NicIrqSource,
+{
+    if poll_limit == 0 || frame_count == 0 {
+        return Err(NicBringupError::BadSlot);
+    }
+    if expected_magic.is_empty()
+        || (tx_len as usize) < 14 + expected_magic.len()
+        || rx_len < tx_len
+        || rx_frame.len() < (rx_len as usize)
+    {
+        return Err(NicBringupError::BadSlot);
+    }
+    if rx_frame.as_ptr() as u64 != rx_buffer {
+        return Err(NicBringupError::RingBackingMismatch);
+    }
+    let tx_descriptors = tx.descriptors() as usize;
+    let rx_descriptors = rx.descriptors() as usize;
+    for slot in 0..(frame_count as usize).min(rx_descriptors) {
+        store_rx_descriptor_in(
+            rx,
+            rx_ring,
+            slot,
+            RxDescriptor {
+                buffer_addr: rx_buffer,
+                length: rx_len,
+                checksum: 0,
+                status: 0,
+                errors: 0,
+                special: 0,
+            },
+        )?;
+    }
+
+    let bring_up = (|| {
+        mask_nic_interrupts(mmio)?;
+        set_tipg(mmio)?;
+        set_link_up(mmio)?;
+        wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
+        let initial_tail = (frame_count as usize).min(rx_descriptors - 1) as u32;
+        program_rx_ring_with_tail(mmio, rx, initial_tail)?;
+        program_tx_ring(mmio, tx)?;
+        enable_receiver(mmio)?;
+        settle();
+        enable_phy_loopback(mmio)?;
+        enable_transmitter(mmio)?;
+        enable_rx_interrupts(mmio)
+    })();
+    if let Err(err) = bring_up {
+        let _ = reset_device(mmio);
+        return Err(err);
+    }
+
+    let mut outcome = NicIrqBurstOutcome {
+        attempted: 0,
+        tx_ok: 0,
+        rx_ok: 0,
+        lost: 0,
+        wait_polls: 0,
+        irq_completions: 0,
+        spurious: 0,
+        last_rx_len: 0,
+    };
+    for slot in 0..frame_count {
+        outcome.attempted += 1;
+        let index = slot as usize % tx_descriptors;
+        let rx_index = slot as usize % rx_descriptors;
+        if let Err(err) = store_rx_descriptor_in(
+            rx,
+            rx_ring,
+            rx_index,
+            RxDescriptor {
+                buffer_addr: rx_buffer,
+                length: rx_len,
+                checksum: 0,
+                status: 0,
+                errors: 0,
+                special: 0,
+            },
+        ) {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
+        let tx_descriptor = TxDescriptor {
+            buffer_addr: tx_frame,
+            length: tx_len,
+            cso: 0,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+            status: 0,
+            css: 0,
+            special: 0,
+        };
+        if let Err(err) = store_tx_descriptor_in(tx, tx_ring, index, tx_descriptor) {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
+        let tx_tail = ((index + 1) % tx_descriptors) as u32;
+        if !mmio.write_u32(E1000_REG_TDT, tx_tail) {
+            let _ = reset_device(mmio);
+            return Err(NicBringupError::WriteRefused);
+        }
+        let mut woke = false;
+        for _ in 0..poll_limit {
+            outcome.wait_polls += 1;
+            if let Some(icr) = irq.take_irq() {
+                let gate = unsafe { IrqGuard::enter() };
+                counter.record_isr(&gate, icr);
+            }
+            let gate = unsafe { IrqGuard::enter() };
+            if counter.take_pending(&gate) > 0 {
+                woke = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !woke {
+            outcome.lost += 1;
+            break;
+        }
+        match load_tx_descriptor(tx_ring, index) {
+            Ok(descriptor) if descriptor.status & TX_DESC_STATUS_DD != 0 => {
+                outcome.tx_ok += 1;
+            }
+            Ok(_) => {
+                outcome.lost += 1;
+                break;
+            }
+            Err(err) => {
+                let _ = reset_device(mmio);
+                return Err(err);
+            }
+        }
+        let completed = match load_rx_descriptor(rx_ring, rx_index) {
+            Ok(descriptor) => descriptor,
+            Err(err) => {
+                let _ = reset_device(mmio);
+                return Err(err);
+            }
+        };
+        if completed.status & RX_DESC_STATUS_DD == 0 {
+            outcome.lost += 1;
+            break;
+        }
+        let rdt = rx_index;
+        if !mmio.write_u32(E1000_REG_RDT, rdt as u32) {
+            let _ = reset_device(mmio);
+            return Err(NicBringupError::WriteRefused);
+        }
+        outcome.last_rx_len = completed.length;
+        let magic_ok = completed.length as usize >= 14 + expected_magic.len()
+            && rx_frame[14..14 + expected_magic.len()] == *expected_magic;
+        if completed.errors != 0 {
+            outcome.lost += 1;
+            break;
+        }
+        if completed.length < tx_len || completed.length > rx_len || !magic_ok {
+            outcome.lost += 1;
+            break;
+        }
+        outcome.rx_ok += 1;
+    }
+    outcome.irq_completions = counter.completions();
+    outcome.spurious = counter.spurious();
     if outcome.lost > 0 {
         let _ = reset_device(mmio);
     }
@@ -4980,5 +5338,162 @@ mod tests {
             "without the after-positive the drop is not attributable to EN=0"
         );
         assert!(!outcome.passed());
+    }
+
+    struct QueuedIrq(std::collections::VecDeque<u32>);
+
+    impl QueuedIrq {
+        fn new(values: &[u32]) -> Self {
+            Self(values.iter().copied().collect())
+        }
+    }
+
+    impl NicIrqSource for QueuedIrq {
+        fn take_irq(&mut self) -> Option<u32> {
+            self.0.pop_front()
+        }
+    }
+
+    #[test]
+    fn rx_irq_counter_records_only_rx_causes_and_drains() {
+        let gate = unsafe { IrqGuard::enter() };
+        let mut counter = RxIrqCounter::new();
+        counter.record_isr(&gate, E1000_ICR_RXT0);
+        assert_eq!(counter.pending(), 1);
+        assert_eq!(counter.completions(), 1);
+        counter.record_isr(&gate, 0);
+        counter.record_isr(&gate, 1 << 2);
+        assert_eq!(counter.spurious(), 2);
+        assert_eq!(counter.pending(), 1, "spurious causes never add a wakeup");
+        assert_eq!(counter.completions(), 1);
+        assert_eq!(counter.take_pending(&gate), 1);
+        assert_eq!(counter.take_pending(&gate), 0);
+        assert_eq!(counter.completions(), 1, "drain does not erase history");
+        counter.record_isr(&gate, E1000_ICR_RXDMT0 | E1000_ICR_RXO);
+        assert_eq!(counter.pending(), 1, "one interrupt is one completion");
+        assert_eq!(counter.completions(), 2);
+        // The gate token is a type-level proof: the counter cannot be mutated
+        // without `IrqGuard`. Spurious counter saturates rather than wraps.
+        assert_eq!(counter.spurious(), 2);
+    }
+
+    #[test]
+    fn enable_rx_interrupts_claims_and_services_the_irq_body() {
+        let gate = unsafe { IrqGuard::enter() };
+        let mut mmio = RegFile::new().with(E1000_REG_ICR, E1000_ICR_RXT0);
+        let mut counter = RxIrqCounter::new();
+        assert_eq!(service_nic_irq(&mmio, &mut counter, &gate), Ok(true));
+        assert_eq!(counter.completions(), 1);
+        assert_eq!(counter.pending(), 1);
+        assert_eq!(
+            claim_nic_interrupt(&RegFile::new()),
+            Err(NicBringupError::ReadRefused),
+            "absent ICR must fail closed"
+        );
+        enable_rx_interrupts(&mut mmio).unwrap();
+        assert_eq!(mmio.wrote(E1000_REG_IMS), Some(E1000_IMS_RX));
+        let spurious = RegFile::new().with(E1000_REG_ICR, 0);
+        assert_eq!(service_nic_irq(&spurious, &mut counter, &gate), Ok(false));
+        assert_eq!(counter.spurious(), 1);
+        assert_eq!(counter.pending(), 1);
+        assert_eq!(
+            enable_rx_interrupts(&mut RegFile::new().refusing(E1000_REG_IMS)),
+            Err(NicBringupError::WriteRefused)
+        );
+    }
+
+    fn run_irq_burst(
+        rig: &mut BurstRig,
+        device: &mut BurstDevice,
+        irq: &mut QueuedIrq,
+        counter: &mut RxIrqCounter,
+        frames: u32,
+        limit: u32,
+    ) -> Result<NicIrqBurstOutcome, NicBringupError> {
+        let (tx, rx) = burst_specs(rig);
+        let mut clock = stepped_clock(1_000);
+        let mut settled = false;
+        let mut settle = || settled = true;
+        let outcome = run_loopback_irq_burst(
+            device,
+            tx,
+            &mut rig.tx_ring.0,
+            rig.tx_frame.0.as_ptr() as u64,
+            64,
+            rx,
+            &mut rig.rx_ring.0,
+            rig.rx_frame.0.as_ptr() as u64,
+            &rig.rx_frame.0,
+            2048,
+            b"BASEOS-NIC-RING!",
+            frames,
+            &mut clock,
+            &mut settle,
+            limit,
+            counter,
+            irq,
+        );
+        assert!(settled, "bring-up must settle the RCTL flush timer once");
+        outcome
+    }
+
+    #[test]
+    fn irq_burst_services_frames_from_isr_completions() {
+        let mut rig = burst_rig();
+        let mut device = burst_device(&mut rig, None, false);
+        let mut counter = RxIrqCounter::new();
+        let mut irq = QueuedIrq::new(&[E1000_ICR_RXT0, E1000_ICR_RXT0]);
+        let outcome =
+            run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 2, 64).expect("irq burst");
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(outcome.tx_ok, 2);
+        assert_eq!(outcome.rx_ok, 2);
+        assert_eq!(outcome.lost, 0);
+        assert_eq!(outcome.irq_completions, 2);
+        assert_eq!(outcome.spurious, 0);
+        assert_eq!(outcome.last_rx_len, 68);
+        assert_eq!(counter.completions(), 2);
+        assert!(
+            device
+                .writes
+                .iter()
+                .any(|entry| entry.0 == E1000_REG_IMS && entry.1 == E1000_IMS_RX),
+            "bring-up must unmask the device RX interrupt sources"
+        );
+    }
+
+    #[test]
+    fn irq_burst_fails_closed_without_interrupt_delivery() {
+        let mut rig = burst_rig();
+        let mut device = burst_device(&mut rig, None, false);
+        let mut counter = RxIrqCounter::new();
+        let mut irq = QueuedIrq::new(&[]);
+        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 1, 8)
+            .expect("irq burst returns a counted loss, not a hang");
+        assert_eq!(outcome.attempted, 1);
+        assert_eq!(outcome.tx_ok, 0);
+        assert_eq!(outcome.rx_ok, 0);
+        assert_eq!(outcome.lost, 1);
+        assert_eq!(
+            outcome.wait_polls, 8,
+            "no IRQ delivery means the full bound is waited; DD is not polled"
+        );
+        assert_eq!(outcome.irq_completions, 0);
+    }
+
+    #[test]
+    fn irq_burst_ignores_non_rx_interrupt_causes() {
+        let mut rig = burst_rig();
+        let mut device = burst_device(&mut rig, None, false);
+        let mut counter = RxIrqCounter::new();
+        let lsc = 1 << 2;
+        let mut irq = QueuedIrq::new(&[lsc, lsc, lsc, lsc]);
+        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 1, 4)
+            .expect("spurious causes must not wake the service");
+        assert_eq!(outcome.rx_ok, 0);
+        assert_eq!(outcome.lost, 1);
+        assert_eq!(outcome.spurious, 4);
+        assert_eq!(outcome.irq_completions, 0);
+        assert_eq!(counter.completions(), 0);
     }
 }
