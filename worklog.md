@@ -11665,3 +11665,43 @@ Format per entry (per `implementation-guide.md` §31):
   unmask it with `pic_unmask_line`, run the burst under `sti`, emit the
   `NIC-IRQ` witness, and hard-require it in `tools/qemu/boot-uefi.ps1`.
   Live gate today is still polling (`NIC-SVC`); no overclaim.
+
+## S16 #135 slice2a: PIC EOI plan + NIC ISR stub text (REVIEW #1388, 2026-12-15)
+
+- **What:** adds `pic_eoi_writes(line)` in `timer.rs`, the pure end-of-interrupt
+  plan derived from the routed PIC line: master line (IRQ0-7) returns one
+  `PIC_EOI` to `PICM_CMD`; slave line (IRQ8-15) returns `PIC_EOI` to `PICS_CMD`
+  then `PICM_CMD`; `None` past 15. Adds `nic_isr_stub_asm!` in `net.rs`, two
+  entry points (`baseos_isr_nic_master` / `baseos_isr_nic_slave`) with the same
+  Win64 9-push/shadow/`iretq` shape as the timer stub but with the per-half EOI
+  between the body call and the pops. Makes `NicIrqState` non-`Copy`/`Clone`.
+  Host test `nic_isr_stub_pins_eoi_per_pic_half` and
+  `pic_eoi_writes_eoi_master_and_slave_halves` pin both.
+- **Why:** REVIEW #1388 finding 1 is a live blocker: the #1387 plan omits the
+  PIC EOI, so the multi-frame NIC-IRQ witness would service frame 1 and then
+  time out on frame 2 with no further delivery, looking like a routing bug. The
+  cheapest pre-QEMU disconfirmer is to encode the exact EOI sequences now and
+  pin them host-side. Finding 2 (a `Copy` shared ISR state invites a diverging
+  counter copy) is fixed by dropping `Copy`/`Clone` before the static lands.
+- **Alternatives:** (a) branch on the line inside one stub at interrupt time
+  (rejected: extra asm path and register pressure for a constant decided at
+  install); (b) always EOI slave+master (rejected: a needless slave EOI on a
+  master line can disturb the 8259 in-service state); (c) put the EOI in the
+  Rust body via a new public port-I/O wrapper (rejected this slice: `uart::outb`
+  is private by design; the timer stub already owns EOI textually).
+- **Expected:** master line plan = `[(0x20,0x20)]` length 1; slave line plan =
+  `[(0xA0,0x20),(0x20,0x20)]` length 2; line >= 16 = `None`; the two stub entry
+  points each call `nic_irq_rust`, save/restore the 9-reg superset, EOI before
+  `pop rax`, and `iretq`; NIC state can no longer be copied.
+- **Measured:** `cargo test -p baseos-kernel --lib` 635 passed / 1 ignored (was
+  633, +2); `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo fmt -p baseos-kernel -- --check` clean; `cargo build -p
+  baseos-boot-uefi --target x86_64-unknown-uefi` clean. No QEMU run: no boot
+  path, vector, or gate changed (the stub macro is string-only until the live
+  `global_asm!` consumer lands).
+- **Final:** merged. Remaining #135 live half: add the guest static
+  `NicIrqState` + `nic_irq_rust` body, consume `nic_isr_stub_asm!` via
+  `global_asm!`, read PCI config `0x3C`, pick the master/slave entry from
+  `pic_eoi_writes`, `pic_unmask_line` + `sti`, emit `NIC-IRQ`, and gate it in
+  `boot-uefi.ps1`.
+

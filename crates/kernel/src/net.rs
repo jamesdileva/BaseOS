@@ -1652,7 +1652,12 @@ pub unsafe fn service_nic_irq_at(
 /// [`IrqGuard`] proof token the counter already requires. Host tests exercise
 /// the whole path against a real in-memory register page, so the raw read and
 /// the drain are falsifiable without hardware.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Deliberately **not** `Copy`/`Clone` (REVIEW #1388 finding 2): this is the
+/// single shared ISR + task state. A value copy would let the ISR increment a
+/// copy's counter while the task drains the original, so it could never
+/// observe the completion. Keep it behind one static/owner reference.
+#[derive(Debug, PartialEq, Eq)]
 pub struct NicIrqState {
     base: u64,
     installed: bool,
@@ -1731,6 +1736,94 @@ impl Default for NicIrqState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Shared NIC IRQ entry stub source (S16 #135).
+///
+/// Two entry points, one per PIC half, because the 8259 end-of-interrupt
+/// sequence differs (see [`crate::timer::pic_eoi_writes`]): a master line
+/// (IRQ0-7) needs one `PIC_EOI` to `PICM_CMD`, while a slave line (IRQ8-15)
+/// needs `PIC_EOI` to `PICS_CMD` **then** `PICM_CMD`. The guest picks the
+/// entry from the e1000's routed line when it installs the vector, so the stub
+/// never branches at interrupt time. Omitting the EOI would service exactly one
+/// frame and then stall on the next, which is why the sequence is pinned here
+/// (REVIEW #1388 finding 1).
+///
+/// Same Win64-ABI contract as the timer stub: 9-push Win64+SysV volatile
+/// superset, 32-byte shadow space, no destructive `and rsp`, EOI before the
+/// `rax` restore, `iretq` (never park). The Rust body `nic_irq_rust` claims
+/// `ICR` + records the completion; the stub owns the EOI so `mov al` cannot
+/// clobber the caller's `rax`.
+//
+// NOTE: `unused_macros` until the live wiring slice consumes this via
+// `global_asm!` (same pattern as `timer_isr_stub_asm!`).
+#[allow(unused_macros)]
+macro_rules! nic_isr_stub_asm {
+    () => {
+        r#"
+    .global baseos_isr_nic_master
+    baseos_isr_nic_master:
+        push rax
+        push rcx
+        push rdx
+        push rsi
+        push rdi
+        push r8
+        push r9
+        push r10
+        push r11
+        sub rsp, 32
+        call nic_irq_rust
+        add rsp, 32
+        mov al, 0x20
+        out 0x20, al
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rdi
+        pop rsi
+        pop rdx
+        pop rcx
+        pop rax
+        iretq
+
+    .global baseos_isr_nic_slave
+    baseos_isr_nic_slave:
+        push rax
+        push rcx
+        push rdx
+        push rsi
+        push rdi
+        push r8
+        push r9
+        push r10
+        push r11
+        sub rsp, 32
+        call nic_irq_rust
+        add rsp, 32
+        mov al, 0x20
+        out 0xA0, al
+        out 0x20, al
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rdi
+        pop rsi
+        pop rdx
+        pop rcx
+        pop rax
+        iretq
+    "#
+    };
+}
+
+/// Re-export the stub text for host tests (`macro_rules!` is textual scope;
+/// this `const fn` gives tests a plain `&str` without exporting the macro).
+#[cfg(test)]
+pub(crate) const fn nic_stub_text() -> &'static str {
+    nic_isr_stub_asm!()
 }
 
 /// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
@@ -5571,6 +5664,50 @@ mod tests {
         assert!(!unsafe { state.install(0) });
         assert!(!state.is_installed());
         assert_eq!(state.base(), 0);
+    }
+
+    #[test]
+    fn nic_isr_stub_pins_eoi_per_pic_half() {
+        // S16 #135, REVIEW #1388 finding 1: the stub must EOI after every
+        // completion. A master line EOIes the master once; a slave line must
+        // EOI the slave then the master, or the second frame is never
+        // delivered. Literals are pinned to the timer consts so a rename
+        // cannot silently drift the port.
+        use crate::timer::{PICM_CMD, PICS_CMD, PIC_EOI};
+        let stub = nic_stub_text();
+        assert!(stub.contains("baseos_isr_nic_master"));
+        assert!(stub.contains("baseos_isr_nic_slave"));
+        assert!(!stub.contains("and rsp"), "must not destroy the entry RSP");
+        assert_eq!(stub.matches("call nic_irq_rust").count(), 2);
+        assert_eq!(stub.matches("iretq").count(), 2, "each stub must return");
+        for reg in [
+            "push rax", "push rcx", "push rdx", "push rsi", "push rdi", "push r8", "push r9",
+            "push r10", "push r11", "pop r11", "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi",
+            "pop rdx", "pop rcx", "pop rax",
+        ] {
+            assert!(stub.contains(reg), "stub must save/restore {reg}: {stub}");
+        }
+        // The EOI byte matches the timer's `mov al, 0x20` literal.
+        assert_eq!(PIC_EOI, 0x20);
+        assert!(stub.contains("mov al, 0x20"));
+        // Master stub: exactly one `out 0x20, al`; slave stub: `out 0xA0, al`
+        // then `out 0x20, al`. Count the whole text: master contributes one
+        // `out 0x20`, the slave contributes one `out 0xA0` + one `out 0x20`.
+        assert_eq!(PICM_CMD, 0x20);
+        assert_eq!(PICS_CMD, 0xA0);
+        assert_eq!(stub.matches("out 0x20, al").count(), 2);
+        assert_eq!(stub.matches("out 0xA0, al").count(), 1);
+        // EOI must precede each `pop rax` so `mov al` cannot clobber it.
+        let master_eoi = stub.find("out 0x20, al").unwrap();
+        let first_pop_rax = stub.find("pop rax").unwrap();
+        assert!(master_eoi < first_pop_rax, "EOI before the rax restore");
+        let slave_eoi = stub.find("out 0xA0, al").unwrap();
+        let slave_master_eoi = stub[slave_eoi..]
+            .find("out 0x20, al")
+            .map(|i| i + slave_eoi)
+            .unwrap();
+        let second_pop_rax = stub.rfind("pop rax").unwrap();
+        assert!(slave_master_eoi < second_pop_rax);
     }
 
     fn run_irq_burst(

@@ -185,6 +185,32 @@ pub const fn pic_unmask_line(master_mask: u8, slave_mask: u8, line: u8) -> Optio
     }
 }
 
+/// End-of-interrupt `outb` sequence for a routed IRQ line (`None` past 15).
+///
+/// Returns the `(port, value)` pairs the live NIC-IRQ stub emits after it has
+/// serviced one interrupt, plus how many of the two slots are valid. A master
+/// line (IRQ0-7) needs exactly one [`PIC_EOI`] to [`PICM_CMD`]; a slave line
+/// (IRQ8-15) needs [`PIC_EOI`] to [`PICS_CMD`] **then** [`PICM_CMD`], because
+/// the master only sees the cascade (IRQ2) and withholds every slave line until
+/// its own EOI. A line above 15 is rejected, never folded modulo 8.
+///
+/// This is the REVIEW #1388 finding 1 fix in pure form: an IRQ handler that
+/// claims `ICR` but never EOIs services exactly one frame, then the 8259 stops
+/// delivering and the second frame times out looking like a routing bug. The
+/// guest picks `baseos_isr_nic_master` vs `baseos_isr_nic_slave` from this
+/// plan at vector-install time, so the stub itself never branches.
+#[must_use]
+pub const fn pic_eoi_writes(line: u8) -> Option<([(u16, u8); 2], usize)> {
+    if line >= 16 {
+        return None;
+    }
+    if line < 8 {
+        Some(([(PICM_CMD, PIC_EOI), (0, 0)], 1))
+    } else {
+        Some(([(PICS_CMD, PIC_EOI), (PICM_CMD, PIC_EOI)], 2))
+    }
+}
+
 /// PIT program `outb` sequence (S07 slice12, pure `core`-only plan).
 ///
 /// Returns the `(port, value)` triples the guest wiring slice emits in
@@ -1124,6 +1150,28 @@ mod tests {
         assert_eq!(s2 & (1 << 2), 0, "slave line 10 is unmasked");
         assert_eq!(s2 & 0b1, 0b1, "other slave lines stay masked");
         assert_eq!(pic_unmask_line(0xFF, 0xFF, 16), None);
+    }
+
+    #[test]
+    fn pic_eoi_writes_eoi_master_and_slave_halves() {
+        // S16 #135, REVIEW #1388 finding 1: a live handler that skips the EOI
+        // services frame 1 then stalls on frame 2 (the 8259 withholds further
+        // lines), so the stub must derive its EOI from the routed line.
+        let (master, n) = pic_eoi_writes(1).expect("master line");
+        assert_eq!(n, 1);
+        assert_eq!(master[0], (PICM_CMD, PIC_EOI), "master line EOI once");
+        // A slave line must EOI the slave first, then the master cascade.
+        let (slave, n) = pic_eoi_writes(10).expect("slave line");
+        assert_eq!(n, 2);
+        assert_eq!(slave[0], (PICS_CMD, PIC_EOI), "slave EOI first");
+        assert_eq!(slave[1], (PICM_CMD, PIC_EOI), "then master EOI");
+        // IRQ0 stays master-only (consistency with the timer stub's literal).
+        assert_eq!(
+            pic_eoi_writes(0).map(|(s, n)| (s[0], n)),
+            Some(((PICM_CMD, PIC_EOI), 1))
+        );
+        assert_eq!(pic_eoi_writes(16), None, "no PIC line past 15");
+        assert_eq!(pic_eoi_writes(255), None);
     }
 
     #[test]
