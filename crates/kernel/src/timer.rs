@@ -143,6 +143,48 @@ pub const fn pic_mask_writes() -> [(u16, u8); 2] {
     [(PICM_DATA, PICM_MASK_IRQ0_ONLY), (PICS_DATA, PICS_MASK_ALL)]
 }
 
+/// IDT vector the 8259 raises for a remapped IRQ line (`None` past 15).
+///
+/// Master (IRQ0-7) vectors start at [`PICM_OFFSET`] (`0x20`); slave (IRQ8-15)
+/// vectors start at [`PICS_OFFSET`] (`0x28`). Pure so the live NIC-IRQ slice
+/// derives the e1000 vector from the routed line instead of hard-coding one
+/// (S16 #135). A line above 15 is rejected, never folded modulo 8 onto an
+/// unrelated vector.
+#[must_use]
+pub const fn pic_vector_for_line(line: u8) -> Option<usize> {
+    if line < 8 {
+        Some(PICM_OFFSET as usize + line as usize)
+    } else if line < 16 {
+        Some(PICS_OFFSET as usize + (line - 8) as usize)
+    } else {
+        None
+    }
+}
+
+/// Mask-register bytes that unmask one IRQ line while leaving the rest as
+/// given (`None` past 15).
+///
+/// Returns `(master_mask, slave_mask)`. A master line clears its bit in the
+/// master mask. A slave line clears its bit in the slave mask **and** unmasks
+/// the master's cascade line (`IRQ2`) so the slave can ever reach the CPU — a
+/// slave line unmasked behind a masked cascade is silently undeliverable. The
+/// live NIC-IRQ slice seeds this with [`pic_mask_writes`] (IRQ0 only) and the
+/// e1000's assigned line, so the timer keeps ticking while the NIC line joins
+/// it (S16 #135). Pure `core`-only so host tests pin both halves.
+#[must_use]
+pub const fn pic_unmask_line(master_mask: u8, slave_mask: u8, line: u8) -> Option<(u8, u8)> {
+    if line >= 16 {
+        return None;
+    }
+    if line < 8 {
+        Some((master_mask & !(1u8 << line), slave_mask))
+    } else {
+        let bit = 1u8 << (line - 8);
+        // IRQ2 is the master cascade into the slave controller.
+        Some((master_mask & !(1u8 << 2), slave_mask & !bit))
+    }
+}
+
 /// PIT program `outb` sequence (S07 slice12, pure `core`-only plan).
 ///
 /// Returns the `(port, value)` triples the guest wiring slice emits in
@@ -1048,6 +1090,40 @@ mod tests {
         assert_eq!(seq.len(), 2);
         assert_eq!(seq[0], (PICM_DATA, PICM_MASK_IRQ0_ONLY));
         assert_eq!(seq[1], (PICS_DATA, PICS_MASK_ALL));
+    }
+
+    #[test]
+    fn pic_vector_for_line_maps_master_and_slave_offsets() {
+        // S16 #135: derive the e1000 vector from its routed line, never a
+        // hard-coded constant that could collide with another vector.
+        assert_eq!(pic_vector_for_line(0), Some(0x20));
+        assert_eq!(pic_vector_for_line(1), Some(0x21));
+        assert_eq!(pic_vector_for_line(7), Some(0x27));
+        assert_eq!(pic_vector_for_line(8), Some(0x28));
+        assert_eq!(pic_vector_for_line(15), Some(0x2F));
+        assert_eq!(pic_vector_for_line(16), None, "no PIC line past 15");
+        assert_eq!(pic_vector_for_line(255), None);
+        // Line 0 is the timer's own line, so the mapping must agree with
+        // VECTOR_TIMER; any non-zero NIC line maps elsewhere (no collision).
+        assert_eq!(pic_vector_for_line(0), Some(VECTOR_TIMER));
+        assert_ne!(pic_vector_for_line(1), Some(VECTOR_TIMER));
+        assert_ne!(pic_vector_for_line(15), Some(VECTOR_TIMER));
+    }
+
+    #[test]
+    fn pic_unmask_line_preserves_irq0_and_unmasks_cascade() {
+        // S16 #135: seed from the IRQ0-only mask plan and add one NIC line.
+        let (master, slave) = pic_unmask_line(PICM_MASK_IRQ0_ONLY, PICS_MASK_ALL, 1).unwrap();
+        assert_eq!(master & 0b1, 0, "IRQ0 stays unmasked");
+        assert_eq!(master & 0b10, 0, "the NIC line is unmasked");
+        assert_eq!(slave, PICS_MASK_ALL, "master line leaves slave untouched");
+        // A slave line must also unmask the master cascade (IRQ2).
+        let (m2, s2) = pic_unmask_line(PICM_MASK_IRQ0_ONLY, PICS_MASK_ALL, 10).unwrap();
+        assert_eq!(m2 & 0b1, 0, "IRQ0 stays unmasked");
+        assert_eq!(m2 & 0b100, 0, "cascade IRQ2 is unmasked for a slave line");
+        assert_eq!(s2 & (1 << 2), 0, "slave line 10 is unmasked");
+        assert_eq!(s2 & 0b1, 0b1, "other slave lines stay masked");
+        assert_eq!(pic_unmask_line(0xFF, 0xFF, 16), None);
     }
 
     #[test]

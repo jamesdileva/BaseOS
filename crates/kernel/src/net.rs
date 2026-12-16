@@ -1613,6 +1613,126 @@ pub fn service_nic_irq<M: Mmio>(
     Ok(rx)
 }
 
+/// Raw-base ISR body for the live e1000 vector (S16 #135).
+///
+/// The live interrupt stub has no borrowed [`Mmio`] window: it can only reach
+/// the device through the identity-mapped BAR0 base the bring-up stored before
+/// `sti`. This is the same claim-and-record step as [`service_nic_irq`] but
+/// reads `ICR` through that raw base, so the guest stub can call it directly.
+/// A zero base fails closed ([`NicBringupError::ReadRefused`]) instead of
+/// dereferencing physical page zero.
+///
+/// # Safety
+/// `base` must be the identity-mapped, at-least-4-byte-aligned BAR0 base of a
+/// live e1000 proven by the bring-up window, and the caller must already hold
+/// the interrupt-masked [`IrqGuard`] (the vector gate cleared IF on entry).
+pub unsafe fn service_nic_irq_at(
+    base: u64,
+    counter: &mut RxIrqCounter,
+    gate: &IrqGuard,
+) -> Result<bool, NicBringupError> {
+    if base == 0 {
+        return Err(NicBringupError::ReadRefused);
+    }
+    // SAFETY: caller proved `base` is the identity-mapped BAR0 window of the
+    // live device; the read is the e1000 `ICR` claim (read-clears), exactly
+    // like `claim_nic_interrupt`.
+    let icr = unsafe { core::ptr::read_volatile((base + u64::from(E1000_REG_ICR)) as *const u32) };
+    let rx = icr & E1000_ICR_RX_MASK != 0;
+    counter.record_isr(gate, icr);
+    Ok(rx)
+}
+
+/// Shared live NIC-IRQ state (S16 #135): the BAR0 identity base the ISR reads
+/// through plus the ISR-only completion counter the task loop drains.
+///
+/// The live path installs one of these once (under `cli`, after the BAR0
+/// identity window is proven) and then the vector stub services it per
+/// interrupt; the task loop drains pending completions under the same
+/// [`IrqGuard`] proof token the counter already requires. Host tests exercise
+/// the whole path against a real in-memory register page, so the raw read and
+/// the drain are falsifiable without hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicIrqState {
+    base: u64,
+    installed: bool,
+    counter: RxIrqCounter,
+}
+
+impl NicIrqState {
+    /// Empty state: no base installed, nothing counted.
+    pub const fn new() -> Self {
+        Self {
+            base: 0,
+            installed: false,
+            counter: RxIrqCounter::new(),
+        }
+    }
+
+    /// Install the identity-mapped BAR0 base once. Returns `false` (and leaves
+    /// the state uninstalled) for a zero base so the ISR can never read
+    /// physical page zero.
+    ///
+    /// # Safety
+    /// `base` must be the identity-mapped BAR0 base of the live e1000 (proven
+    /// by the bring-up window); `service` dereferences it per interrupt.
+    pub unsafe fn install(&mut self, base: u64) -> bool {
+        if base == 0 {
+            return false;
+        }
+        self.base = base;
+        self.installed = true;
+        true
+    }
+
+    /// Installed BAR0 base (`0` when not installed).
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Whether a base has been installed.
+    pub const fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    /// ISR side: claim `ICR` through the installed base and record one
+    /// completion per RX cause. Fails closed if no base is installed.
+    pub fn service(&mut self, gate: &IrqGuard) -> Result<bool, NicBringupError> {
+        if !self.installed {
+            return Err(NicBringupError::ReadRefused);
+        }
+        // SAFETY: `install` proved a non-zero identity-mapped BAR0 base; the
+        // caller holds the interrupt-masked gate.
+        unsafe { service_nic_irq_at(self.base, &mut self.counter, gate) }
+    }
+
+    /// Task side: atomically drain and return the pending completion count.
+    pub fn take_pending(&mut self, gate: &IrqGuard) -> u32 {
+        self.counter.take_pending(gate)
+    }
+
+    /// Total completions the ISR recorded (monotonic, saturating).
+    pub const fn completions(&self) -> u32 {
+        self.counter.completions()
+    }
+
+    /// Pending completions not yet drained by the task.
+    pub const fn pending(&self) -> u32 {
+        self.counter.pending()
+    }
+
+    /// Interrupts claimed whose cause had no RX bit.
+    pub const fn spurious(&self) -> u32 {
+        self.counter.spurious()
+    }
+}
+
+impl Default for NicIrqState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
 pub fn set_tipg<M: MmioWrite>(mmio: &mut M) -> Result<(), NicBringupError> {
     write_reg(mmio, E1000_REG_TIPG, E1000_TIPG_DEFAULT)
@@ -5400,6 +5520,57 @@ mod tests {
             enable_rx_interrupts(&mut RegFile::new().refusing(E1000_REG_IMS)),
             Err(NicBringupError::WriteRefused)
         );
+    }
+
+    #[test]
+    fn service_nic_irq_at_claims_raw_icr_and_state_drains() {
+        let gate = unsafe { IrqGuard::enter() };
+        // A real in-memory register page stands in for the identity-mapped BAR0
+        // window, so the raw volatile `ICR` read is genuinely exercised.
+        let mut regs = [0u32; 0x40];
+        let base = regs.as_ptr() as u64;
+        let icr_index = (E1000_REG_ICR / 4) as usize;
+        let mut state = NicIrqState::new();
+        assert!(!state.is_installed());
+        assert_eq!(
+            state.service(&gate),
+            Err(NicBringupError::ReadRefused),
+            "no installed base must fail closed"
+        );
+        // SAFETY: `base` addresses the local 4-aligned register page above.
+        assert!(unsafe { state.install(base) });
+        assert!(state.is_installed());
+        // SAFETY: in-bounds slot of the local register page; volatile so the
+        // compiler cannot elide the store the raw `ICR` read observes.
+        unsafe { core::ptr::write_volatile(&mut regs[icr_index], E1000_ICR_RXT0) };
+        assert_eq!(state.service(&gate), Ok(true));
+        assert_eq!(state.pending(), 1);
+        assert_eq!(state.completions(), 1);
+        // SAFETY: as above; a non-RX cause is still a real `ICR` value.
+        unsafe { core::ptr::write_volatile(&mut regs[icr_index], 1 << 2) };
+        assert_eq!(state.service(&gate), Ok(false), "non-RX cause is spurious");
+        assert_eq!(state.spurious(), 1);
+        assert_eq!(state.pending(), 1, "spurious cause adds no wakeup");
+        assert_eq!(state.take_pending(&gate), 1);
+        assert_eq!(state.take_pending(&gate), 0);
+        assert_eq!(state.completions(), 1, "drain does not erase history");
+    }
+
+    #[test]
+    fn service_nic_irq_at_and_install_reject_zero_base() {
+        let gate = unsafe { IrqGuard::enter() };
+        let mut counter = RxIrqCounter::new();
+        assert_eq!(
+            // SAFETY: base 0 is rejected before any dereference.
+            unsafe { service_nic_irq_at(0, &mut counter, &gate) },
+            Err(NicBringupError::ReadRefused)
+        );
+        assert_eq!(counter.completions(), 0);
+        let mut state = NicIrqState::new();
+        // SAFETY: base 0 is rejected without installing anything.
+        assert!(!unsafe { state.install(0) });
+        assert!(!state.is_installed());
+        assert_eq!(state.base(), 0);
     }
 
     fn run_irq_burst(

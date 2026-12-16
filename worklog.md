@@ -11623,3 +11623,45 @@ Format per entry (per `implementation-guide.md` §31):
   device INTx (PIRQ/PIC or MSI) to it, run `service_nic_irq` in the ISR, and
   drive a live `NIC-IRQ` witness over QEMU. Item (2) wire packet-loss test
   unchanged. No overclaim: the live gate is still polling (`NIC-SVC`).
+
+## S16 #135 slice1: raw-base ISR body + PIC line/vector/unmask helpers (2026-12-15)
+
+- **What:** first host-verifiable half of the live e1000 interrupt wiring. Adds
+  `service_nic_irq_at(base, counter, gate)` - the ISR body that claims `ICR`
+  through the stored identity-mapped BAR0 base (a raw `read_volatile` at
+  `base + E1000_REG_ICR`) instead of a borrowed `Mmio` window, failing closed on
+  `base == 0` before any dereference. Adds `NicIrqState`, the shared ISR state
+  the live path will install once: it holds the BAR0 base + the `RxIrqCounter`,
+  rejects a zero base at `install`, and exposes `service`/`take_pending` +
+  history accessors under the same `IrqGuard` token. Adds two pure PIC helpers
+  in `timer.rs`: `pic_vector_for_line` (master `0x20+n`, slave `0x28+(n-8)`,
+  `None` past 15) so the vector is derived from the routed line, and
+  `pic_unmask_line` (clears one line, and unmasks the master cascade IRQ2 for a
+  slave line) seeded from the IRQ0-only mask plan.
+- **Why:** #134 landed the `&Mmio` service body, but the live vector stub cannot
+  borrow the BAR0 window, and the PIC line/vector mapping was never expressed as
+  a falsifiable rule. Defining the raw ISR read and the line->vector/mask math
+  host-side, against a real in-memory register page, pins both contracts before
+  the IDT/`sti`/QEMU bring-up (which has no host falsifier).
+- **Alternatives:** (a) jump straight to the full live IDT vector + INTx/PIC
+  routing + `sti` + QEMU `NIC-IRQ` in one slice (deferred this cycle: hardware
+  routing on q35 is high-risk and unreviewed by any host test); (b) hard-code a
+  NIC vector constant (rejected: collides with the timer/syscall vectors on a
+  line change; derivation is falsifiable); (c) reuse `service_nic_irq`'s `Mmio`
+  bound in the ISR (rejected: the stub has no window, only a base).
+- **Expected:** `service_nic_irq_at` reads `ICR` from a raw base, records one
+  completion per RX cause, counts non-RX causes spurious without a wakeup, and
+  rejects base 0; `NicIrqState` fails closed before `install` and drains under
+  the gate; `pic_vector_for_line` matches `VECTOR_TIMER` at line 0 and maps
+  slave lines to `0x28..0x2F`; `pic_unmask_line` keeps IRQ0 unmasked, adds the
+  requested line, and unmasks the cascade for a slave line.
+- **Measured:** `cargo test -p baseos-kernel --lib` 633 passed / 1 ignored (was
+  629); `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo fmt --all -- --check` clean; `cargo build -p baseos-boot-uefi --target
+  x86_64-unknown-uefi` clean. No live QEMU run: no boot path or gate changed.
+- **Final:** host-verifiable live-ISR core merged. Remaining for #135: install a
+  NIC IDT vector wired to a stub that calls `service_nic_irq_at` via a shared
+  `NicIrqState` static, read the e1000's routed line from PCI config `0x3C`,
+  unmask it with `pic_unmask_line`, run the burst under `sti`, emit the
+  `NIC-IRQ` witness, and hard-require it in `tools/qemu/boot-uefi.ps1`.
+  Live gate today is still polling (`NIC-SVC`); no overclaim.
