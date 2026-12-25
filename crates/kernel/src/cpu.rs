@@ -2297,6 +2297,10 @@ extern "C" {
     /// `global_asm!`). Wired by [`load_idt`] through the DPL3
     /// [`syscall_gate_for`] encoding.
     fn baseos_isr_syscall();
+    /// S16 #135: live NIC IRQ stubs (defined in `net.rs` `global_asm!`).
+    /// Wired to the e1000's routed vector by [`wire_nic_gate`].
+    fn baseos_isr_nic_master();
+    fn baseos_isr_nic_slave();
 }
 
 /// Number of IDT vectors the guest table covers (S07 slice13, extended by
@@ -2394,6 +2398,62 @@ fn fill_idt(
     entries[super::VECTOR_PF] = gate_for(pf_handler);
     entries[VECTOR_TIMER] = gate_for(timer_handler);
     entries[super::VECTOR_SYSCALL] = syscall_gate_for(syscall_handler);
+}
+
+/// Whether `vector` is a legal live NIC IRQ gate (S16 #135).
+///
+/// NIC lines map to the remapped PIC range `0x21..=0x2F` (master lines 1-7,
+/// slave lines 8-15). Vector `0x20` is the timer's own gate, `0x80` is the
+/// syscall gate, and exception vectors 0-31 stay untouched, so the live NIC
+/// installer can never overwrite a gate this kernel already depends on.
+#[must_use]
+pub(crate) const fn nic_vector_allowed(vector: usize) -> bool {
+    vector >= 0x21 && vector <= 0x2F && vector != super::VECTOR_SYSCALL
+}
+
+/// Fill one NIC vector slot with a DPL0 interrupt gate (S16 #135).
+///
+/// Host-testable half of [`wire_nic_gate`]: refuses a disallowed vector and
+/// leaves the table untouched (`false`), otherwise writes [`gate_for`] and
+/// returns `true`.
+fn fill_nic_gate(entries: &mut [IdtEntry; IDT_VECTORS], vector: usize, handler: u64) -> bool {
+    if !nic_vector_allowed(vector) || vector >= entries.len() {
+        return false;
+    }
+    entries[vector] = gate_for(handler);
+    true
+}
+
+/// Guest-only: wire one NIC vector to the master or slave stub and reload the
+/// IDT with `lidt` (S16 #135).
+///
+/// Caller has already loaded the IDT once and the vector is one of the
+/// remapped PIC lines. Returns `false` (without touching the IDT) if the
+/// vector is refused or the handler cannot fit the table.
+///
+/// # Safety
+/// Post-EBS guest only, `cli` in effect; `IDT` static must remain alive and
+/// the selected stub must be linked.
+#[cfg(not(test))]
+pub(crate) unsafe fn wire_nic_gate(vector: usize, slave: bool) -> bool {
+    let handler = if slave {
+        baseos_isr_nic_slave as *const () as u64
+    } else {
+        baseos_isr_nic_master as *const () as u64
+    };
+    if !fill_nic_gate(
+        &mut (*core::ptr::addr_of_mut!(IDT)).entries,
+        vector,
+        handler,
+    ) {
+        return false;
+    }
+    let ptr = DescriptorTablePointer {
+        limit: (core::mem::size_of::<Idt>() - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    core::arch::asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+    true
 }
 
 /// Populate `#DE` (vector 0) + `#PF` (vector 14) + timer IRQ0 (vector 32) +
@@ -4026,6 +4086,29 @@ mod tests {
         );
         let selector = gate.selector;
         assert_eq!(selector, KERNEL_CODE_SEL, "handler stays ring 0");
+    }
+
+    #[test]
+    fn fill_nic_gate_wires_only_free_pic_vectors() {
+        // S16 #135: a NIC vector must be one of the remapped PIC lines
+        // 0x21..=0x2F so it can never overwrite the timer (0x20), the DPL3
+        // syscall gate (0x80) or a CPU exception vector. Accepted slots get a
+        // DPL0 present interrupt gate; refused slots stay missing.
+        let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
+        let handler = 0x0000_0000_1234_5678u64;
+        assert!(fill_nic_gate(&mut entries, 0x2B, handler));
+        assert_eq!(entries[0x2B].handler_offset(), handler);
+        assert_eq!(entries[0x2B].type_attr, 0x8E);
+        let selector = entries[0x2B].selector;
+        assert_eq!(selector, KERNEL_CODE_SEL);
+        for bad in [super::super::VECTOR_DE, 14, 0x20, 0x80, 0x30, 0x100] {
+            assert!(!nic_vector_allowed(bad), "vector {bad:#x} must be refused");
+            assert!(!fill_nic_gate(&mut entries, bad, handler));
+        }
+        assert!(nic_vector_allowed(0x21));
+        assert!(nic_vector_allowed(0x2F));
+        assert_eq!(entries[0x20].type_attr, 0, "timer gate not touched");
+        assert_eq!(entries[0x80].type_attr, 0, "syscall gate not touched");
     }
 
     #[test]

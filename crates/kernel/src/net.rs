@@ -501,6 +501,32 @@ impl NicFunction {
     }
 }
 
+/// PCI config-space dword containing Interrupt Line (byte 0) + Interrupt Pin
+/// (byte 1), the routed IRQ line firmware/OS programs for a PCI function.
+pub const PCI_INTERRUPT_LINE_OFFSET: u16 = 0x3C;
+
+/// Extract the routed IRQ line byte from a [`PCI_INTERRUPT_LINE_OFFSET`] dword.
+///
+/// Only the low byte is the line; the pin sits in byte 1 and must never bleed
+/// into the line index (S16 #135: a pin of 1 with line 11 must be line 11, not
+/// 0x10B folded onto a bogus vector).
+#[must_use]
+pub const fn pci_interrupt_line(dword: u32) -> u8 {
+    dword as u8
+}
+
+/// Read the routed IRQ line byte for a located NIC function from PCI config.
+///
+/// Fails closed with [`NicDiscoveryError::EcamUnreadable`] when the config
+/// dword cannot be read; the caller decides whether an unrouted line (>= 16)
+/// is legal. No device state is written.
+pub fn read_nic_interrupt_line<E: Ecam>(ecam: &E, bdf: Bdf) -> Result<u8, NicDiscoveryError> {
+    let dword = ecam
+        .read_u32(bdf, PCI_INTERRUPT_LINE_OFFSET)
+        .ok_or(NicDiscoveryError::EcamUnreadable)?;
+    Ok(pci_interrupt_line(dword))
+}
+
 /// Identity plus one MMIO status dword read from a located network function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NicIdentity {
@@ -1643,6 +1669,50 @@ pub unsafe fn service_nic_irq_at(
     Ok(rx)
 }
 
+/// Fail-closed reasons the live NIC IRQ install path refuses (S16 #135).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NicIrqError {
+    /// Line 0 (the timer's own vector) or a line past 15.
+    InvalidLine,
+    /// The identity-mapped BAR0 base was zero.
+    ZeroBase,
+    /// The shared ISR state was already installed.
+    AlreadyInstalled,
+    /// The IDT refused the NIC vector (not in the free PIC range).
+    Unwired,
+}
+
+impl NicIrqError {
+    /// Stable fail-closed reason token for the `NIC-IRQ ok=0 reason=<token>`.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::InvalidLine => "invalid-line",
+            Self::ZeroBase => "zero-base",
+            Self::AlreadyInstalled => "already-installed",
+            Self::Unwired => "unwired",
+        }
+    }
+}
+
+/// Pure live-IRQ target selection from the e1000's routed PCI line (S16 #135).
+///
+/// Returns `(IDT vector, slave_half)`: line 0 is the timer's own vector and is
+/// refused (never collides with `VECTOR_TIMER`); lines 1..=7 map to master
+/// vectors (the master stub owns one master EOI) and lines 8..=15 map to slave
+/// vectors (the slave stub owns slave-then-master EOI). Lines past 15 are
+/// refused rather than folded modulo 8 onto an unrelated vector.
+#[must_use]
+pub const fn nic_irq_target(line: u8) -> Option<(usize, bool)> {
+    if line == 0 || line >= 16 {
+        return None;
+    }
+    match crate::timer::pic_vector_for_line(line) {
+        Some(vector) => Some((vector, line >= 8)),
+        None => None,
+    }
+}
+
 /// Shared live NIC-IRQ state (S16 #135): the BAR0 identity base the ISR reads
 /// through plus the ISR-only completion counter the task loop drains.
 ///
@@ -1754,10 +1824,6 @@ impl Default for NicIrqState {
 /// `rax` restore, `iretq` (never park). The Rust body `nic_irq_rust` claims
 /// `ICR` + records the completion; the stub owns the EOI so `mov al` cannot
 /// clobber the caller's `rax`.
-//
-// NOTE: `unused_macros` until the live wiring slice consumes this via
-// `global_asm!` (same pattern as `timer_isr_stub_asm!`).
-#[allow(unused_macros)]
 macro_rules! nic_isr_stub_asm {
     () => {
         r#"
@@ -1824,6 +1890,100 @@ macro_rules! nic_isr_stub_asm {
 #[cfg(test)]
 pub(crate) const fn nic_stub_text() -> &'static str {
     nic_isr_stub_asm!()
+}
+
+// S16 #135 slice 2b: consume the stubs in the guest binary (same pattern as
+// `timer_isr_stub_asm!` in `timer.rs`). Linked but unwired until the live
+// bring-up calls `nic_irq_prepare`: host builds only link the text via tests.
+#[cfg(not(test))]
+core::arch::global_asm!(nic_isr_stub_asm!());
+
+/// Guest-only shared live NIC IRQ state (S16 #135).
+///
+/// Installed once by [`nic_irq_prepare`] before the NIC vector is unmasked;
+/// the ISR body [`nic_irq_rust`] records into it and the task loop drains it
+/// via [`NicIrqLiveWait`]. Single-core post-EBS boot owns it; host tests
+/// exercise the same [`NicIrqState`] on the stack instead of the static.
+#[cfg(not(test))]
+static mut NIC_IRQ_STATE: NicIrqState = NicIrqState::new();
+
+/// Guest Rust body of the live NIC ISR (S16 #135).
+///
+/// Called from `baseos_isr_nic_master` / `baseos_isr_nic_slave` after the
+/// Win64-volatile frame is saved and before the stub's PIC EOI + `iretq`. The
+/// interrupt gate already cleared IF on entry, so the [`IrqGuard`] contract
+/// holds: claim the device interrupt (`ICR` read-clears) and record the
+/// completion in the shared state; never drains or dispatches in the ISR.
+#[cfg(not(test))]
+#[no_mangle]
+pub extern "C" fn nic_irq_rust() {
+    // SAFETY: guest IRQ context only (interrupt gate cleared IF); single-core
+    // post-EBS boot owns `NIC_IRQ_STATE`, installed before the vector line was
+    // unmasked. An uninstalled/zero base fails closed inside `service`.
+    unsafe {
+        let gate = IrqGuard::enter();
+        let _ = (*core::ptr::addr_of_mut!(NIC_IRQ_STATE)).service(&gate);
+    }
+}
+
+/// Guest-only: install the shared NIC IRQ state + IDT gate and unmask the
+/// e1000's routed PIC line (S16 #135).
+///
+/// Run post-EBS on the boot thread with interrupts masked. Loads the kernel
+/// GDT/IDT (the later timer bring-up reloads them idempotently), wires only
+/// the NIC vector chosen by [`nic_irq_target`] to its half's stub, remaps the
+/// PIC to the IRQ0 baseline, then unmasks the NIC line (plus the cascade IRQ2
+/// for a slave line). The state is installed before the line is unmasked and
+/// the gate is live before any interrupt can arrive, so an unmasked line can
+/// never vector into a missing gate or a zero base.
+///
+/// # Safety
+/// `base` must be the identity-mapped BAR0 base of the live e1000 proven by
+/// the bring-up window; the caller must not switch address spaces or reset the
+/// device while the vector stays unmasked.
+#[cfg(not(test))]
+pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError> {
+    let Some((vector, slave)) = nic_irq_target(line) else {
+        return Err(NicIrqError::InvalidLine);
+    };
+    if !crate::cpu::nic_vector_allowed(vector) {
+        return Err(NicIrqError::Unwired);
+    }
+    let state = core::ptr::addr_of_mut!(NIC_IRQ_STATE);
+    // SAFETY: single-core post-EBS boot owns the static; raw pointer access
+    // avoids creating a reference that would alias across interrupt delivery.
+    unsafe {
+        if (*state).is_installed() {
+            return Err(NicIrqError::AlreadyInstalled);
+        }
+        crate::cpu::load_gdt();
+        crate::cpu::load_idt();
+        if !crate::cpu::wire_nic_gate(vector, slave) {
+            return Err(NicIrqError::Unwired);
+        }
+        crate::timer::remap_pic();
+        if !(*state).install(base) {
+            return Err(NicIrqError::ZeroBase);
+        }
+        if !crate::timer::unmask_irq_line(line) {
+            return Err(NicIrqError::InvalidLine);
+        }
+    }
+    Ok(vector)
+}
+
+/// Guest-only: re-mask the PIC back to the IRQ0-only baseline after a live
+/// NIC IRQ window (S16 #135).
+///
+/// The caller must already have masked interrupts (`cli`); the shared state
+/// (base + recorded completions) stays installed so the witness can still read
+/// the ISR-recorded counts.
+///
+/// # Safety
+/// Post-EBS boot thread only, `cli` in effect.
+#[cfg(not(test))]
+pub unsafe fn nic_irq_quiesce() {
+    crate::timer::restore_irq0_mask();
 }
 
 /// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
@@ -2620,6 +2780,100 @@ pub trait NicIrqSource {
     fn take_irq(&mut self) -> Option<u32>;
 }
 
+/// One wait step of the interrupt-driven RX loop (S16 #135).
+///
+/// Abstracts who owns the ISR-recorded completion counter:
+/// - the host/in-memory side adapts a [`NicIrqSource`] + [`RxIrqCounter`] via
+///   [`NicIrqSourceWait`] (record the delivered raw `ICR`, then drain);
+/// - the live guest side ([`NicIrqLiveWait`]) drains the shared
+///   [`NicIrqState`] the vector ISR already recorded into, masking interrupts
+///   around the drain and re-enabling them for the next delivery.
+///
+/// `poll` returns `true` when it observes (and consumes) at least one pending
+/// RX completion. The loop treats a full `poll_limit` of `false` as a lost
+/// frame, so a missing interrupt line fails closed instead of hanging.
+pub trait NicIrqWait {
+    /// One bounded wait step; `true` when an RX completion was pending.
+    fn poll(&mut self) -> bool;
+    /// Total completions recorded so far.
+    fn completions(&self) -> u32;
+    /// Total non-RX causes claimed so far.
+    fn spurious(&self) -> u32;
+}
+
+/// Host/in-memory [`NicIrqWait`] adapter (S16 #135): preserves the #134 model
+/// where the source hands a raw `ICR` and the wait step records it under the
+/// gate before draining the counter.
+pub struct NicIrqSourceWait<'a, I: NicIrqSource> {
+    counter: &'a mut RxIrqCounter,
+    irq: &'a mut I,
+}
+
+impl<'a, I: NicIrqSource> NicIrqSourceWait<'a, I> {
+    /// Pair the completion counter with the IRQ delivery source.
+    pub fn new(counter: &'a mut RxIrqCounter, irq: &'a mut I) -> Self {
+        Self { counter, irq }
+    }
+}
+
+impl<I: NicIrqSource> NicIrqWait for NicIrqSourceWait<'_, I> {
+    fn poll(&mut self) -> bool {
+        if let Some(icr) = self.irq.take_irq() {
+            let gate = unsafe { IrqGuard::enter() };
+            self.counter.record_isr(&gate, icr);
+        }
+        let gate = unsafe { IrqGuard::enter() };
+        self.counter.take_pending(&gate) > 0
+    }
+
+    fn completions(&self) -> u32 {
+        self.counter.completions()
+    }
+
+    fn spurious(&self) -> u32 {
+        self.counter.spurious()
+    }
+}
+
+/// Live guest [`NicIrqWait`] over the shared [`NicIrqState`] static (S16 #135).
+///
+/// The vector ISR body ([`nic_irq_rust`]) already claimed `ICR` and recorded
+/// the completion, so a wait step only masks interrupts, drains the pending
+/// count under the [`IrqGuard`], and re-enables interrupts for the next
+/// delivery. The first `poll` is what raises IF (the caller prepares the
+/// state/PIC with interrupts still masked); the caller must `cli` and
+/// [`nic_irq_quiesce`] as soon as the burst returns.
+#[cfg(not(test))]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NicIrqLiveWait;
+
+#[cfg(not(test))]
+impl NicIrqWait for NicIrqLiveWait {
+    fn poll(&mut self) -> bool {
+        // SAFETY: guest IRQ-enabled wait window only. Mask around the shared
+        // drain so an ISR cannot interleave between reading and clearing
+        // `pending`; re-enable so the next frame's interrupt can be delivered.
+        unsafe {
+            crate::cpu::cli();
+            let gate = IrqGuard::enter();
+            let pending = (*core::ptr::addr_of_mut!(NIC_IRQ_STATE)).take_pending(&gate);
+            crate::cpu::sti();
+            pending > 0
+        }
+    }
+
+    fn completions(&self) -> u32 {
+        // SAFETY: single-core post-EBS boot owns the ISR-written scalar; raw
+        // read never creates a reference while interrupts may record.
+        unsafe { (*core::ptr::addr_of!(NIC_IRQ_STATE)).completions() }
+    }
+
+    fn spurious(&self) -> u32 {
+        // SAFETY: as above for the spurious cause count.
+        unsafe { (*core::ptr::addr_of!(NIC_IRQ_STATE)).spurious() }
+    }
+}
+
 /// Counted result of one interrupt-driven loopback burst (S16 residual #134).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NicIrqBurstOutcome {
@@ -2643,17 +2897,17 @@ pub struct NicIrqBurstOutcome {
 
 /// Interrupt-driven loopback service: same bring-up order as
 /// [`run_loopback_burst`], but each frame waits for an ISR-recorded completion
-/// in the [`RxIrqCounter`] (delivered through `irq`) instead of polling the RX
-/// descriptor's `DD` bit. `enable_rx_interrupts` arms the device side at the
-/// end of bring-up.
+/// through `waiter` (a [`NicIrqWait`]) instead of polling the RX descriptor's
+/// `DD` bit. `enable_rx_interrupts` arms the device side at the end of
+/// bring-up.
 ///
-/// The wait loop is bounded by `poll_limit`; if the source never delivers an RX
-/// cause the frame counts as lost and the device resets best-effort, so a
+/// The wait loop is bounded by `poll_limit`; if the waiter never observes a
+/// completion the frame counts as lost and the device resets best-effort, so a
 /// missing interrupt line fails closed rather than hanging. Once a completion
 /// is drained the descriptor is read once (not spun on) and validated exactly
 /// like the polling burst (DD, errors, length, magic, RDT roll).
 #[allow(clippy::too_many_arguments)]
-pub fn run_loopback_irq_burst<M, C, S, I>(
+pub fn run_loopback_irq_burst<M, C, S, W>(
     mmio: &mut M,
     tx: NicRingSpec,
     tx_ring: &mut [u8],
@@ -2669,14 +2923,13 @@ pub fn run_loopback_irq_burst<M, C, S, I>(
     clock: &mut C,
     settle: &mut S,
     poll_limit: u32,
-    counter: &mut RxIrqCounter,
-    irq: &mut I,
+    waiter: &mut W,
 ) -> Result<NicIrqBurstOutcome, NicBringupError>
 where
     M: Mmio + MmioWrite,
     C: FnMut() -> u64,
     S: FnMut(),
-    I: NicIrqSource,
+    W: NicIrqWait,
 {
     if poll_limit == 0 || frame_count == 0 {
         return Err(NicBringupError::BadSlot);
@@ -2779,12 +3032,7 @@ where
         let mut woke = false;
         for _ in 0..poll_limit {
             outcome.wait_polls += 1;
-            if let Some(icr) = irq.take_irq() {
-                let gate = unsafe { IrqGuard::enter() };
-                counter.record_isr(&gate, icr);
-            }
-            let gate = unsafe { IrqGuard::enter() };
-            if counter.take_pending(&gate) > 0 {
+            if waiter.poll() {
                 woke = true;
                 break;
             }
@@ -2836,8 +3084,8 @@ where
         }
         outcome.rx_ok += 1;
     }
-    outcome.irq_completions = counter.completions();
-    outcome.spurious = counter.spurious();
+    outcome.irq_completions = waiter.completions();
+    outcome.spurious = waiter.spurious();
     if outcome.lost > 0 {
         let _ = reset_device(mmio);
     }
@@ -3655,6 +3903,57 @@ mod tests {
             read_nic_identity(function, &NicRegShim { status: None }),
             Err(NicDiscoveryError::UnreadableStatus)
         );
+    }
+
+    #[test]
+    fn pci_interrupt_line_uses_only_the_low_byte() {
+        // S16 #135: byte 1 is Interrupt Pin (1 for e1000) and must not bleed
+        // into the line index; 0x0100_000B is pin 1, line 11.
+        assert_eq!(pci_interrupt_line(0x0100_000B), 11);
+        assert_eq!(pci_interrupt_line(0x0000_00FF), 0xFF);
+        assert_eq!(pci_interrupt_line(0xFFFF_0000), 0);
+    }
+
+    #[test]
+    fn read_nic_interrupt_line_reads_config_0x3c() {
+        let bdf = Bdf::new(0, 3, 0);
+        let mut config = [0u32; 16];
+        config[0] = 0x100E_8086;
+        config[2] = 0x0200_0003;
+        config[4] = 0xFE00_0004;
+        config[15] = 0x0000_010B; // pin 1, line 11
+        let ecam = crate::nvme::ConfigShim::new(bdf, config);
+        assert_eq!(read_nic_interrupt_line(&ecam, bdf), Ok(11));
+    }
+
+    #[test]
+    fn read_nic_interrupt_line_fails_closed_when_dword_missing() {
+        let bdf = Bdf::new(0, 3, 0);
+        let ecam = crate::nvme::ConfigShim::new(bdf, [0u32; 15]);
+        assert_eq!(
+            read_nic_interrupt_line(&ecam, bdf),
+            Err(NicDiscoveryError::EcamUnreadable)
+        );
+    }
+
+    #[test]
+    fn nic_irq_target_maps_master_and_slave_lines_and_rejects_invalid() {
+        assert_eq!(nic_irq_target(0), None, "line 0 collides with timer");
+        assert_eq!(nic_irq_target(1), Some((0x21, false)));
+        assert_eq!(nic_irq_target(7), Some((0x27, false)));
+        assert_eq!(nic_irq_target(8), Some((0x28, true)));
+        assert_eq!(nic_irq_target(11), Some((0x2B, true)));
+        assert_eq!(nic_irq_target(15), Some((0x2F, true)));
+        assert_eq!(nic_irq_target(16), None);
+        assert_eq!(nic_irq_target(255), None);
+    }
+
+    #[test]
+    fn nic_irq_error_tokens_are_stable() {
+        assert_eq!(NicIrqError::InvalidLine.token(), "invalid-line");
+        assert_eq!(NicIrqError::ZeroBase.token(), "zero-base");
+        assert_eq!(NicIrqError::AlreadyInstalled.token(), "already-installed");
+        assert_eq!(NicIrqError::Unwired.token(), "unwired");
     }
 
     fn collect_nic(result: Result<NicIdentity, NicDiscoveryError>) -> std::string::String {
@@ -5722,6 +6021,7 @@ mod tests {
         let mut clock = stepped_clock(1_000);
         let mut settled = false;
         let mut settle = || settled = true;
+        let mut waiter = NicIrqSourceWait::new(counter, irq);
         let outcome = run_loopback_irq_burst(
             device,
             tx,
@@ -5738,8 +6038,7 @@ mod tests {
             &mut clock,
             &mut settle,
             limit,
-            counter,
-            irq,
+            &mut waiter,
         );
         assert!(settled, "bring-up must settle the RCTL flush timer once");
         outcome

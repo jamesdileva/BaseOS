@@ -11705,3 +11705,44 @@ Format per entry (per `implementation-guide.md` §31):
   `pic_eoi_writes`, `pic_unmask_line` + `sti`, emit `NIC-IRQ`, and gate it in
   `boot-uefi.ps1`.
 
+## S16 #135 slice2b: live guest IRQ state, wait adapter, IDT gate wiring (REVIEW #1391, 2026-12-15)
+
+- **What:** adds host-testable PCI line read (`PCI_INTERRUPT_LINE_OFFSET = 0x3C`,
+  `pci_interrupt_line` low-byte extract, `read_nic_interrupt_line` over `Ecam`),
+  `NicIrqError` tokens (`invalid-line`/`zero-base`/`already-installed`/
+  `unwired`) and `nic_irq_target(line) -> Option<(vector, slave)>`; guest-only
+  `NIC_IRQ_STATE` static, `nic_irq_rust` ISR body, `global_asm!(nic_isr_stub_asm!())`
+  consumer, `nic_irq_prepare(line, base)` (load GDT/IDT, `wire_nic_gate`,
+  `remap_pic`, install state, unmask line) and `nic_irq_quiesce` (restore IRQ0
+  PIC masks); `NicIrqWait` trait with `NicIrqSourceWait` (host) and
+  `NicIrqLiveWait` (guest: cli, drain, sti), and `run_loopback_irq_burst`
+  generalized from `(RxIrqCounter, NicIrqSource)` to `NicIrqWait`. `cpu.rs`
+  adds `nic_vector_allowed` (0x21..=0x2F only), `fill_nic_gate`, guest
+  `wire_nic_gate(vector, slave)`; `timer.rs` adds guest `unmask_irq_line` and
+  `restore_irq0_mask`.
+- **Why:** #135's live half needs the guest plumbing the boot witness will call;
+  REVIEW #1391 item 2 flagged this 440-line tree was uncommitted, so it is
+  committed before any QEMU witness is run from it. REVIEW #1391 nit 4(a): the
+  state is now installed after the IDT gate/PIC remap but still before the line
+  unmasks, so an earlier failure never leaves `NIC_IRQ_STATE` installed and a
+  retry cannot spuriously return `already-installed`.
+- **Alternatives:** (a) keep `run_loopback_irq_burst` taking source+counter and
+  add a second burst fn for live (rejected: duplicates the validated frame loop);
+  (b) install state before IDT/PIC setup (rejected per 4(a) retry hazard);
+  (c) hardcode line 11 fallback (deferred: raw 0x3C dword logging goes in the
+  witness slice first, per REVIEW #1391 item 3, so the fallback decision is
+  evidence-based).
+- **Expected:** `nic_irq_target(0|>=16) = None`; lines 1..=7 -> master vectors
+  (`0x21..=0x27`), 8..=15 -> slave vectors (`0x28..=0x2F`), slave flag only for
+  >= 8; `nic_vector_allowed` rejects exceptions, 0x20 (timer), 0x80 (syscall),
+  0x30+, 0x100; `fill_nic_gate` writes DPL0 gate only on accepted slots.
+- **Measured:** `cargo test --lib` 641 passed / 1 ignored (up from 635); guest
+  `cargo build -p baseos-boot-uefi --target x86_64-unknown-uefi` clean; `cargo
+  clippy --all-targets` clean; `cargo fmt --check` clean. No QEMU run: no boot
+  path calls `nic_irq_prepare` yet and the witness gate is not wired.
+- **Final:** committed as slice2b. Remaining #135 live witness: e1000 boot path
+  logs raw PCI 0x3C dword + line (resolve OVMF line 0/0xFF per REVIEW #1391
+  item 3 before relying on it), calls `nic_irq_prepare`, runs
+  `run_loopback_irq_burst` with `NicIrqLiveWait`, emits `NIC-IRQ ok=...`, and
+  `tools/qemu/boot-uefi.ps1` hard-requires it.
+

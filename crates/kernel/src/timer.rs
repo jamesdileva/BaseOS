@@ -287,6 +287,41 @@ pub(crate) unsafe fn remap_pic() {
     }
 }
 
+/// Guest-only: unmask one IRQ line on top of the IRQ0-only baseline (S16
+/// #135), keeping the timer line unmasked.
+///
+/// Fails closed (`false`) past line 15 without touching any port, matching
+/// [`pic_unmask_line`]. Returns `true` after writing the computed master/slave
+/// mask bytes.
+///
+/// # Safety
+/// Post-EBS guest only, `cli` in effect; single-threaded boot owns the PIC.
+#[cfg(not(test))]
+pub(crate) unsafe fn unmask_irq_line(line: u8) -> bool {
+    let Some((master, slave)) = pic_unmask_line(PICM_MASK_IRQ0_ONLY, PICS_MASK_ALL, line) else {
+        return false;
+    };
+    outb(PICM_DATA, master);
+    outb(PICS_DATA, slave);
+    true
+}
+
+/// Guest-only: restore the IRQ0-only PIC masks after a live NIC-IRQ window
+/// (S16 #135). Emits [`pic_mask_writes`] verbatim.
+///
+/// # Safety
+/// Post-EBS guest only, `cli` in effect; single-threaded boot owns the PIC.
+#[cfg(not(test))]
+pub(crate) unsafe fn restore_irq0_mask() {
+    let masks = pic_mask_writes();
+    let mut i = 0;
+    while i < masks.len() {
+        let (port, value) = masks[i];
+        outb(port, value);
+        i += 1;
+    }
+}
+
 /// Guest-only PIT arm at [`TIMER_HZ`] (S07 slice14).
 ///
 /// Emits [`pit_program_writes`] in order via `outb` (mode byte to
@@ -696,7 +731,6 @@ pub(crate) unsafe fn poll_timer_dispatch(
 // NOTE: `unused_macros` until the wiring slice consumes this via
 // `global_asm!` (same pattern as the `#DE`/`#PF` stubs, which are consumed
 // in the parent). Host tests reach the text through `timer_stub_text`.
-#[allow(unused_macros)]
 macro_rules! timer_isr_stub_asm {
     () => {
         r#"
