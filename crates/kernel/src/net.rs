@@ -69,7 +69,7 @@
 //! `RAH0` sit outside the mapped BAR window (REVIEW #1333 F2).
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::cpu::IrqGuard;
 use crate::nvme::{
@@ -1746,6 +1746,7 @@ pub const fn nic_irq_target(line: u8) -> Option<(usize, bool)> {
 #[derive(Debug)]
 pub struct NicIrqState {
     base: AtomicU64,
+    line: AtomicU8,
     installed: AtomicBool,
     counter: RxIrqCounter,
 }
@@ -1755,30 +1756,49 @@ impl NicIrqState {
     pub const fn new() -> Self {
         Self {
             base: AtomicU64::new(0),
+            line: AtomicU8::new(0),
             installed: AtomicBool::new(false),
             counter: RxIrqCounter::new(),
         }
     }
 
-    /// Install the identity-mapped BAR0 base once. Returns `false` (and leaves
-    /// the state uninstalled) for a zero base so the ISR can never read
-    /// physical page zero.
+    /// Install the identity-mapped BAR0 base and routed PIC line once. Returns
+    /// `false` (and leaves the state uninstalled) for a zero base or a line
+    /// that is not a legal NIC target (0 collides with the timer; >15 has no
+    /// PIC vector) so the ISR can never read physical page zero or classify an
+    /// invalid line as real.
     ///
     /// # Safety
     /// `base` must be the identity-mapped BAR0 base of the live e1000 (proven
     /// by the bring-up window); `service` dereferences it per interrupt.
-    pub unsafe fn install(&self, base: u64) -> bool {
-        if base == 0 {
+    pub unsafe fn install(&self, base: u64, line: u8) -> bool {
+        if base == 0 || nic_irq_target(line).is_none() {
             return false;
         }
         self.base.store(base, Ordering::Release);
+        self.line.store(line, Ordering::Release);
         self.installed.store(true, Ordering::Release);
         true
+    }
+
+    /// Roll back an install whose later PIC-unmask step failed (S16 #137), so
+    /// a retry is not wedged behind `AlreadyInstalled` while the line was
+    /// never unmasked. Clears `installed` first so no ISR can observe a
+    /// half-cleared state.
+    pub fn uninstall(&self) {
+        self.installed.store(false, Ordering::Release);
+        self.base.store(0, Ordering::Release);
+        self.line.store(0, Ordering::Release);
     }
 
     /// Installed BAR0 base (`0` when not installed).
     pub fn base(&self) -> u64 {
         self.base.load(Ordering::Acquire)
+    }
+
+    /// Installed routed PIC line (`0` when not installed).
+    pub fn line(&self) -> u8 {
+        self.line.load(Ordering::Acquire)
     }
 
     /// Whether a base has been installed.
@@ -1824,22 +1844,115 @@ impl Default for NicIrqState {
     }
 }
 
-/// Shared NIC IRQ entry stub source (S16 #135).
+/// Minimal port-I/O seam for the live NIC ISR's 8259 spurious gate
+/// (S16 #135/#137). The live ISR drives the real 8259; host tests supply a mock
+/// that refuses any sequence other than OCW3 [`crate::timer::PIC_OCW3_READ_ISR`]
+/// followed by a command-port read, so the gate ordering is falsifiable.
+pub trait NicPicPort {
+    /// Write one byte to a PIC port (OCW3 select or an EOI command).
+    fn write_port(&mut self, port: u16, value: u8);
+    /// Read one byte from a PIC port (the selected ISR).
+    fn read_port(&mut self, port: u16) -> u8;
+}
+
+/// Run the 8259 spurious gate, device service, and EOI for one NIC interrupt
+/// (S16 #135/#137).
 ///
-/// Two entry points, one per PIC half, because the 8259 end-of-interrupt
-/// sequence differs (see [`crate::timer::pic_eoi_writes`]): a master line
-/// (IRQ0-7) needs one `PIC_EOI` to `PICM_CMD`, while a slave line (IRQ8-15)
-/// needs `PIC_EOI` to `PICS_CMD` **then** `PICM_CMD`. The guest picks the
-/// entry from the e1000's routed line when it installs the vector, so the stub
-/// never branches at interrupt time. Omitting the EOI would service exactly one
-/// frame and then stall on the next, which is why the sequence is pinned here
-/// (REVIEW #1388 finding 1).
+/// Ordering is the contract (all under the interrupt gate's IF=0):
+/// 1. Only IRQ7/IRQ15 can be spurious, so only those read their PIC ISR
+///    (OCW3 [`crate::timer::PIC_OCW3_READ_ISR`] then command-port read)
+///    **before** touching the device.
+/// 2. Spurious: never call `service` (reading `ICR` on a phantom click can
+///    claim a masked/stale cause and record a fake completion). IRQ7 skips
+///    EOI too; IRQ15 sends only the master EOI (slave ISR bit 7 is clear, so
+///    a slave EOI would clear an unrelated real slave line).
+/// 3. Real: call `service`, then send the EOI plan for the routed line. EOI
+///    still runs when `service` errors, so a refused `ICR` read cannot wedge
+///    the 8259.
+pub fn deliver_nic_irq<P, S>(pic: &mut P, line: u8, mut service: S) -> Result<bool, NicBringupError>
+where
+    P: NicPicPort,
+    S: FnMut() -> Result<bool, NicBringupError>,
+{
+    use crate::timer::{
+        classify_pic_irq, pic_class_eoi_writes, PicIrqClass, PICM_CMD, PICS_CMD, PIC_OCW3_READ_ISR,
+    };
+    if line == 0 || line >= 16 {
+        // An unroutable NIC line must never claim a cause or EOI someone
+        // else's in-service line; fail closed.
+        return Ok(false);
+    }
+    let class = if line == 7 || line == 15 {
+        let slave = line == 15;
+        let cmd = if slave { PICS_CMD } else { PICM_CMD };
+        pic.write_port(cmd, PIC_OCW3_READ_ISR);
+        let isr = pic.read_port(cmd);
+        if slave {
+            classify_pic_irq(line, 0, isr)
+        } else {
+            classify_pic_irq(line, isr, 0)
+        }
+    } else {
+        PicIrqClass::Real
+    };
+    let result = match class {
+        PicIrqClass::Real => service(),
+        PicIrqClass::SpuriousMaster | PicIrqClass::SpuriousSlave => Ok(false),
+    };
+    if let Some((writes, count)) = pic_class_eoi_writes(line, class) {
+        let mut i = 0;
+        while i < count {
+            let (port, value) = writes[i];
+            pic.write_port(port, value);
+            i += 1;
+        }
+    }
+    result
+}
+
+/// Device-side seam for the live NIC-IRQ quiesce sequence (S16 #135/#137):
+/// mask the e1000 interrupt sources, then drop any pending cause by reading
+/// `ICR`. The PIC restoration is deliberately not part of this trait so the
+/// caller must run it on every exit (including both error paths).
+pub trait NicQuiesce {
+    /// Disable all e1000 interrupt sources (`IMC` write).
+    fn mask_nic(&mut self) -> Result<(), NicBringupError>;
+    /// Read `ICR` once to drop any pending interrupt cause.
+    fn drain_pending(&mut self) -> Result<(), NicBringupError>;
+}
+
+/// Quiesce under `cli`: mask device interrupts, drain the pending cause, then
+/// **always** restore the PIC mask — even if masking or draining failed
+/// (zero base / refused write) (S16 #135/#137). Returns the first device
+/// error after restoration has run; the PIC baseline is never left unmasked
+/// because of a device-side failure.
+pub fn quiesce_nic_irq<Q, R>(device: &mut Q, mut restore_pic: R) -> Result<(), NicBringupError>
+where
+    Q: NicQuiesce,
+    R: FnMut(),
+{
+    let result = (|| {
+        device.mask_nic()?;
+        device.drain_pending()?;
+        Ok(())
+    })();
+    restore_pic();
+    result
+}
+
+/// Shared NIC IRQ entry stub source (S16 #135/#137).
+///
+/// Two entry points remain so the IDT installer chooses by PIC half, but the
+/// body is identical: the conditional spurious gate, device claim, and EOI
+/// plan live in the testable Rust dispatcher [`deliver_nic_irq`]. That is what
+/// makes a spurious IRQ15 able to skip the slave EOI entirely while a real
+/// IRQ15 still EOIs slave-then-master (S16 #137; the old stub unconditionally
+/// EOId both, which would clear an unrelated in-service slave line on a
+/// spurious IRQ15).
 ///
 /// Same Win64-ABI contract as the timer stub: 9-push Win64+SysV volatile
-/// superset, 32-byte shadow space, no destructive `and rsp`, EOI before the
-/// `rax` restore, `iretq` (never park). The Rust body `nic_irq_rust` claims
-/// `ICR` + records the completion; the stub owns the EOI so `mov al` cannot
-/// clobber the caller's `rax`.
+/// superset, 32-byte shadow space, no destructive `and rsp`, `iretq` (never
+/// park). The saved frame guards every register the Rust body may clobber.
 macro_rules! nic_isr_stub_asm {
     () => {
         r#"
@@ -1857,8 +1970,6 @@ macro_rules! nic_isr_stub_asm {
         sub rsp, 32
         call nic_irq_rust
         add rsp, 32
-        mov al, 0x20
-        out 0x20, al
         pop r11
         pop r10
         pop r9
@@ -1884,9 +1995,6 @@ macro_rules! nic_isr_stub_asm {
         sub rsp, 32
         call nic_irq_rust
         add rsp, 32
-        mov al, 0x20
-        out 0xA0, al
-        out 0x20, al
         pop r11
         pop r10
         pop r9
@@ -1925,22 +2033,134 @@ core::arch::global_asm!(nic_isr_stub_asm!());
 #[cfg(not(test))]
 static NIC_IRQ_STATE: NicIrqState = NicIrqState::new();
 
-/// Guest Rust body of the live NIC ISR (S16 #135).
+/// Guest-only port write for the live NIC IRQ path (S16 #137).
+///
+/// # Safety
+/// ISR/quiesce context under `cli`; single-core boot owns the 8259 pair.
+#[cfg(not(test))]
+#[inline(always)]
+unsafe fn port_outb(port: u16, value: u8) {
+    core::arch::asm!(
+        "out dx, al",
+        in("dx") port,
+        in("al") value,
+        options(nomem, nostack, preserves_flags),
+    );
+}
+
+/// Guest-only port read for the live NIC IRQ path (S16 #137).
+///
+/// # Safety
+/// ISR/quiesce context under `cli`; single-core boot owns the 8259 pair.
+#[cfg(not(test))]
+#[inline(always)]
+unsafe fn port_inb(port: u16) -> u8 {
+    let value: u8;
+    core::arch::asm!(
+        "in al, dx",
+        in("dx") port,
+        out("al") value,
+        options(nomem, nostack, preserves_flags),
+    );
+    value
+}
+
+/// Live 8259 port backend for [`deliver_nic_irq`] (S16 #137).
+#[cfg(not(test))]
+struct PortPic;
+
+#[cfg(not(test))]
+impl NicPicPort for PortPic {
+    fn write_port(&mut self, port: u16, value: u8) {
+        // SAFETY: ISR context under cli; single-core boot owns the PIC.
+        unsafe { port_outb(port, value) };
+    }
+
+    fn read_port(&mut self, port: u16) -> u8 {
+        // SAFETY: ISR context under cli; single-core boot owns the PIC.
+        unsafe { port_inb(port) }
+    }
+}
+
+/// Identity-mapped BAR0 dword backend over the installed raw base for the live
+/// quiesce sequence (S16 #137). Base 0 refuses every access, matching the
+/// zero-base fail-closed rule of [`service_nic_irq_at`].
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+struct InstalledBar {
+    base: u64,
+}
+
+#[cfg(not(test))]
+impl crate::nvme::provider_sealed::Sealed for InstalledBar {}
+
+#[cfg(not(test))]
+impl Mmio for InstalledBar {
+    const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Hardware;
+
+    fn read_u32(&self, offset: u32) -> Option<u32> {
+        if self.base == 0 {
+            return None;
+        }
+        // SAFETY: installed base is the identity-mapped BAR0 window proven by
+        // the bring-up; offset is a dword-aligned e1000 register offset.
+        Some(unsafe { core::ptr::read_volatile((self.base + u64::from(offset)) as *const u32) })
+    }
+
+    fn read_u64(&self, offset: u32) -> Option<u64> {
+        let lo = u64::from(self.read_u32(offset)?);
+        let hi = u64::from(self.read_u32(offset.checked_add(4)?)?);
+        Some((hi << 32) | lo)
+    }
+}
+
+#[cfg(not(test))]
+impl MmioWrite for InstalledBar {
+    fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+        if self.base == 0 {
+            return false;
+        }
+        // SAFETY: installed base is the identity-mapped BAR0 window proven by
+        // the bring-up; offset is a dword-aligned e1000 register offset.
+        unsafe {
+            core::ptr::write_volatile((self.base + u64::from(offset)) as *mut u32, value);
+        }
+        true
+    }
+}
+
+#[cfg(not(test))]
+impl NicQuiesce for InstalledBar {
+    fn mask_nic(&mut self) -> Result<(), NicBringupError> {
+        mask_nic_interrupts(self)
+    }
+
+    fn drain_pending(&mut self) -> Result<(), NicBringupError> {
+        claim_nic_interrupt(self).map(|_| ())
+    }
+}
+
+/// Guest Rust body of the live NIC ISR (S16 #135/#137).
 ///
 /// Called from `baseos_isr_nic_master` / `baseos_isr_nic_slave` after the
-/// Win64-volatile frame is saved and before the stub's PIC EOI + `iretq`. The
-/// interrupt gate already cleared IF on entry, so the [`IrqGuard`] contract
-/// holds: claim the device interrupt (`ICR` read-clears) and record the
-/// completion in the shared state; never drains or dispatches in the ISR.
+/// Win64-volatile frame is saved and before `iretq`. The interrupt gate
+/// already cleared IF on entry, so the [`IrqGuard`] contract holds. Runs the
+/// spurious gate (`IRQ7`/`IRQ15` ISR check before any `ICR` read), the claim +
+/// completion record, and the conditional EOI through [`deliver_nic_irq`];
+/// never drains or dispatches the task side in the ISR.
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn nic_irq_rust() {
     // SAFETY: guest IRQ context only (interrupt gate cleared IF); single-core
     // post-EBS boot owns `NIC_IRQ_STATE`, installed before the vector line was
-    // unmasked. An uninstalled/zero base fails closed inside `service`.
+    // unmasked. An uninstalled/zero base fails closed inside `service`; the
+    // PIC gate still EOIs a real in-service line so it cannot wedge.
     unsafe {
         let gate = IrqGuard::enter();
-        let _ = NIC_IRQ_STATE.service(&gate);
+        let mut pic = PortPic;
+        let _ = deliver_nic_irq(&mut pic, NIC_IRQ_STATE.line(), || {
+            NIC_IRQ_STATE.service(&gate)
+        });
     }
 }
 
@@ -1979,28 +2199,45 @@ pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError>
             return Err(NicIrqError::Unwired);
         }
         crate::timer::remap_pic();
-        if !NIC_IRQ_STATE.install(base) {
+        if !NIC_IRQ_STATE.install(base, line) {
             return Err(NicIrqError::ZeroBase);
         }
         if !crate::timer::unmask_irq_line(line) {
+            // Roll back so a retry is not wedged behind `AlreadyInstalled` with
+            // a line that was never unmasked; the PIC baseline was not touched
+            // by `unmask_irq_line` on this refusal, but restoring is harmless
+            // under cli and keeps the baseline invariant unconditional.
+            NIC_IRQ_STATE.uninstall();
+            crate::timer::restore_irq0_mask();
             return Err(NicIrqError::InvalidLine);
         }
     }
     Ok(vector)
 }
 
-/// Guest-only: re-mask the PIC back to the IRQ0-only baseline after a live
-/// NIC IRQ window (S16 #135).
+/// Guest-only: re-mask the PIC back to the IRQ0-only baseline and disable the
+/// e1000 interrupt sources after a live NIC IRQ window (S16 #135/#137).
 ///
-/// The caller must already have masked interrupts (`cli`); the shared state
-/// (base + recorded completions) stays installed so the witness can still read
-/// the ISR-recorded counts.
+/// The caller must already have masked interrupts (`cli`). Order matters:
+/// 1. write `IMC=0xFFFFFFFF` through the installed base (device side),
+/// 2. read `ICR` once to drop any pending interrupt cause,
+/// 3. restore the PIC mask — **always**, even if step 1/2 failed (zero base /
+///    refused write), so the 8259 can never be left with the NIC line open.
+///
+/// The shared state (base + recorded completions) stays installed so the
+/// witness can still read the ISR-recorded counts.
 ///
 /// # Safety
 /// Post-EBS boot thread only, `cli` in effect.
 #[cfg(not(test))]
 pub unsafe fn nic_irq_quiesce() {
-    crate::timer::restore_irq0_mask();
+    let mut bar = InstalledBar {
+        base: NIC_IRQ_STATE.base(),
+    };
+    let _ = quiesce_nic_irq(&mut bar, || {
+        // SAFETY: caller holds `cli`; single-core boot owns the PIC.
+        unsafe { crate::timer::restore_irq0_mask() };
+    });
 }
 
 /// Program the transmit inter-packet gap ([`E1000_TIPG_DEFAULT`]).
@@ -5944,8 +6181,9 @@ mod tests {
             "no installed base must fail closed"
         );
         // SAFETY: `base` addresses the local 4-aligned register page above.
-        assert!(unsafe { state.install(base) });
+        assert!(unsafe { state.install(base, 11) });
         assert!(state.is_installed());
+        assert_eq!(state.line(), 11);
         // Interrupt side and task side hold shared references to the same
         // state; atomics make that interior mutability sound and un-cacheable
         // (REVIEW #1393 F1: no `&mut` alias and no cached `pending`).
@@ -5975,7 +6213,7 @@ mod tests {
         let icr_index = (E1000_REG_ICR / 4) as usize;
         let state = NicIrqState::new();
         // SAFETY: `base` addresses the local 4-aligned register page above.
-        assert!(unsafe { state.install(base) });
+        assert!(unsafe { state.install(base, 11) });
         let isr = &state;
         let task = &state;
         // SAFETY: in-bounds slot of the local register page; volatile so the
@@ -6000,25 +6238,41 @@ mod tests {
         assert_eq!(counter.completions(), 0);
         let state = NicIrqState::new();
         // SAFETY: base 0 is rejected without installing anything.
-        assert!(!unsafe { state.install(0) });
+        assert!(!unsafe { state.install(0, 11) });
         assert!(!state.is_installed());
         assert_eq!(state.base(), 0);
+        // Invalid routed lines are refused too: 0 is the timer's line and >15
+        // has no PIC vector (S16 #135/#137).
+        let regs = [0u32; 0x40];
+        let base = regs.as_ptr() as u64;
+        assert!(!unsafe { state.install(base, 0) });
+        assert!(!unsafe { state.install(base, 16) });
+        assert!(!state.is_installed());
+        assert_eq!(state.line(), 0);
+        // A valid install can be rolled back for the unmask-failure path.
+        assert!(unsafe { state.install(base, 11) });
+        state.uninstall();
+        assert!(!state.is_installed());
+        assert_eq!(state.base(), 0);
+        assert_eq!(state.line(), 0);
     }
 
     #[test]
-    fn nic_isr_stub_pins_eoi_per_pic_half() {
-        // S16 #135, REVIEW #1388 finding 1: the stub must EOI after every
-        // completion. A master line EOIes the master once; a slave line must
-        // EOI the slave then the master, or the second frame is never
-        // delivered. Literals are pinned to the timer consts so a rename
-        // cannot silently drift the port.
-        use crate::timer::{PICM_CMD, PICS_CMD, PIC_EOI};
+    fn nic_isr_stub_saves_frame_and_calls_rust_body() {
+        // S16 #135/#137: the EOI and spurious gate live in the host-tested
+        // `deliver_nic_irq` dispatcher. The stub preserves the full interrupt
+        // frame, calls the Rust body, and returns with `iretq`; it must NOT
+        // keep an unconditional EOI (a spurious IRQ15 must not EOI the slave).
         let stub = nic_stub_text();
         assert!(stub.contains("baseos_isr_nic_master"));
         assert!(stub.contains("baseos_isr_nic_slave"));
         assert!(!stub.contains("and rsp"), "must not destroy the entry RSP");
         assert_eq!(stub.matches("call nic_irq_rust").count(), 2);
         assert_eq!(stub.matches("iretq").count(), 2, "each stub must return");
+        assert!(
+            !stub.contains("out 0x20, al") && !stub.contains("out 0xA0, al"),
+            "conditional EOI must not remain an unconditional stub write: {stub}"
+        );
         for reg in [
             "push rax", "push rcx", "push rdx", "push rsi", "push rdi", "push r8", "push r9",
             "push r10", "push r11", "pop r11", "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi",
@@ -6026,27 +6280,245 @@ mod tests {
         ] {
             assert!(stub.contains(reg), "stub must save/restore {reg}: {stub}");
         }
-        // The EOI byte matches the timer's `mov al, 0x20` literal.
-        assert_eq!(PIC_EOI, 0x20);
-        assert!(stub.contains("mov al, 0x20"));
-        // Master stub: exactly one `out 0x20, al`; slave stub: `out 0xA0, al`
-        // then `out 0x20, al`. Count the whole text: master contributes one
-        // `out 0x20`, the slave contributes one `out 0xA0` + one `out 0x20`.
-        assert_eq!(PICM_CMD, 0x20);
-        assert_eq!(PICS_CMD, 0xA0);
-        assert_eq!(stub.matches("out 0x20, al").count(), 2);
-        assert_eq!(stub.matches("out 0xA0, al").count(), 1);
-        // EOI must precede each `pop rax` so `mov al` cannot clobber it.
-        let master_eoi = stub.find("out 0x20, al").unwrap();
-        let first_pop_rax = stub.find("pop rax").unwrap();
-        assert!(master_eoi < first_pop_rax, "EOI before the rax restore");
-        let slave_eoi = stub.find("out 0xA0, al").unwrap();
-        let slave_master_eoi = stub[slave_eoi..]
-            .find("out 0x20, al")
-            .map(|i| i + slave_eoi)
-            .unwrap();
-        let second_pop_rax = stub.rfind("pop rax").unwrap();
-        assert!(slave_master_eoi < second_pop_rax);
+    }
+
+    struct MockPic {
+        master_isr: u8,
+        slave_isr: u8,
+        selected_isr: bool,
+        writes: std::vec::Vec<(u16, u8)>,
+    }
+
+    impl MockPic {
+        fn new(master_isr: u8, slave_isr: u8) -> Self {
+            Self {
+                master_isr,
+                slave_isr,
+                selected_isr: false,
+                writes: std::vec::Vec::new(),
+            }
+        }
+
+        fn eoi_writes(&self) -> std::vec::Vec<(u16, u8)> {
+            self.writes
+                .iter()
+                .copied()
+                .filter(|entry| entry.1 == crate::timer::PIC_EOI)
+                .collect()
+        }
+    }
+
+    impl NicPicPort for MockPic {
+        fn write_port(&mut self, port: u16, value: u8) {
+            if value == crate::timer::PIC_OCW3_READ_ISR {
+                self.selected_isr = true;
+            }
+            self.writes.push((port, value));
+        }
+
+        fn read_port(&mut self, port: u16) -> u8 {
+            if !self.selected_isr {
+                // A read without the correct OCW3 select yields no ISR data,
+                // so a wrong/lost OCW3 byte fails the real-interrupt tests.
+                return 0;
+            }
+            self.selected_isr = false;
+            match port {
+                crate::timer::PICM_CMD => self.master_isr,
+                crate::timer::PICS_CMD => self.slave_isr,
+                _ => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn spurious_irq7_skips_service_and_eoi() {
+        use crate::timer::{PICM_CMD, PIC_OCW3_READ_ISR};
+        let mut pic = MockPic::new(0x00, 0xFF);
+        let mut serviced = 0u32;
+        let result = deliver_nic_irq(&mut pic, 7, || {
+            serviced += 1;
+            Ok(true)
+        });
+        assert_eq!(result, Ok(false));
+        assert_eq!(serviced, 0, "spurious IRQ7 must not read ICR / record");
+        assert!(pic.eoi_writes().is_empty(), "spurious IRQ7 must not EOI");
+        assert_eq!(
+            pic.writes,
+            std::vec![(PICM_CMD, PIC_OCW3_READ_ISR)],
+            "only the OCW3 ISR select is written"
+        );
+    }
+
+    #[test]
+    fn spurious_irq15_skips_service_and_sends_master_eoi_only() {
+        use crate::timer::{PICM_CMD, PICS_CMD, PIC_EOI, PIC_OCW3_READ_ISR};
+        let mut pic = MockPic::new(0xFF, 0x00);
+        let mut serviced = 0u32;
+        let result = deliver_nic_irq(&mut pic, 15, || {
+            serviced += 1;
+            Ok(true)
+        });
+        assert_eq!(result, Ok(false));
+        assert_eq!(serviced, 0, "spurious IRQ15 must not read ICR / record");
+        assert_eq!(
+            pic.eoi_writes(),
+            std::vec![(PICM_CMD, PIC_EOI)],
+            "spurious IRQ15 EOIs only the master cascade, never the slave"
+        );
+        assert!(
+            !pic.writes.contains(&(PICS_CMD, PIC_EOI)),
+            "slave EOI on a spurious IRQ15 would clear an unrelated real line"
+        );
+        assert!(pic.writes.contains(&(PICS_CMD, PIC_OCW3_READ_ISR)));
+    }
+
+    #[test]
+    fn real_irq7_and_irq15_service_then_eoi_their_halves() {
+        use crate::timer::{PICM_CMD, PICS_CMD, PIC_EOI};
+        // Real IRQ7: master ISR bit 7 set -> service once, one master EOI.
+        let mut pic = MockPic::new(0x80, 0xFF);
+        let mut serviced = 0u32;
+        let result = deliver_nic_irq(&mut pic, 7, || {
+            serviced += 1;
+            Ok(true)
+        });
+        assert_eq!(result, Ok(true));
+        assert_eq!(serviced, 1);
+        assert_eq!(pic.eoi_writes(), std::vec![(PICM_CMD, PIC_EOI)]);
+        // Real IRQ15: slave ISR bit 7 set -> service once, slave then master.
+        let mut pic = MockPic::new(0xFF, 0x80);
+        let mut serviced = 0u32;
+        let result = deliver_nic_irq(&mut pic, 15, || {
+            serviced += 1;
+            Ok(true)
+        });
+        assert_eq!(result, Ok(true));
+        assert_eq!(serviced, 1);
+        assert_eq!(
+            pic.eoi_writes(),
+            std::vec![(PICS_CMD, PIC_EOI), (PICM_CMD, PIC_EOI)]
+        );
+    }
+
+    #[test]
+    fn non_edge_line_skips_isr_probe_and_eoi_error_still_runs() {
+        use crate::timer::{PICM_CMD, PICS_CMD, PIC_EOI};
+        // Line 11 cannot be spurious: no ISR read, just service + EOI.
+        let mut pic = MockPic::new(0x00, 0x00);
+        let mut serviced = 0u32;
+        let result = deliver_nic_irq(&mut pic, 11, || {
+            serviced += 1;
+            Ok(false)
+        });
+        assert_eq!(result, Ok(false));
+        assert_eq!(serviced, 1);
+        assert!(
+            !pic.writes
+                .iter()
+                .any(|entry| entry.1 == crate::timer::PIC_OCW3_READ_ISR),
+            "non-spurious-capable line must not probe the ISR"
+        );
+        assert_eq!(
+            pic.eoi_writes(),
+            std::vec![(PICS_CMD, PIC_EOI), (PICM_CMD, PIC_EOI)]
+        );
+        // A refused ICR read on a real line still EOIs so the PIC cannot wedge.
+        let mut pic = MockPic::new(0x80, 0xFF);
+        let result = deliver_nic_irq(&mut pic, 7, || Err(NicBringupError::ReadRefused));
+        assert_eq!(result, Err(NicBringupError::ReadRefused));
+        assert_eq!(pic.eoi_writes(), std::vec![(PICM_CMD, PIC_EOI)]);
+    }
+
+    #[test]
+    fn deliver_rejects_unroutable_lines_without_side_effects() {
+        let mut pic = MockPic::new(0x80, 0x80);
+        let mut serviced = 0u32;
+        assert_eq!(
+            deliver_nic_irq(&mut pic, 0, || {
+                serviced += 1;
+                Ok(true)
+            }),
+            Ok(false)
+        );
+        assert_eq!(
+            deliver_nic_irq(&mut pic, 16, || {
+                serviced += 1;
+                Ok(true)
+            }),
+            Ok(false)
+        );
+        assert_eq!(serviced, 0);
+        assert!(pic.writes.is_empty());
+    }
+
+    struct MockQuiesce {
+        fail_mask: bool,
+        fail_drain: bool,
+        log: std::vec::Vec<&'static str>,
+    }
+
+    impl NicQuiesce for MockQuiesce {
+        fn mask_nic(&mut self) -> Result<(), NicBringupError> {
+            self.log.push("mask");
+            if self.fail_mask {
+                Err(NicBringupError::WriteRefused)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn drain_pending(&mut self) -> Result<(), NicBringupError> {
+            self.log.push("drain");
+            if self.fail_drain {
+                Err(NicBringupError::ReadRefused)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn quiesce_masks_drains_then_restores_pic() {
+        let mut device = MockQuiesce {
+            fail_mask: false,
+            fail_drain: false,
+            log: std::vec::Vec::new(),
+        };
+        let mut restore = 0u32;
+        let result = quiesce_nic_irq(&mut device, || restore += 1);
+        assert_eq!(result, Ok(()));
+        assert_eq!(device.log, std::vec!["mask", "drain"]);
+        assert_eq!(restore, 1);
+    }
+
+    #[test]
+    fn quiesce_restores_pic_even_if_mask_or_drain_fails() {
+        // Refused/zero-base IMC write: drain is skipped but PIC is restored.
+        let mut device = MockQuiesce {
+            fail_mask: true,
+            fail_drain: false,
+            log: std::vec::Vec::new(),
+        };
+        let mut restore = 0u32;
+        let result = quiesce_nic_irq(&mut device, || restore += 1);
+        assert_eq!(result, Err(NicBringupError::WriteRefused));
+        assert_eq!(device.log, std::vec!["mask"]);
+        assert_eq!(restore, 1, "PIC baseline restored on the mask-failure path");
+        // ICR drain fails: PIC is still restored.
+        let mut device = MockQuiesce {
+            fail_mask: false,
+            fail_drain: true,
+            log: std::vec::Vec::new(),
+        };
+        let mut restore = 0u32;
+        let result = quiesce_nic_irq(&mut device, || restore += 1);
+        assert_eq!(result, Err(NicBringupError::ReadRefused));
+        assert_eq!(device.log, std::vec!["mask", "drain"]);
+        assert_eq!(
+            restore, 1,
+            "PIC baseline restored on the drain-failure path"
+        );
     }
 
     fn run_irq_burst(

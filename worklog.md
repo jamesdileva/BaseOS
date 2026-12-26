@@ -11786,3 +11786,53 @@ Format per entry (per `implementation-guide.md` §31):
   `Err`, and the `unmask_irq_line` retry rollback/documentation) plus raw PCI
   `0x3C` line evidence.
 
+
+## S16 #135 prereq (#137): spurious IRQ7/15 gates + quiesce IMC/ICR mask (2026-12-25)
+
+- **What:** added the 8259 spurious gate in the NIC vector path as pure,
+  host-testable pieces: `timer::PIC_OCW3_READ_ISR = 0x0B` (RR=1, RIS=1 selects
+  the ISR), `classify_pic_irq` (IRQ7/IRQ15 with ISR bit 7 clear ->
+  `SpuriousMaster`/`SpuriousSlave`), and `pic_class_eoi_writes` (spurious IRQ7
+  = no EOI; spurious IRQ15 = master EOI only; real lines keep the existing
+  master/slave EOI plan). `net::deliver_nic_irq` now owns the full ordered
+  sequence through a `NicPicPort` seam: probe only IRQ7/IRQ15 ISR before any
+  `ICR` read, skip `service` entirely when spurious, run `service` then EOI
+  when real (EOI still runs if `service` errors), and fail closed on line 0 or
+  >=16. `NicIrqState` now also stores the routed line and gained `uninstall()`;
+  `nic_irq_prepare` rolls back state + restores the IRQ0 PIC baseline if
+  `unmask_irq_line` fails. Moved EOI from the asm stubs into `deliver_nic_irq`
+  (stubs keep the Win64 save/call/`iretq` frame). Added `NicQuiesce` +
+  `quiesce_nic_irq` (IMC write via `mask_nic_interrupts`, then one ICR read,
+  then PIC restore **unconditionally** even when mask/drain error); live
+  `nic_irq_quiesce` uses the installed raw base through `InstalledBar`.
+  Tests: mock-PIC spurious IRQ7/IRQ15 (no service, IRQ7 no EOI, IRQ15 master
+  EOI only and no slave EOI), real IRQ7/IRQ15 EOI order, non-edge line no ISR
+  probe, service-error still EOIs, unroutable line no side effects, quiesce
+  order and PIC restore on both error paths, install line validation/uninstall,
+  revised stub frame test.
+- **Why:** #137 / REVIEW #1396 F2/F3: lines 7 and 15 are legal NIC targets, so
+  the old unconditional slave EOI and unconditional ICR claim were wrong on a
+  spurious delivery; quiesce restored the PIC but never masked the device
+  (`IMC`) or dropped a pending cause (`ICR`), and a failed unmask could leave
+  state installed for retry. EOI moved to Rust so the conditional plan is
+  exercised by a mock PIC instead of only pinned as stub text.
+- **Alternatives:** (a) hard-code 0x27/0x2F generic IDT handlers (rejected:
+  lines 7/15 are valid NIC routes; gate belongs in the NIC vector path);
+  (b) keep EOI in asm and branch on a Rust action code (rejected: mock test
+  could not observe the actual port writes); (c) read ICR before the ISR check
+  (rejected: a phantom interrupt could claim a stale cause and fake a
+  completion).
+- **Expected:** spurious IRQ15 performs one master EOI and zero slave EOIs and
+  never calls the service closure; spurious IRQ7 performs zero EOIs; real
+  interrupts still EOI slave-then-master and still EOI after a service error;
+  quiesce always restores the IRQ0-only PIC mask.
+- **Measured:** `cargo test -p baseos-kernel --lib` 651 passed / 1 ignored
+  (was 642; +9 tests); `cargo clippy -p baseos-kernel --lib --all-targets --
+  -D warnings` clean; `cargo clippy -p baseos-boot-uefi --target
+  x86_64-unknown-uefi -- -D warnings` clean; `cargo fmt --all -- --check`
+  clean. No QEMU run: boot wiring of `nic_irq_prepare`/quiesce/burst is the
+  next #135 slice.
+- **Final:** committed; #137 closed. Next #135 slice: raw PCI 0x3C line/pin
+  witness, live `nic_irq_prepare` -> `run_loopback_irq_burst` with
+  `NicIrqLiveWait` under the structural cli+quiesce guard on every exit
+  (including `Err`) -> `NIC-IRQ ok=1` QEMU gate.

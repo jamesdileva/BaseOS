@@ -211,6 +211,71 @@ pub const fn pic_eoi_writes(line: u8) -> Option<([(u16, u8); 2], usize)> {
     }
 }
 
+/// PIC OCW3 byte selecting the In-Service Register (`RR=1, RIS=1`) for the
+/// next command-port read (S16 #135/#137 spurious gate).
+pub const PIC_OCW3_READ_ISR: u8 = 0x0B;
+
+/// PIC ISR bit 7: the only bit clear on a spurious IRQ7/IRQ15.
+pub const PIC_ISR_SPURIOUS_BIT: u8 = 0x80;
+
+/// Spurious-IRQ classification for one routed NIC line from the 8259 ISR
+/// (S16 #135/#137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PicIrqClass {
+    /// In-service bit set (or a line that cannot be spurious): real interrupt.
+    Real,
+    /// Spurious IRQ7: master ISR bit 7 clear. Must not claim `ICR` and must
+    /// not EOI.
+    SpuriousMaster,
+    /// Spurious IRQ15: slave ISR bit 7 clear. Must not claim `ICR` and must
+    /// not EOI the slave; only the master cascade EOI is sent.
+    SpuriousSlave,
+}
+
+/// Classify a routed line from the relevant PIC ISR byte (S16 #135/#137).
+///
+/// Only IRQ7 and IRQ15 can be raised spuriously by the 8259. Their ISR bit 7
+/// being clear is the spurious signature; any other line (or a set bit) is a
+/// real interrupt. `master_isr` is inspected only for line 7 and `slave_isr`
+/// only for line 15, so callers read just the relevant half.
+#[must_use]
+pub const fn classify_pic_irq(line: u8, master_isr: u8, slave_isr: u8) -> PicIrqClass {
+    if line == 7 && master_isr & PIC_ISR_SPURIOUS_BIT == 0 {
+        PicIrqClass::SpuriousMaster
+    } else if line == 15 && slave_isr & PIC_ISR_SPURIOUS_BIT == 0 {
+        PicIrqClass::SpuriousSlave
+    } else {
+        PicIrqClass::Real
+    }
+}
+
+/// EOI plan for a classified NIC interrupt (S16 #135/#137).
+///
+/// Real interrupts use [`pic_eoi_writes`] (master once; slave then master).
+/// A spurious IRQ7 sends no EOI; a spurious IRQ15 sends only the master EOI
+/// because the master latched the cascade while the slave's ISR bit 7 is
+/// clear (a slave EOI would clear an unrelated in-service slave line).
+#[must_use]
+pub const fn pic_class_eoi_writes(line: u8, class: PicIrqClass) -> Option<([(u16, u8); 2], usize)> {
+    match class {
+        PicIrqClass::Real => pic_eoi_writes(line),
+        PicIrqClass::SpuriousMaster => {
+            if line == 7 {
+                Some(([(0, 0), (0, 0)], 0))
+            } else {
+                None
+            }
+        }
+        PicIrqClass::SpuriousSlave => {
+            if line == 15 {
+                Some(([(PICM_CMD, PIC_EOI), (0, 0)], 1))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// PIT program `outb` sequence (S07 slice12, pure `core`-only plan).
 ///
 /// Returns the `(port, value)` triples the guest wiring slice emits in
@@ -1206,6 +1271,50 @@ mod tests {
         );
         assert_eq!(pic_eoi_writes(16), None, "no PIC line past 15");
         assert_eq!(pic_eoi_writes(255), None);
+    }
+
+    #[test]
+    fn pic_spurious_gate_classifies_irq7_and_irq15() {
+        // S16 #135/#137: spurious IRQ7/IRQ15 is the ISR bit-7-clear signature.
+        assert_eq!(PIC_OCW3_READ_ISR, 0x0B, "RR=1 RIS=1 selects ISR");
+        assert_eq!(classify_pic_irq(7, 0x00, 0xFF), PicIrqClass::SpuriousMaster);
+        assert_eq!(classify_pic_irq(7, 0x80, 0x00), PicIrqClass::Real);
+        assert_eq!(classify_pic_irq(15, 0xFF, 0x00), PicIrqClass::SpuriousSlave);
+        assert_eq!(classify_pic_irq(15, 0x00, 0x80), PicIrqClass::Real);
+        // Non-7/15 lines never use the spurious classification.
+        assert_eq!(classify_pic_irq(1, 0x00, 0x00), PicIrqClass::Real);
+        assert_eq!(classify_pic_irq(11, 0x00, 0x00), PicIrqClass::Real);
+    }
+
+    #[test]
+    fn pic_spurious_eoi_plan_skips_irq7_and_only_master_eois_irq15() {
+        // S16 #135/#137: spurious IRQ7 sends no EOI at all.
+        let (writes, count) = pic_class_eoi_writes(7, PicIrqClass::SpuriousMaster).expect("line 7");
+        assert_eq!(count, 0, "spurious IRQ7 must not EOI");
+        assert_eq!((writes[0], writes[1]), ((0, 0), (0, 0)));
+        // Spurious IRQ15 must NOT EOI the slave (its ISR bit 7 is clear), but
+        // must clear the master cascade latch.
+        let (writes, count) =
+            pic_class_eoi_writes(15, PicIrqClass::SpuriousSlave).expect("line 15");
+        assert_eq!(count, 1);
+        assert_eq!(writes[0], (PICM_CMD, PIC_EOI), "master EOI only");
+        assert_eq!(
+            pic_class_eoi_writes(15, PicIrqClass::Real)
+                .expect("real line 15")
+                .1,
+            2,
+            "real IRQ15 still EOIs slave then master"
+        );
+        assert_eq!(
+            pic_class_eoi_writes(7, PicIrqClass::Real)
+                .expect("real line 7")
+                .1,
+            1
+        );
+        // Classification plan is only valid for the matching spurious line.
+        assert_eq!(pic_class_eoi_writes(11, PicIrqClass::SpuriousMaster), None);
+        assert_eq!(pic_class_eoi_writes(7, PicIrqClass::SpuriousSlave), None);
+        assert_eq!(pic_class_eoi_writes(16, PicIrqClass::Real), None);
     }
 
     #[test]
