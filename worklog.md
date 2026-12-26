@@ -11746,3 +11746,43 @@ Format per entry (per `implementation-guide.md` §31):
   `run_loopback_irq_burst` with `NicIrqLiveWait`, emits `NIC-IRQ ok=...`, and
   `tools/qemu/boot-uefi.ps1` hard-requires it.
 
+## S16 #135/#136 prereq: ISR-shared NIC state uses atomics (REVIEW #1393/#1396 F1, 2026-12-25)
+
+- **What:** rewrote `RxIrqCounter` fields (`pending`/`completions`/`spurious`)
+  as `AtomicU32` with saturating `fetch_update` and atomic `swap` drain, and
+  `NicIrqState` fields (`base`/`installed`) as `AtomicU64`/`AtomicBool`.
+  `install`, `service`, `take_pending`, and all getters now take `&self`, so the
+  ISR and task sides share one `&NicIrqState` instead of creating `&mut` across
+  interrupt delivery. Replaced `static mut NIC_IRQ_STATE` with a plain `static`
+  and removed the raw-pointer dereferences in `nic_irq_rust`, `nic_irq_prepare`,
+  and `NicIrqLiveWait`; `service_nic_irq`/`service_nic_irq_at`/
+  `NicIrqSourceWait` now take `&RxIrqCounter`. Added host test
+  `nic_irq_state_shared_refs_use_uncached_atomic_access` pinning both directions
+  (task sees ISR pending write, ISR sees task drain). Existing raw-ICR test now
+  drives the state through two shared references.
+- **Why:** REVIEW #1393/#1396 F1: `NIC_IRQ_STATE` fields were non-volatile and
+  accessed through `&mut` in the ISR while the task poll held `&`/raw reads with
+  `IF=1`; the hot loop could cache `pending` across `sti`/`cli` and spin. The
+  plain-field layout also relied on raw pointers to avoid alias UB.
+- **Alternatives:** (a) keep plain fields and add `read_volatile`/`write_volatile`
+  accessors over `UnsafeCell` (rejected: still needs unsafe alias reasoning on
+  every accessor and `static mut`); (b) add explicit `cli` around task reads only
+  (rejected: still leaves the ISR `&mut`/task `&` alias); (c) use volatile
+  `UnsafeCell` fields (rejected: atomics give the same un-cacheable access with
+  safe shared-reference APIs and explicit ordering).
+- **Expected:** `NicIrqState` is `Sync` behind a plain `static`; ISR/task share
+  `&` with no `&mut`; `pending` drain is one atomic swap; counter increments
+  saturate; guest `nic_irq_rust` compiles through the static without raw-pointer
+  dereference.
+- **Measured:** `cargo test --lib` 642 passed / 1 ignored in `baseos-kernel`
+  (was 641; +1 shared-ref test), all other default members pass; `cargo clippy
+  -p baseos-kernel --all-targets -- -D warnings` clean; `cargo fmt --all --
+  --check` clean; `cargo build -p baseos-boot-uefi --target
+  x86_64-unknown-uefi` clean. No QEMU run: no boot path calls the live witness
+  yet.
+- **Final:** committed; #136 closed. Remaining #135 live witness is gated on
+  #137 (fail-closed spurious IRQ7/15 gates, e1000 `IMC` mask inside
+  `nic_irq_quiesce`, structural cli+quiesce guard on every exit including
+  `Err`, and the `unmask_irq_line` retry rollback/documentation) plus raw PCI
+  `0x3C` line evidence.
+

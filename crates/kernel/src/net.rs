@@ -69,6 +69,7 @@
 //! `RAH0` sit outside the mapped BAR window (REVIEW #1333 F2).
 
 use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::cpu::IrqGuard;
 use crate::nvme::{
@@ -1557,7 +1558,7 @@ pub fn claim_nic_interrupt<M: Mmio>(mmio: &M) -> Result<u32, NicBringupError> {
         .ok_or(NicBringupError::ReadRefused)
 }
 
-/// ISR-only RX completion counter (S16 residual #128/#134).
+/// ISR-shared RX completion counter (S16 residual #128/#134, #135/#136).
 ///
 /// The NIC interrupt handler claims the cause ([`claim_nic_interrupt`]) and
 /// records one completion per interrupt carrying an RX cause bit
@@ -1567,55 +1568,65 @@ pub fn claim_nic_interrupt<M: Mmio>(mmio: &M) -> Result<u32, NicBringupError> {
 /// (the timer `tick_gated`/`take_gated` convention): the ISR side proves
 /// interrupts are masked while it writes, and the task side proves the drain
 /// is atomic against a concurrent arrival. Saturating; never panics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// All fields are atomics so the ISR and task sides may share `&RxIrqCounter`
+/// without a `&mut` alias: the volatile/atomic access is what stops the task's
+/// hot poll loop from caching a stale `pending` across `sti` (REVIEW #1393
+/// F1). Single-core ownership means ordering is for compiler visibility, not
+/// multi-core mutual exclusion; the `IrqGuard` token still owns the protocol.
+#[derive(Debug)]
 pub struct RxIrqCounter {
-    pending: u32,
-    completions: u32,
-    spurious: u32,
+    pending: AtomicU32,
+    completions: AtomicU32,
+    spurious: AtomicU32,
 }
 
 impl RxIrqCounter {
     /// Empty counter: no completions recorded and nothing pending.
     pub const fn new() -> Self {
         Self {
-            pending: 0,
-            completions: 0,
-            spurious: 0,
+            pending: AtomicU32::new(0),
+            completions: AtomicU32::new(0),
+            spurious: AtomicU32::new(0),
         }
+    }
+
+    fn saturating_add(counter: &AtomicU32) {
+        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            Some(value.saturating_add(1))
+        });
     }
 
     /// ISR side: record a claimed `ICR` value. An RX cause bit adds one pending
     /// completion; a cause with no RX bit is counted spurious and leaves
     /// `pending` untouched so the service loop never grows a phantom wakeup.
-    pub fn record_isr(&mut self, _gate: &IrqGuard, icr: u32) {
+    pub fn record_isr(&self, _gate: &IrqGuard, icr: u32) {
         if icr & E1000_ICR_RX_MASK == 0 {
-            self.spurious = self.spurious.saturating_add(1);
+            Self::saturating_add(&self.spurious);
             return;
         }
-        self.pending = self.pending.saturating_add(1);
-        self.completions = self.completions.saturating_add(1);
+        Self::saturating_add(&self.pending);
+        Self::saturating_add(&self.completions);
     }
 
     /// Task side: atomically drain and return the pending completion count.
-    pub fn take_pending(&mut self, _gate: &IrqGuard) -> u32 {
-        let pending = self.pending;
-        self.pending = 0;
-        pending
+    pub fn take_pending(&self, _gate: &IrqGuard) -> u32 {
+        self.pending.swap(0, Ordering::AcqRel)
     }
 
     /// Total completions the ISR recorded (monotonic, saturating).
-    pub const fn completions(&self) -> u32 {
-        self.completions
+    pub fn completions(&self) -> u32 {
+        self.completions.load(Ordering::Acquire)
     }
 
     /// Pending completions not yet drained by the task.
-    pub const fn pending(&self) -> u32 {
-        self.pending
+    pub fn pending(&self) -> u32 {
+        self.pending.load(Ordering::Acquire)
     }
 
     /// Interrupts claimed whose cause had no RX bit.
-    pub const fn spurious(&self) -> u32 {
-        self.spurious
+    pub fn spurious(&self) -> u32 {
+        self.spurious.load(Ordering::Acquire)
     }
 }
 
@@ -1630,7 +1641,7 @@ impl Default for RxIrqCounter {
 /// interrupt-masked gate. Returns whether an RX completion was recorded.
 pub fn service_nic_irq<M: Mmio>(
     mmio: &M,
-    counter: &mut RxIrqCounter,
+    counter: &RxIrqCounter,
     gate: &IrqGuard,
 ) -> Result<bool, NicBringupError> {
     let icr = claim_nic_interrupt(mmio)?;
@@ -1654,7 +1665,7 @@ pub fn service_nic_irq<M: Mmio>(
 /// the interrupt-masked [`IrqGuard`] (the vector gate cleared IF on entry).
 pub unsafe fn service_nic_irq_at(
     base: u64,
-    counter: &mut RxIrqCounter,
+    counter: &RxIrqCounter,
     gate: &IrqGuard,
 ) -> Result<bool, NicBringupError> {
     if base == 0 {
@@ -1714,7 +1725,7 @@ pub const fn nic_irq_target(line: u8) -> Option<(usize, bool)> {
 }
 
 /// Shared live NIC-IRQ state (S16 #135): the BAR0 identity base the ISR reads
-/// through plus the ISR-only completion counter the task loop drains.
+/// through plus the ISR-shared completion counter the task loop drains.
 ///
 /// The live path installs one of these once (under `cli`, after the BAR0
 /// identity window is proven) and then the vector stub services it per
@@ -1723,14 +1734,19 @@ pub const fn nic_irq_target(line: u8) -> Option<(usize, bool)> {
 /// the whole path against a real in-memory register page, so the raw read and
 /// the drain are falsifiable without hardware.
 ///
+/// Every mutable field is atomic (REVIEW #1393 F1), so both the ISR and task
+/// sides take `&self`: no `&mut` alias is created across interrupt delivery
+/// and the task's hot drain loop cannot cache a stale `pending`. Single-core
+/// ownership plus the `IrqGuard` token remain the synchronization protocol.
+///
 /// Deliberately **not** `Copy`/`Clone` (REVIEW #1388 finding 2): this is the
 /// single shared ISR + task state. A value copy would let the ISR increment a
 /// copy's counter while the task drains the original, so it could never
 /// observe the completion. Keep it behind one static/owner reference.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct NicIrqState {
-    base: u64,
-    installed: bool,
+    base: AtomicU64,
+    installed: AtomicBool,
     counter: RxIrqCounter,
 }
 
@@ -1738,8 +1754,8 @@ impl NicIrqState {
     /// Empty state: no base installed, nothing counted.
     pub const fn new() -> Self {
         Self {
-            base: 0,
-            installed: false,
+            base: AtomicU64::new(0),
+            installed: AtomicBool::new(false),
             counter: RxIrqCounter::new(),
         }
     }
@@ -1751,53 +1767,53 @@ impl NicIrqState {
     /// # Safety
     /// `base` must be the identity-mapped BAR0 base of the live e1000 (proven
     /// by the bring-up window); `service` dereferences it per interrupt.
-    pub unsafe fn install(&mut self, base: u64) -> bool {
+    pub unsafe fn install(&self, base: u64) -> bool {
         if base == 0 {
             return false;
         }
-        self.base = base;
-        self.installed = true;
+        self.base.store(base, Ordering::Release);
+        self.installed.store(true, Ordering::Release);
         true
     }
 
     /// Installed BAR0 base (`0` when not installed).
-    pub const fn base(&self) -> u64 {
-        self.base
+    pub fn base(&self) -> u64 {
+        self.base.load(Ordering::Acquire)
     }
 
     /// Whether a base has been installed.
-    pub const fn is_installed(&self) -> bool {
-        self.installed
+    pub fn is_installed(&self) -> bool {
+        self.installed.load(Ordering::Acquire)
     }
 
     /// ISR side: claim `ICR` through the installed base and record one
     /// completion per RX cause. Fails closed if no base is installed.
-    pub fn service(&mut self, gate: &IrqGuard) -> Result<bool, NicBringupError> {
-        if !self.installed {
+    pub fn service(&self, gate: &IrqGuard) -> Result<bool, NicBringupError> {
+        if !self.is_installed() {
             return Err(NicBringupError::ReadRefused);
         }
         // SAFETY: `install` proved a non-zero identity-mapped BAR0 base; the
         // caller holds the interrupt-masked gate.
-        unsafe { service_nic_irq_at(self.base, &mut self.counter, gate) }
+        unsafe { service_nic_irq_at(self.base(), &self.counter, gate) }
     }
 
     /// Task side: atomically drain and return the pending completion count.
-    pub fn take_pending(&mut self, gate: &IrqGuard) -> u32 {
+    pub fn take_pending(&self, gate: &IrqGuard) -> u32 {
         self.counter.take_pending(gate)
     }
 
     /// Total completions the ISR recorded (monotonic, saturating).
-    pub const fn completions(&self) -> u32 {
+    pub fn completions(&self) -> u32 {
         self.counter.completions()
     }
 
     /// Pending completions not yet drained by the task.
-    pub const fn pending(&self) -> u32 {
+    pub fn pending(&self) -> u32 {
         self.counter.pending()
     }
 
     /// Interrupts claimed whose cause had no RX bit.
-    pub const fn spurious(&self) -> u32 {
+    pub fn spurious(&self) -> u32 {
         self.counter.spurious()
     }
 }
@@ -1902,10 +1918,12 @@ core::arch::global_asm!(nic_isr_stub_asm!());
 ///
 /// Installed once by [`nic_irq_prepare`] before the NIC vector is unmasked;
 /// the ISR body [`nic_irq_rust`] records into it and the task loop drains it
-/// via [`NicIrqLiveWait`]. Single-core post-EBS boot owns it; host tests
+/// via [`NicIrqLiveWait`]. Single-core post-EBS boot owns it; all shared
+/// fields are atomic (REVIEW #1393 F1), so both sides use a shared `&` instead
+/// of `static mut` / `&mut` aliasing across interrupt delivery. Host tests
 /// exercise the same [`NicIrqState`] on the stack instead of the static.
 #[cfg(not(test))]
-static mut NIC_IRQ_STATE: NicIrqState = NicIrqState::new();
+static NIC_IRQ_STATE: NicIrqState = NicIrqState::new();
 
 /// Guest Rust body of the live NIC ISR (S16 #135).
 ///
@@ -1922,7 +1940,7 @@ pub extern "C" fn nic_irq_rust() {
     // unmasked. An uninstalled/zero base fails closed inside `service`.
     unsafe {
         let gate = IrqGuard::enter();
-        let _ = (*core::ptr::addr_of_mut!(NIC_IRQ_STATE)).service(&gate);
+        let _ = NIC_IRQ_STATE.service(&gate);
     }
 }
 
@@ -1949,11 +1967,10 @@ pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError>
     if !crate::cpu::nic_vector_allowed(vector) {
         return Err(NicIrqError::Unwired);
     }
-    let state = core::ptr::addr_of_mut!(NIC_IRQ_STATE);
-    // SAFETY: single-core post-EBS boot owns the static; raw pointer access
-    // avoids creating a reference that would alias across interrupt delivery.
+    // SAFETY: single-core post-EBS boot owns the static; every shared field is
+    // atomic so the ISR and task sides only ever hold shared references.
     unsafe {
-        if (*state).is_installed() {
+        if NIC_IRQ_STATE.is_installed() {
             return Err(NicIrqError::AlreadyInstalled);
         }
         crate::cpu::load_gdt();
@@ -1962,7 +1979,7 @@ pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError>
             return Err(NicIrqError::Unwired);
         }
         crate::timer::remap_pic();
-        if !(*state).install(base) {
+        if !NIC_IRQ_STATE.install(base) {
             return Err(NicIrqError::ZeroBase);
         }
         if !crate::timer::unmask_irq_line(line) {
@@ -2805,13 +2822,13 @@ pub trait NicIrqWait {
 /// where the source hands a raw `ICR` and the wait step records it under the
 /// gate before draining the counter.
 pub struct NicIrqSourceWait<'a, I: NicIrqSource> {
-    counter: &'a mut RxIrqCounter,
+    counter: &'a RxIrqCounter,
     irq: &'a mut I,
 }
 
 impl<'a, I: NicIrqSource> NicIrqSourceWait<'a, I> {
     /// Pair the completion counter with the IRQ delivery source.
-    pub fn new(counter: &'a mut RxIrqCounter, irq: &'a mut I) -> Self {
+    pub fn new(counter: &'a RxIrqCounter, irq: &'a mut I) -> Self {
         Self { counter, irq }
     }
 }
@@ -2856,21 +2873,18 @@ impl NicIrqWait for NicIrqLiveWait {
         unsafe {
             crate::cpu::cli();
             let gate = IrqGuard::enter();
-            let pending = (*core::ptr::addr_of_mut!(NIC_IRQ_STATE)).take_pending(&gate);
+            let pending = NIC_IRQ_STATE.take_pending(&gate);
             crate::cpu::sti();
             pending > 0
         }
     }
 
     fn completions(&self) -> u32 {
-        // SAFETY: single-core post-EBS boot owns the ISR-written scalar; raw
-        // read never creates a reference while interrupts may record.
-        unsafe { (*core::ptr::addr_of!(NIC_IRQ_STATE)).completions() }
+        NIC_IRQ_STATE.completions()
     }
 
     fn spurious(&self) -> u32 {
-        // SAFETY: as above for the spurious cause count.
-        unsafe { (*core::ptr::addr_of!(NIC_IRQ_STATE)).spurious() }
+        NIC_IRQ_STATE.spurious()
     }
 }
 
@@ -5869,7 +5883,7 @@ mod tests {
     #[test]
     fn rx_irq_counter_records_only_rx_causes_and_drains() {
         let gate = unsafe { IrqGuard::enter() };
-        let mut counter = RxIrqCounter::new();
+        let counter = RxIrqCounter::new();
         counter.record_isr(&gate, E1000_ICR_RXT0);
         assert_eq!(counter.pending(), 1);
         assert_eq!(counter.completions(), 1);
@@ -5893,8 +5907,8 @@ mod tests {
     fn enable_rx_interrupts_claims_and_services_the_irq_body() {
         let gate = unsafe { IrqGuard::enter() };
         let mut mmio = RegFile::new().with(E1000_REG_ICR, E1000_ICR_RXT0);
-        let mut counter = RxIrqCounter::new();
-        assert_eq!(service_nic_irq(&mmio, &mut counter, &gate), Ok(true));
+        let counter = RxIrqCounter::new();
+        assert_eq!(service_nic_irq(&mmio, &counter, &gate), Ok(true));
         assert_eq!(counter.completions(), 1);
         assert_eq!(counter.pending(), 1);
         assert_eq!(
@@ -5905,7 +5919,7 @@ mod tests {
         enable_rx_interrupts(&mut mmio).unwrap();
         assert_eq!(mmio.wrote(E1000_REG_IMS), Some(E1000_IMS_RX));
         let spurious = RegFile::new().with(E1000_REG_ICR, 0);
-        assert_eq!(service_nic_irq(&spurious, &mut counter, &gate), Ok(false));
+        assert_eq!(service_nic_irq(&spurious, &counter, &gate), Ok(false));
         assert_eq!(counter.spurious(), 1);
         assert_eq!(counter.pending(), 1);
         assert_eq!(
@@ -5922,7 +5936,7 @@ mod tests {
         let mut regs = [0u32; 0x40];
         let base = regs.as_ptr() as u64;
         let icr_index = (E1000_REG_ICR / 4) as usize;
-        let mut state = NicIrqState::new();
+        let state = NicIrqState::new();
         assert!(!state.is_installed());
         assert_eq!(
             state.service(&gate),
@@ -5932,33 +5946,59 @@ mod tests {
         // SAFETY: `base` addresses the local 4-aligned register page above.
         assert!(unsafe { state.install(base) });
         assert!(state.is_installed());
+        // Interrupt side and task side hold shared references to the same
+        // state; atomics make that interior mutability sound and un-cacheable
+        // (REVIEW #1393 F1: no `&mut` alias and no cached `pending`).
+        let isr = &state;
+        let task = &state;
         // SAFETY: in-bounds slot of the local register page; volatile so the
         // compiler cannot elide the store the raw `ICR` read observes.
         unsafe { core::ptr::write_volatile(&mut regs[icr_index], E1000_ICR_RXT0) };
-        assert_eq!(state.service(&gate), Ok(true));
-        assert_eq!(state.pending(), 1);
-        assert_eq!(state.completions(), 1);
+        assert_eq!(isr.service(&gate), Ok(true));
+        assert_eq!(task.pending(), 1);
+        assert_eq!(task.completions(), 1);
         // SAFETY: as above; a non-RX cause is still a real `ICR` value.
         unsafe { core::ptr::write_volatile(&mut regs[icr_index], 1 << 2) };
-        assert_eq!(state.service(&gate), Ok(false), "non-RX cause is spurious");
-        assert_eq!(state.spurious(), 1);
-        assert_eq!(state.pending(), 1, "spurious cause adds no wakeup");
-        assert_eq!(state.take_pending(&gate), 1);
-        assert_eq!(state.take_pending(&gate), 0);
-        assert_eq!(state.completions(), 1, "drain does not erase history");
+        assert_eq!(isr.service(&gate), Ok(false), "non-RX cause is spurious");
+        assert_eq!(task.spurious(), 1);
+        assert_eq!(task.pending(), 1, "spurious cause adds no wakeup");
+        assert_eq!(task.take_pending(&gate), 1);
+        assert_eq!(task.take_pending(&gate), 0);
+        assert_eq!(task.completions(), 1, "drain does not erase history");
+    }
+
+    #[test]
+    fn nic_irq_state_shared_refs_use_uncached_atomic_access() {
+        let gate = unsafe { IrqGuard::enter() };
+        let mut regs = [0u32; 0x40];
+        let base = regs.as_ptr() as u64;
+        let icr_index = (E1000_REG_ICR / 4) as usize;
+        let state = NicIrqState::new();
+        // SAFETY: `base` addresses the local 4-aligned register page above.
+        assert!(unsafe { state.install(base) });
+        let isr = &state;
+        let task = &state;
+        // SAFETY: in-bounds slot of the local register page; volatile so the
+        // store is visible to the raw `ICR` read.
+        unsafe { core::ptr::write_volatile(&mut regs[icr_index], E1000_ICR_RXT0) };
+        assert_eq!(isr.service(&gate), Ok(true));
+        assert_eq!(task.pending(), 1, "task sees the ISR's pending write");
+        assert_eq!(task.take_pending(&gate), 1);
+        assert_eq!(isr.pending(), 0, "ISR sees the task's drain write");
+        assert_eq!(task.completions(), 1, "completion history is shared");
     }
 
     #[test]
     fn service_nic_irq_at_and_install_reject_zero_base() {
         let gate = unsafe { IrqGuard::enter() };
-        let mut counter = RxIrqCounter::new();
+        let counter = RxIrqCounter::new();
         assert_eq!(
             // SAFETY: base 0 is rejected before any dereference.
-            unsafe { service_nic_irq_at(0, &mut counter, &gate) },
+            unsafe { service_nic_irq_at(0, &counter, &gate) },
             Err(NicBringupError::ReadRefused)
         );
         assert_eq!(counter.completions(), 0);
-        let mut state = NicIrqState::new();
+        let state = NicIrqState::new();
         // SAFETY: base 0 is rejected without installing anything.
         assert!(!unsafe { state.install(0) });
         assert!(!state.is_installed());
@@ -6013,7 +6053,7 @@ mod tests {
         rig: &mut BurstRig,
         device: &mut BurstDevice,
         irq: &mut QueuedIrq,
-        counter: &mut RxIrqCounter,
+        counter: &RxIrqCounter,
         frames: u32,
         limit: u32,
     ) -> Result<NicIrqBurstOutcome, NicBringupError> {
@@ -6048,10 +6088,10 @@ mod tests {
     fn irq_burst_services_frames_from_isr_completions() {
         let mut rig = burst_rig();
         let mut device = burst_device(&mut rig, None, false);
-        let mut counter = RxIrqCounter::new();
+        let counter = RxIrqCounter::new();
         let mut irq = QueuedIrq::new(&[E1000_ICR_RXT0, E1000_ICR_RXT0]);
         let outcome =
-            run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 2, 64).expect("irq burst");
+            run_irq_burst(&mut rig, &mut device, &mut irq, &counter, 2, 64).expect("irq burst");
         assert_eq!(outcome.attempted, 2);
         assert_eq!(outcome.tx_ok, 2);
         assert_eq!(outcome.rx_ok, 2);
@@ -6073,9 +6113,9 @@ mod tests {
     fn irq_burst_fails_closed_without_interrupt_delivery() {
         let mut rig = burst_rig();
         let mut device = burst_device(&mut rig, None, false);
-        let mut counter = RxIrqCounter::new();
+        let counter = RxIrqCounter::new();
         let mut irq = QueuedIrq::new(&[]);
-        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 1, 8)
+        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &counter, 1, 8)
             .expect("irq burst returns a counted loss, not a hang");
         assert_eq!(outcome.attempted, 1);
         assert_eq!(outcome.tx_ok, 0);
@@ -6092,10 +6132,10 @@ mod tests {
     fn irq_burst_ignores_non_rx_interrupt_causes() {
         let mut rig = burst_rig();
         let mut device = burst_device(&mut rig, None, false);
-        let mut counter = RxIrqCounter::new();
+        let counter = RxIrqCounter::new();
         let lsc = 1 << 2;
         let mut irq = QueuedIrq::new(&[lsc, lsc, lsc, lsc]);
-        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &mut counter, 1, 4)
+        let outcome = run_irq_burst(&mut rig, &mut device, &mut irq, &counter, 1, 4)
             .expect("spurious causes must not wake the service");
         assert_eq!(outcome.rx_ok, 0);
         assert_eq!(outcome.lost, 1);
