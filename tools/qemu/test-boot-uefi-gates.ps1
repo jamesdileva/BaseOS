@@ -140,6 +140,7 @@ $nsvc = Get-Pat "nicSvcPat"
 $nloss = Get-Pat "nicLossPat"
 $ndrop = Get-Pat "nicDropPat"
 $ncost = Get-Pat "nicCostPat"
+$nirq = Get-Pat "nicIrqPat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -415,6 +416,15 @@ if (($ndrop -notlike '*NIC-DROP ok=1 *') -or (-not $ndrop.Contains('en=1[ \t]dis
 # are enforced in firmware by measure_service_cost and pinned by host unit tests.
 if (($ncost -notlike '*NIC-COST ok=1 model=service *') -or (-not $ncost.Contains('one=[1-9]\d*[ \t]polls1=[1-9]\d*[ \t]shared=[1-9]\d*[ \t]pollsN=[1-9]\d*[ \t]burst=[1-9]\d*[ \t]per=[1-9]\d*[ \t]ratio=\d+[ \t]cold=[1-9]\d*[ \t]steady=[1-9]\d*[ \t]sframes=[1-9]\d*[ \t]coldratio=\d+[ \t]colddom=[01][ \t]free=1(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-COST pattern missing ok=1/model=service/nonzero arms/cold+steady/colddom/ratio/free=1 tightening: $ncost)"
+  exit 1
+}
+# S16 #135 (REVIEW #1401 F1/F2): the live NIC-IRQ gate must bind ok=1 to the
+# real e1000 route (raw 0x3C dword with pin=1/line=11, PIC vector 43), all
+# eight frames driven by ISR-recorded completions (comp=8, the per-burst delta),
+# no lost/spurious causes, a nonzero poll count, and all DMA frames returned.
+# Literal space after `ok=1` stops `ok=10`; `(\s|$)` ends the line.
+if (($nirq -notlike '*NIC-IRQ ok=1 *') -or (-not $nirq.Contains('raw=0x10b[ \t]line=11[ \t]pin=1[ \t]vec=43')) -or (-not $nirq.Contains('tx=8[ \t]rx=8[ \t]lost=0[ \t]comp=8[ \t]sp=0[ \t]polls=[1-9]\d*[ \t]free=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-IRQ pattern missing ok=1/raw=0x10b/line=11/pin=1/vec=43/tx=8/rx=8/lost=0/comp=8/sp=0/polls>0/free=1 tightening: $nirq)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -781,6 +791,22 @@ $cases = @(
   @("NC-notfree", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=0`n", $false, "unreleased frames fail"),
   @("NC-ten", $ncost, "NIC-COST ok=10 model=service one=1000 polls1=2 shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "ok=10 fails"),
   @("NC-split", $ncost, "NIC-COST ok=1 model=service one=1000 polls1=2`n shared=8000 pollsN=16 burst=8 per=1000 ratio=1000 cold=1000 steady=7000 sframes=7 coldratio=1000 colddom=0 free=1`n", $false, "newline-split fails"),
+  @("NIRQ-good", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $true, "live IRQ-driven burst witness passes"),
+  @("NIRQ-ok0", $nirq, "NIC-IRQ ok=0 reason=irq-not-delivered`n", $false, "ok=0 fails fail-closed"),
+  @("NIRQ-pin0", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=0 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "unrouted pin=0 fails"),
+  @("NIRQ-line0", $nirq, "NIC-IRQ ok=1 raw=0x10b line=0 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "line 0 fails"),
+  @("NIRQ-raw", $nirq, "NIC-IRQ ok=1 raw=0x10a line=10 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "wrong raw/line route fails"),
+  @("NIRQ-vec", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=42 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "wrong PIC vector fails"),
+  @("NIRQ-tx7", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=7 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "missing TX completion fails"),
+  @("NIRQ-rx7", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=7 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "missing RX completion fails"),
+  @("NIRQ-lost1", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=1 comp=8 sp=0 polls=19716 free=1`n", $false, "a lost frame fails"),
+  @("NIRQ-comp7", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=7 sp=0 polls=19716 free=1`n", $false, "fewer ISR completions than frames fails"),
+  @("NIRQ-comp9", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=9 sp=0 polls=19716 free=1`n", $false, "inflated/stale completion count fails"),
+  @("NIRQ-sp1", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=1 polls=19716 free=1`n", $false, "nonzero spurious causes fail"),
+  @("NIRQ-polls0", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=0 free=1`n", $false, "zero polls (never woke) fails"),
+  @("NIRQ-notfree", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=0`n", $false, "unreleased frames fail"),
+  @("NIRQ-ten", $nirq, "NIC-IRQ ok=10 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "ok=10 fails"),
+  @("NIRQ-split", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8`n lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),

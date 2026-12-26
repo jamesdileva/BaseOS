@@ -11836,3 +11836,44 @@ Format per entry (per `implementation-guide.md` §31):
   witness, live `nic_irq_prepare` -> `run_loopback_irq_burst` with
   `NicIrqLiveWait` under the structural cli+quiesce guard on every exit
   (including `Err`) -> `NIC-IRQ ok=1` QEMU gate.
+
+## S16 #135 live: NIC IRQ-driven burst + live route witness + fail-closed guard (2026-12-25)
+
+- **What:** boot probe `live_nic_irq` reads the raw PCI 0x3C dword over the
+  live ECAM window, splits Interrupt Line (byte 0) from Interrupt Pin (byte 1)
+  via new `pci_interrupt_line`/`pci_interrupt_pin` helpers, checks pin 1..=4
+  and `nic_irq_target(line)`, reuses the four-page BAR0 window, and runs eight
+  loopback frames through `run_loopback_irq_burst` + `NicIrqLiveWait` while the
+  vector ISR records completions. Emits `NIC-IRQ ok=1 raw=0x10b line=11 pin=1
+  vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=.. free=1` (or `ok=0 reason=..`).
+  `NicIrqWait` gained `begin_burst()`, which drains stale pending and returns a
+  per-burst `(completions, spurious)` baseline; burst outcome fields are now
+  saturating deltas against that baseline. `NicIrqLiveWait::poll` closes the
+  `IrqGuard` scope before `sti`. A structural `LiveNicIrqGuard` is created
+  before `nic_irq_prepare`, armed only after prepare succeeds, and runs
+  `cli` + `nic_irq_quiesce` on explicit exit and `Drop`; the panic handler
+  calls the same armed-latch quiesce. `tools/qemu/boot-uefi.ps1` gates on the
+  new `NIC-IRQ` pattern and `test-boot-uefi-gates.ps1` pins it with positives
+  and negatives (378/378 cases).
+- **Why:** #135 / REVIEW #1401 F1/F2: `poll` previously called `sti` while an
+  `IrqGuard` was alive, and return/error exits after the first poll could leave
+  IF=1 with the device/PIC live; absolute counters were inflated by a bring-up
+  tail IRQ or an earlier burst, and stale pending could wake the first frame
+  before its descriptor completed.
+- **Alternatives:** (a) rely on each caller to quiesce (rejected: every early
+  return and panic must be covered structurally); (b) reset the counters
+  instead of taking per-burst deltas (rejected: ISR writes are concurrent with
+  boot code and a reset could race); (c) trust the ECAM line byte directly
+  (rejected: pin 0 means no routed interrupt and must fail closed).
+- **Expected:** `NIC-IRQ ok=1` with pin=1/line=11/vec=43, eight ISR-recorded
+  completions (delta 8), zero spurious/lost causes, nonzero polls, and frames
+  released after device reset.
+- **Measured:** host QEMU q35 + OVMF + `-device e1000`: `NIC-IRQ ok=1
+  raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716
+  free=1`; boot `UEFI BOOT PASS`. `cargo test -p baseos-kernel --lib` 654
+  passed / 1 ignored; `cargo test -p baseos-boot-uefi` 94 passed;
+  `test-boot-uefi-gates.ps1` 378/378; host + guest clippy clean;
+  `cargo fmt --all -- --check` clean.
+- **Final:** committed; submitting for review; #135 live slice done pending
+  reviewer approval and any remaining REVIEW #1401 findings (F3/F4 truncated
+  in the last report).

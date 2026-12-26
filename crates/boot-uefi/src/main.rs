@@ -45,13 +45,13 @@ use baseos_kernel::block::{
     PROOF_BLOCKS, RANDOM_BENCH_READS, RANDOM_LBA_SEED,
 };
 use baseos_kernel::block::{BlockProof, RandomReadBench};
+#[cfg(not(test))]
+use baseos_kernel::cpu::{
+    cli, empty_tsc_pair, read_tsc_fenced, switch_sample_delta, tsc_delta, warm_tsc,
+};
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
     read_efer, write_cr3, IrqGuard,
-};
-#[cfg(not(test))]
-use baseos_kernel::cpu::{
-    empty_tsc_pair, read_tsc_fenced, switch_sample_delta, tsc_delta, warm_tsc,
 };
 use baseos_kernel::cpu::{
     install_user_code_program, map_user_code_beside_stack_from_root, user_stack_alloc_frames,
@@ -65,9 +65,11 @@ use baseos_kernel::kernel_entry;
 use baseos_kernel::latency::{LatencySamples, LatencyStats};
 #[cfg(not(test))]
 use baseos_kernel::net::{
-    find_nic, measure_service_cost, read_nic_identity, reset_device, run_loopback_burst,
-    run_loopback_probe, run_rx_disabled_drop, write_nic_line, NicBringupError, NicDiscoveryError,
-    NicIdentity, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
+    find_nic, measure_service_cost, nic_irq_prepare, nic_irq_quiesce, nic_irq_target,
+    pci_interrupt_line, pci_interrupt_pin, read_nic_identity, reset_device, run_loopback_burst,
+    run_loopback_irq_burst, run_loopback_probe, run_rx_disabled_drop, write_nic_line,
+    NicBringupError, NicDiscoveryError, NicIdentity, NicIrqError, NicIrqLiveWait, NicRingSpec,
+    LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS, PCI_INTERRUPT_LINE_OFFSET,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -119,6 +121,8 @@ use baseos_kernel::user_supervisor_fetch_target;
 use baseos_serial_marker::write_marker;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{arch::asm, convert::Infallible};
 
 /// Byte offset of `BootServices` in `EFI_SYSTEM_TABLE` on x86-64
@@ -5921,6 +5925,12 @@ const NIC_RING_MAGIC: &[u8; 16] = b"BASEOS-NIC-RING!";
 #[cfg(not(test))]
 const NIC_SVC_FRAMES: u32 = 8;
 
+/// Frames in the live interrupt-driven RX burst (S16 #135): eight sequential
+/// TX/RX frames, each woken by the e1000's routed PIC vector, so the witness
+/// proves repeat delivery (EOI re-arms the 8259) rather than one interrupt.
+#[cfg(not(test))]
+const NIC_IRQ_FRAMES: u32 = 8;
+
 /// Expected magic for the live loss-injection burst (S16 residual, board #128):
 /// it deliberately differs from the magic the looped-back frame carries, so the
 /// live lost counter must fire (`lost>0`) and the service must stop + reset.
@@ -7193,6 +7203,408 @@ unsafe fn probe_live_nic_ring<E>(
     write_nic_ring_line(result, free, emit)
 }
 
+/// S16 #135/#1401 F1: true while the live NIC IRQ window is armed (vector
+/// unmasked). Shared with the panic handler so a panic inside the armed window
+/// still masks the device (`IMC`), drops the pending cause (`ICR`), and
+/// restores the IRQ0-only PIC baseline before parking.
+#[cfg(not(test))]
+static NIC_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Mask interrupts and quiesce only if the live NIC IRQ window is armed.
+/// Clearing the latch first makes a second call (explicit quiesce followed by
+/// `Drop`, or panic during unwind) a no-op, so the IMC/ICR/PIC sequence runs
+/// exactly once.
+#[cfg(not(test))]
+unsafe fn quiesce_nic_irq_window() {
+    if NIC_IRQ_ARMED.swap(false, Ordering::AcqRel) {
+        cli();
+        nic_irq_quiesce();
+    }
+}
+
+/// Structural guard for the live NIC IRQ window (S16 #135, REVIEW #1401 F1).
+///
+/// Create it BEFORE `nic_irq_prepare` and call [`arm`](Self::arm) only AFTER
+/// `prepare` succeeds: an early prepare error must not write `IMC` at base 0
+/// or touch the PIC. Once armed, every normal return (including early `Err`
+/// paths after the first poll left IF=1) and `Drop` runs `cli` +
+/// `nic_irq_quiesce`; the panic handler calls the same latch for the panic
+/// exit.
+#[cfg(not(test))]
+struct LiveNicIrqGuard {
+    _private: (),
+}
+
+#[cfg(not(test))]
+impl LiveNicIrqGuard {
+    fn new() -> Self {
+        Self { _private: () }
+    }
+
+    fn arm(&mut self) {
+        NIC_IRQ_ARMED.store(true, Ordering::Release);
+    }
+
+    fn quiesce(&mut self) {
+        // SAFETY: post-EBS boot thread, masked here before any device/PIC I/O.
+        unsafe { quiesce_nic_irq_window() };
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for LiveNicIrqGuard {
+    fn drop(&mut self) {
+        self.quiesce();
+    }
+}
+
+/// S16 #135: fail-closed live NIC-IRQ failure (never panics).
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+enum LiveNicIrqError {
+    Mcfg,
+    EcamWindow,
+    Discovery(NicDiscoveryError),
+    UnexpectedId,
+    BadRoute,
+    Irq(NicIrqError),
+    Bar0Window,
+    Alloc,
+    Frames,
+    Bringup(NicBringupError),
+    FrameRelease,
+    ResetFailed,
+}
+
+#[cfg(not(test))]
+impl LiveNicIrqError {
+    #[must_use]
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Mcfg => "mcfg",
+            Self::EcamWindow => "ecam-window",
+            Self::Discovery(err) => err.token(),
+            Self::UnexpectedId => "unexpected-id",
+            Self::BadRoute => "bad-route",
+            Self::Irq(err) => err.token(),
+            Self::Bar0Window => "bar0-window",
+            Self::Alloc => "alloc",
+            Self::Frames => "frames",
+            Self::Bringup(err) => err.token(),
+            Self::FrameRelease => "frame-release",
+            Self::ResetFailed => "reset-failed",
+        }
+    }
+}
+
+/// S16 #135: live interrupt-driven burst witness fields.
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+struct LiveNicIrq {
+    raw: u32,
+    line: u8,
+    pin: u8,
+    vector: usize,
+    tx: u32,
+    rx: u32,
+    lost: u32,
+    completions: u32,
+    spurious: u32,
+    polls: u32,
+}
+
+/// Emit `NIC-IRQ ok=<0|1> raw=0x... line=<dec> pin=<dec> vec=<dec>
+/// tx=<dec> rx=<dec> lost=<dec> comp=<dec> sp=<dec> polls=<dec>
+/// free=<0|1>` (S16 #135), or `NIC-IRQ ok=0 reason=<token>` fail-closed.
+/// `ok=1` requires every burst frame to complete through the ISR-recorded
+/// completions (`tx=rx=NIC_IRQ_FRAMES`, `lost=0`, nonzero completion delta and
+/// poll count, zero spurious causes) with every tracked DMA frame released.
+#[cfg(not(test))]
+fn write_nic_irq_line<E>(
+    result: Result<LiveNicIrq, LiveNicIrqError>,
+    free: NvmeFree,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    match result {
+        Ok(irq) => {
+            let ok = irq.tx == NIC_IRQ_FRAMES
+                && irq.rx == NIC_IRQ_FRAMES
+                && irq.lost == 0
+                && irq.completions >= irq.rx
+                && irq.spurious == 0
+                && irq.polls > 0
+                && irq.line != 0
+                && irq.line < 16
+                && irq.pin != 0
+                && free.ok();
+            write_str(emit, "NIC-IRQ ok=")?;
+            write_u64_dec(emit, u64::from(ok))?;
+            write_str(emit, " raw=")?;
+            write_u64_hex(emit, u64::from(irq.raw))?;
+            write_str(emit, " line=")?;
+            write_u64_dec(emit, u64::from(irq.line))?;
+            write_str(emit, " pin=")?;
+            write_u64_dec(emit, u64::from(irq.pin))?;
+            write_str(emit, " vec=")?;
+            write_u64_dec(emit, irq.vector as u64)?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(irq.tx))?;
+            write_str(emit, " rx=")?;
+            write_u64_dec(emit, u64::from(irq.rx))?;
+            write_str(emit, " lost=")?;
+            write_u64_dec(emit, u64::from(irq.lost))?;
+            write_str(emit, " comp=")?;
+            write_u64_dec(emit, u64::from(irq.completions))?;
+            write_str(emit, " sp=")?;
+            write_u64_dec(emit, u64::from(irq.spurious))?;
+            write_str(emit, " polls=")?;
+            write_u64_dec(emit, u64::from(irq.polls))?;
+            write_str(emit, " free=")?;
+            write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")
+        }
+        Err(err) => {
+            write_str(emit, "NIC-IRQ ok=0 reason=")?;
+            write_str(emit, err.token())?;
+            write_str(emit, "\n")
+        }
+    }
+}
+
+/// S16 #135: live interrupt-driven loopback probe.
+///
+/// Reuses the live NIC discovery/ECAM path, reads the raw PCI config dword at
+/// `0x3C` for the routed Interrupt Line + Pin, and proves the four-page BAR0
+/// window the rings live in. After all frames/rings are ready it creates the
+/// structural [`LiveNicIrqGuard`] **before** `nic_irq_prepare`, arms quiesce
+/// only after prepare succeeds, runs the eight-frame burst with
+/// [`NicIrqLiveWait`] (the vector ISR records completions), and quiesces the
+/// device/PIC immediately when the burst returns, before the device is reset
+/// and the DMA frames are released.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread; reads live `CR3` and dereferences the
+/// firmware page tables through [`phys_to_table_ptr`] (see
+/// [`live_mcfg_window`]).
+#[cfg(not(test))]
+unsafe fn live_nic_irq(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    frames: &mut ProbeRuns,
+) -> Result<LiveNicIrq, LiveNicIrqError> {
+    let window = unsafe { live_mcfg_window(info) }.map_err(|_| LiveNicIrqError::Mcfg)?;
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let lookup = |base| phys_to_table_ptr(info, base);
+    // SAFETY: same active-root reader as `live_nic_ring`.
+    let Some(ecam_window) = (unsafe {
+        IdentityReadWindow::from_kernel_root(&root, window.base, ECAM_BUS_STRIDE, lookup)
+    }) else {
+        return Err(LiveNicIrqError::EcamWindow);
+    };
+    let ecam = EcamWindowReader::new(window, IdentityReadPhys::new(ecam_window));
+    let function = find_nic(&ecam).map_err(LiveNicIrqError::Discovery)?;
+    if !function.is_e1000() {
+        return Err(LiveNicIrqError::UnexpectedId);
+    }
+    let raw = ecam
+        .read_u32(function.bdf, PCI_INTERRUPT_LINE_OFFSET)
+        .ok_or(LiveNicIrqError::Discovery(
+            NicDiscoveryError::EcamUnreadable,
+        ))?;
+    let line = pci_interrupt_line(raw);
+    let pin = pci_interrupt_pin(raw);
+    if pin == 0 || pin > 4 || nic_irq_target(line).is_none() {
+        return Err(LiveNicIrqError::BadRoute);
+    }
+    // SAFETY: same active-root reader; the four-page window covers the ring
+    // registers the one-page identity window cannot reach.
+    let Some(bar0) = (unsafe {
+        IdentityWindow::from_kernel_root(&root, function.bar0, NIC_RING_BAR0_WINDOW, lookup)
+    }) else {
+        return Err(LiveNicIrqError::Bar0Window);
+    };
+    let Some(mut mmio) =
+        MmioWindowReader::new(function.bar0, NIC_RING_BAR0_WINDOW, IdentityPhys::new(bar0))
+    else {
+        return Err(LiveNicIrqError::Bar0Window);
+    };
+
+    let Some(tx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicIrqError::Alloc);
+    };
+    let Some(rx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicIrqError::Alloc);
+    };
+    let Some(tx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicIrqError::Alloc);
+    };
+    let Some(rx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicIrqError::Alloc);
+    };
+
+    // SAFETY: same active-root reader; each frame is proven identity +
+    // writable so its physical DMA base is also a valid VA of the same bytes.
+    let Some(tx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicIrqError::Frames);
+    };
+    let Some(rx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicIrqError::Frames);
+    };
+    let Some(tx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicIrqError::Frames);
+    };
+    let Some(rx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicIrqError::Frames);
+    };
+
+    let tx_spec = NicRingSpec::from_frame(tx_ring_win, tx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicIrqError::Bringup)?;
+    let rx_spec = NicRingSpec::from_frame(rx_ring_win, rx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicIrqError::Bringup)?;
+
+    // SAFETY: each window proved the whole page identity-mapped writable RAM
+    // the allocator just handed out exclusively, so a page-length slice at
+    // VA == PA cannot alias or fault.
+    let tx_ring = unsafe {
+        core::slice::from_raw_parts_mut(tx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX ring.
+    let rx_ring = unsafe {
+        core::slice::from_raw_parts_mut(rx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the TX frame.
+    let tx_frame = unsafe {
+        core::slice::from_raw_parts_mut(tx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX frame.
+    let rx_frame = unsafe {
+        core::slice::from_raw_parts_mut(rx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    if tx_ring.as_ptr() as u64 != tx_ring_win.base()
+        || rx_ring.as_ptr() as u64 != rx_ring_win.base()
+        || tx_frame.as_ptr() as u64 != tx_frame_win.base()
+        || rx_frame.as_ptr() as u64 != rx_frame_win.base()
+    {
+        return Err(LiveNicIrqError::Frames);
+    }
+    tx_ring.fill(0);
+    rx_ring.fill(0);
+    rx_frame.fill(0);
+    tx_frame.fill(0xA5);
+    tx_frame[..6].copy_from_slice(LOOPBACK_FRAME_DST.as_bytes());
+    tx_frame[6] = 0x02;
+    tx_frame[12] = 0x08;
+    tx_frame[14..14 + NIC_RING_MAGIC.len()].copy_from_slice(NIC_RING_MAGIC);
+
+    // REVIEW #1401 F1: guard exists before prepare (so every later exit path
+    // has it in scope), but quiesce is armed only after prepare succeeds.
+    let mut guard = LiveNicIrqGuard::new();
+    let vector = match unsafe { nic_irq_prepare(line, function.bar0) } {
+        Ok(vector) => vector,
+        Err(err) => return Err(LiveNicIrqError::Irq(err)),
+    };
+    guard.arm();
+    let mut settle = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let mut clock = || unsafe { read_tsc_fenced() };
+    let mut waiter = NicIrqLiveWait;
+    let burst = run_loopback_irq_burst(
+        &mut mmio,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        rx_frame,
+        NIC_RING_RX_BUFFER_LEN,
+        NIC_RING_MAGIC,
+        NIC_IRQ_FRAMES,
+        &mut clock,
+        &mut settle,
+        NIC_RING_POLLS,
+        &mut waiter,
+    );
+    guard.quiesce();
+    let outcome = match burst {
+        Ok(outcome) => outcome,
+        Err(err) => match reset_device(&mut mmio) {
+            Ok(()) => return Err(LiveNicIrqError::Bringup(err)),
+            Err(_) => return Err(LiveNicIrqError::ResetFailed),
+        },
+    };
+    if reset_device(&mut mmio).is_err() {
+        return Err(LiveNicIrqError::ResetFailed);
+    }
+    Ok(LiveNicIrq {
+        raw,
+        line,
+        pin,
+        vector,
+        tx: outcome.tx_ok,
+        rx: outcome.rx_ok,
+        lost: outcome.lost,
+        completions: outcome.irq_completions,
+        spurious: outcome.spurious,
+        polls: outcome.wait_polls,
+    })
+}
+
+/// S16 #135: drive [`live_nic_irq`] under a frame tracker and always return
+/// the DMA frames afterwards. A `ResetFailed` leaks the frames fail-closed;
+/// a successful probe whose frames did not all come back becomes
+/// [`LiveNicIrqError::FrameRelease`].
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_irq`]).
+#[cfg(not(test))]
+unsafe fn live_nic_irq_probe(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+) -> (Result<LiveNicIrq, LiveNicIrqError>, NvmeFree) {
+    let before = alloc.free_pages();
+    let mut frames = ProbeRuns::new();
+    let mut result = unsafe { live_nic_irq(info, alloc, &mut frames) };
+    if matches!(result, Err(LiveNicIrqError::ResetFailed)) {
+        let free = NvmeFree {
+            before,
+            after: alloc.free_pages(),
+            frames: frames.len,
+            released: false,
+        };
+        return (result, free);
+    }
+    let free = release_probe_frames(alloc, &mut frames, before);
+    if result.is_ok() && !free.ok() {
+        result = Err(LiveNicIrqError::FrameRelease);
+    }
+    (result, free)
+}
+
+/// S16 #135: emit the live `NIC-IRQ` witness (see [`live_nic_irq`]).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_irq`]).
+#[cfg(not(test))]
+unsafe fn probe_live_nic_irq<E>(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    let (result, free) = unsafe { live_nic_irq_probe(info, alloc) };
+    write_nic_irq_line(result, free, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -7500,6 +7912,13 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // complete, the RX magic lands at offset 14, and every frame
                 // is returned (the device is reset first).
                 let _ = probe_live_nic_ring::<Infallible>(&info, &mut alloc, &mut emit);
+                // S16 #135: live interrupt-driven NIC service. Reads the raw
+                // PCI 0x3C line/pin, wires the e1000's routed PIC vector to its
+                // IDT stub, unmasks the line, runs eight IRQ-driven loopback
+                // frames, then masks IMC/ICR and restores the IRQ0-only PIC
+                // baseline under the structural cli+quiesce guard. Emits
+                // `NIC-IRQ ok=1 raw=.. line=.. pin=.. vec=.. tx=8 rx=8 ...`.
+                let _ = probe_live_nic_irq::<Infallible>(&info, &mut alloc, &mut emit);
             }
             let ustack_outcome = probe_ustack(&info);
             write_ustack_report(ustack_outcome);
@@ -7638,6 +8057,11 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // S16 #135 (REVIEW #1401 F1): a panic inside the armed NIC IRQ window must
+    // not leave the device/PIC live; quiesce exactly once before parking.
+    // SAFETY: panic context on the boot CPU; the latch makes it a no-op when
+    // the window was never armed.
+    unsafe { quiesce_nic_irq_window() };
     loop {
         // SAFETY: `hlt` is a pure CPU wait; no memory or device is touched.
         unsafe {
@@ -12087,5 +12511,94 @@ mod tests {
                 "the NIC-COST witness must carry the {field} field"
             );
         }
+    }
+
+    /// S16 #135 (REVIEW #1401 F1/F2, board #135): pin the live NIC-IRQ path
+    /// source-side. The raw PCI 0x3C line/pin route must be read and validated
+    /// before prepare; the structural guard must be created BEFORE
+    /// `nic_irq_prepare` and armed only AFTER prepare succeeds; the armed
+    /// window must have no `?` early exits (explicit quiesce + Drop + panic
+    /// latch cover every exit); and `guard.quiesce()` must run immediately
+    /// after the burst before any device reset/frame release.
+    #[test]
+    fn live_nic_irq_guard_and_route_order_is_structural() {
+        const SRC: &str = include_str!("main.rs");
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_irq("))
+            .expect("live_nic_irq must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_irq_probe("))
+            .expect("live_nic_irq_probe must exist");
+        let body = &rest[..wrap_at];
+        let raw_off = body
+            .find(concat!("PCI_INTERRUPT_LINE_", "OFFSET"))
+            .expect("the live path must read the raw PCI 0x3C config dword");
+        let line = body
+            .find(concat!("pci_interrupt_", "line(raw)"))
+            .expect("the line byte must be extracted from the raw dword");
+        let pin = body
+            .find(concat!("pci_interrupt_", "pin(raw)"))
+            .expect("the pin byte must be extracted from the raw dword");
+        let route = body
+            .find(concat!("nic_irq_", "target(line).is_none()"))
+            .expect("the routed line must be validated before prepare");
+        let guard = body
+            .find(concat!("let mut guard = LiveNicIrq", "Guard::new()"))
+            .expect("the structural guard must exist in live_nic_irq");
+        let prepare = body
+            .find(concat!("nic_irq_", "prepare(line, function.bar0)"))
+            .expect("the live path must call nic_irq_prepare with the routed line");
+        let arm = body
+            .find(concat!("guard.", "arm()"))
+            .expect("the guard must be armed after prepare");
+        let burst = body
+            .find(concat!("run_loopback_", "irq_burst("))
+            .expect("the live path must run the IRQ-driven burst");
+        let waiter = body
+            .find(concat!("NicIrq", "LiveWait"))
+            .expect("the burst must use the live IRQ waiter");
+        let quiesce = body
+            .find(concat!("guard.", "quiesce()"))
+            .expect("the explicit quiesce must run when the burst returns");
+        let reset = body
+            .find(concat!("reset_device(&mut ", "mmio)"))
+            .expect("the device must reset after quiesce");
+        assert!(
+            raw_off < line && line < pin && pin < route && route < guard,
+            "raw 0x3C read -> line/pin extraction -> route validation must precede the guard"
+        );
+        assert!(
+            guard < prepare && prepare < arm && arm < burst && burst < quiesce && quiesce < reset,
+            "guard -> prepare -> arm -> burst -> quiesce -> reset must be ordered"
+        );
+        assert!(
+            waiter < burst,
+            "the live waiter must be constructed before the burst call"
+        );
+        let after_arm = &body[arm..];
+        assert!(
+            !after_arm.contains('?'),
+            "no early `?` exit may bypass the armed window's explicit quiesce"
+        );
+        assert!(
+            SRC.contains(concat!("impl Drop for LiveNicIrq", "Guard"))
+                && SRC.contains(concat!("unsafe { quiesce_nic_irq_", "window() }")),
+            "Drop must quiesce armed windows on normal/early returns"
+        );
+        let panic_at = SRC
+            .find(concat!("#[panic_", "handler]"))
+            .expect("the guest panic handler must exist");
+        let panic_body = &SRC[panic_at..];
+        let park = panic_body
+            .find(concat!("loop", " {"))
+            .expect("the panic handler must park");
+        let panic_quiesce = panic_body
+            .find(concat!("quiesce_nic_irq_", "window()"))
+            .expect("the panic handler must quiesce an armed NIC IRQ window");
+        assert!(
+            panic_quiesce < park,
+            "panic quiesce must run before the hlt park loop"
+        );
     }
 }

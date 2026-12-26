@@ -516,6 +516,15 @@ pub const fn pci_interrupt_line(dword: u32) -> u8 {
     dword as u8
 }
 
+/// Extract the Interrupt Pin byte from a [`PCI_INTERRUPT_LINE_OFFSET`] dword.
+///
+/// Pin 0 means the function routes no interrupt; the live NIC-IRQ witness
+/// refuses it fail-closed rather than treating the line byte as usable.
+#[must_use]
+pub const fn pci_interrupt_pin(dword: u32) -> u8 {
+    (dword >> 8) as u8
+}
+
 /// Read the routed IRQ line byte for a located NIC function from PCI config.
 ///
 /// Fails closed with [`NicDiscoveryError::EcamUnreadable`] when the config
@@ -3053,6 +3062,13 @@ pub trait NicIrqWait {
     fn completions(&self) -> u32;
     /// Total non-RX causes claimed so far.
     fn spurious(&self) -> u32;
+    /// Prepare one burst after bring-up: clear any stale pending completion
+    /// (a leftover from an earlier burst in the same boot) without consuming a
+    /// fresh interrupt source, then return the `(completions, spurious)`
+    /// baseline the burst's reported counts are measured against (S16 #135,
+    /// REVIEW #1401 F2). A bring-up-tail interrupt and a retry in the same
+    /// boot are excluded from the delta instead of inflating it.
+    fn begin_burst(&mut self) -> (u32, u32);
 }
 
 /// Host/in-memory [`NicIrqWait`] adapter (S16 #135): preserves the #134 model
@@ -3087,6 +3103,12 @@ impl<I: NicIrqSource> NicIrqWait for NicIrqSourceWait<'_, I> {
     fn spurious(&self) -> u32 {
         self.counter.spurious()
     }
+
+    fn begin_burst(&mut self) -> (u32, u32) {
+        let gate = unsafe { IrqGuard::enter() };
+        let _ = self.counter.take_pending(&gate);
+        (self.counter.completions(), self.counter.spurious())
+    }
 }
 
 /// Live guest [`NicIrqWait`] over the shared [`NicIrqState`] static (S16 #135).
@@ -3106,14 +3128,19 @@ impl NicIrqWait for NicIrqLiveWait {
     fn poll(&mut self) -> bool {
         // SAFETY: guest IRQ-enabled wait window only. Mask around the shared
         // drain so an ISR cannot interleave between reading and clearing
-        // `pending`; re-enable so the next frame's interrupt can be delivered.
-        unsafe {
+        // `pending`; end the gate scope BEFORE `sti` so no `IrqGuard` is alive
+        // while interrupts are re-enabled (REVIEW #1401 F1), then re-enable so
+        // the next frame's interrupt can be delivered.
+        let pending = unsafe {
             crate::cpu::cli();
-            let gate = IrqGuard::enter();
-            let pending = NIC_IRQ_STATE.take_pending(&gate);
+            let pending = {
+                let gate = IrqGuard::enter();
+                NIC_IRQ_STATE.take_pending(&gate)
+            };
             crate::cpu::sti();
-            pending > 0
-        }
+            pending
+        };
+        pending > 0
     }
 
     fn completions(&self) -> u32 {
@@ -3122,6 +3149,19 @@ impl NicIrqWait for NicIrqLiveWait {
 
     fn spurious(&self) -> u32 {
         NIC_IRQ_STATE.spurious()
+    }
+
+    fn begin_burst(&mut self) -> (u32, u32) {
+        // SAFETY: guest IRQ-enabled window; mask around the stale drain and
+        // leave IF masked so the first `poll` owns the re-enable.
+        unsafe {
+            crate::cpu::cli();
+            {
+                let gate = IrqGuard::enter();
+                let _ = NIC_IRQ_STATE.take_pending(&gate);
+            }
+        }
+        (NIC_IRQ_STATE.completions(), NIC_IRQ_STATE.spurious())
     }
 }
 
@@ -3232,6 +3272,11 @@ where
         return Err(err);
     }
 
+    // S16 #135 (REVIEW #1401 F2): clear any stale pending completion and take
+    // a per-burst baseline so a retry in one boot or a bring-up-tail interrupt
+    // cannot inflate the counts or wake the first frame early.
+    let (base_completions, base_spurious) = waiter.begin_burst();
+
     let mut outcome = NicIrqBurstOutcome {
         attempted: 0,
         tx_ok: 0,
@@ -3335,8 +3380,8 @@ where
         }
         outcome.rx_ok += 1;
     }
-    outcome.irq_completions = waiter.completions();
-    outcome.spurious = waiter.spurious();
+    outcome.irq_completions = waiter.completions().saturating_sub(base_completions);
+    outcome.spurious = waiter.spurious().saturating_sub(base_spurious);
     if outcome.lost > 0 {
         let _ = reset_device(mmio);
     }
@@ -4159,10 +4204,13 @@ mod tests {
     #[test]
     fn pci_interrupt_line_uses_only_the_low_byte() {
         // S16 #135: byte 1 is Interrupt Pin (1 for e1000) and must not bleed
-        // into the line index; 0x0100_000B is pin 1, line 11.
-        assert_eq!(pci_interrupt_line(0x0100_000B), 11);
+        // into the line index; 0x0000_010B is pin 1, line 11.
+        assert_eq!(pci_interrupt_line(0x0000_010B), 11);
         assert_eq!(pci_interrupt_line(0x0000_00FF), 0xFF);
         assert_eq!(pci_interrupt_line(0xFFFF_0000), 0);
+        assert_eq!(pci_interrupt_pin(0x0000_010B), 1);
+        assert_eq!(pci_interrupt_pin(0x0100_000B), 0);
+        assert_eq!(pci_interrupt_pin(0x0000_040B), 4);
     }
 
     #[test]
@@ -6614,5 +6662,79 @@ mod tests {
         assert_eq!(outcome.spurious, 4);
         assert_eq!(outcome.irq_completions, 0);
         assert_eq!(counter.completions(), 0);
+    }
+
+    #[test]
+    fn irq_burst_reports_delta_counts_after_prior_completions() {
+        let mut rig = burst_rig();
+        let mut device = burst_device(&mut rig, None, false);
+        let counter = RxIrqCounter::new();
+        let gate = unsafe { IrqGuard::enter() };
+        counter.record_isr(&gate, E1000_ICR_RXT0);
+        counter.record_isr(&gate, 1 << 2);
+        counter.record_isr(&gate, 1 << 2);
+        assert_eq!(counter.completions(), 1);
+        assert_eq!(counter.spurious(), 2);
+        let mut irq = QueuedIrq::new(&[E1000_ICR_RXT0, E1000_ICR_RXT0]);
+        let outcome =
+            run_irq_burst(&mut rig, &mut device, &mut irq, &counter, 2, 64).expect("irq burst");
+        assert_eq!(outcome.rx_ok, 2);
+        assert_eq!(
+            outcome.irq_completions, 2,
+            "delta excludes prior completions from an earlier burst"
+        );
+        assert_eq!(
+            outcome.spurious, 0,
+            "delta excludes prior spurious causes from an earlier burst"
+        );
+    }
+
+    #[test]
+    fn irq_burst_clears_stale_pending_before_first_frame() {
+        let mut rig = burst_rig();
+        let mut device = burst_device(&mut rig, None, false);
+        let counter = RxIrqCounter::new();
+        let gate = unsafe { IrqGuard::enter() };
+        counter.record_isr(&gate, E1000_ICR_RXT0);
+        assert_eq!(counter.pending(), 1);
+        let mut irq = QueuedIrq::new(&[]);
+        let outcome =
+            run_irq_burst(&mut rig, &mut device, &mut irq, &counter, 1, 4).expect("irq burst");
+        assert_eq!(
+            outcome.rx_ok, 0,
+            "a stale pending completion must not satisfy the first frame"
+        );
+        assert_eq!(outcome.lost, 1);
+        assert_eq!(outcome.wait_polls, 4);
+        assert_eq!(outcome.irq_completions, 0);
+    }
+
+    /// S16 #135 (REVIEW #1401 F1): the live wait must end the IrqGuard scope
+    /// before `sti` — no guard token may be alive while interrupts are enabled.
+    /// Source-locked because `NicIrqLiveWait` is guest-only (`cfg(not(test))`).
+    #[test]
+    fn nic_irq_live_wait_closes_gate_before_sti() {
+        const SRC: &str = include_str!("net.rs");
+        let poll_at = SRC
+            .find(concat!("impl NicIrqWait for NicIrq", "LiveWait {"))
+            .expect("the live waiter impl must exist");
+        let poll_body = &SRC[poll_at..];
+        let gate = poll_body
+            .find(concat!("let gate = IrqGuard::", "enter();"))
+            .expect("the live waiter must take an IrqGuard scope");
+        let take = poll_body
+            .find(concat!("NIC_IRQ_STATE.take_", "pending(&gate)"))
+            .expect("the live waiter must drain under the gate");
+        let scope_end = poll_body[take..]
+            .find(concat!("};", "\n", "            crate::cpu::sti();"))
+            .map(|offset| take + offset)
+            .expect("the gate scope must close before sti");
+        let sti = poll_body
+            .find(concat!("crate::cpu::", "sti();"))
+            .expect("the live waiter must re-enable interrupts");
+        assert!(
+            gate < take && take < scope_end && scope_end < sti,
+            "drain under the gate, close the gate scope, then sti"
+        );
     }
 }
