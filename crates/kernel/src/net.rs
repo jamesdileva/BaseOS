@@ -2162,8 +2162,13 @@ impl NicQuiesce for InstalledBar {
 pub extern "C" fn nic_irq_rust() {
     // SAFETY: guest IRQ context only (interrupt gate cleared IF); single-core
     // post-EBS boot owns `NIC_IRQ_STATE`, installed before the vector line was
-    // unmasked. An uninstalled/zero base fails closed inside `service`; the
-    // PIC gate still EOIs a real in-service line so it cannot wedge.
+    // unmasked. When the state is installed, `deliver_nic_irq` sends the PIC
+    // EOI even if `service` refuses (zero base), so a real in-service line
+    // cannot wedge. When the state is *uninstalled* (`line() == 0`),
+    // `deliver_nic_irq` fails closed immediately with no service and no EOI;
+    // that path is only reachable after a rollback where the line was never
+    // unmasked (or the baseline mask was already restored), so no real
+    // in-service line can arrive there (REVIEW #1403 F3a).
     unsafe {
         let gate = IrqGuard::enter();
         let mut pic = PortPic;
@@ -2209,15 +2214,20 @@ pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError>
         }
         crate::timer::remap_pic();
         if !NIC_IRQ_STATE.install(base, line) {
+            // Roll the wired gate back so a refused install leaves no stale
+            // NIC gate behind (REVIEW #1403 F3b).
+            crate::cpu::unwire_nic_gate(vector);
             return Err(NicIrqError::ZeroBase);
         }
         if !crate::timer::unmask_irq_line(line) {
             // Roll back so a retry is not wedged behind `AlreadyInstalled` with
             // a line that was never unmasked; the PIC baseline was not touched
             // by `unmask_irq_line` on this refusal, but restoring is harmless
-            // under cli and keeps the baseline invariant unconditional.
+            // under cli and keeps the baseline invariant unconditional. Unwire
+            // the IDT gate too so no half-installed path stays wired.
             NIC_IRQ_STATE.uninstall();
             crate::timer::restore_irq0_mask();
+            crate::cpu::unwire_nic_gate(vector);
             return Err(NicIrqError::InvalidLine);
         }
     }

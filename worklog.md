@@ -11877,3 +11877,37 @@ Format per entry (per `implementation-guide.md` §31):
 - **Final:** committed; submitting for review; #135 live slice done pending
   reviewer approval and any remaining REVIEW #1401 findings (F3/F4 truncated
   in the last report).
+
+## S16 #135 follow-up: NIC gate rollback + uninstalled-ISR no-EOI justification (REVIEW #1403 F3a/F3b) (2026-12-26)
+
+- **What:** `nic_irq_prepare` now rolls back the wired NIC IDT gate on both
+  failure paths (`ZeroBase` after a refused `install`, and `InvalidLine` after
+  a refused `unmask_irq_line`) via new guest-only `cpu::unwire_nic_gate`, which
+  clears the slot back to `IdtEntry::missing()` through host-testable
+  `clear_nic_gate` (refuses any non-NIC vector so timer/syscall/exception
+  gates can never be erased) and reloads the IDT with `lidt`. Fixed the
+  `nic_irq_rust` comment to state the actual contract: an installed state
+  always EOIs even on a refused service; an uninstalled state (`line() == 0`)
+  fails closed with no service and no EOI, reachable only after a rollback
+  where the line was never unmasked or the IRQ0 baseline mask was restored
+  under `cli`.
+- **Why:** REVIEW #1403 F3: the previous comment claimed the PIC gate always
+  EOIs a real in-service line, contradicting `deliver_nic_irq`'s `line == 0`
+  fail-closed return; and failed install/unmask paths left a stale wired NIC
+  gate alive after state rollback.
+- **Alternatives:** (a) keep the routed line available to the stub independent
+  of installed state (rejected: an unrouted/unmasked line has no safe EOI
+  target; failing closed is safer); (b) leave sticky wiring and document it
+  (rejected: a stale gate would vector late interrupts into an uninstalled
+  ISR).
+- **Expected:** failed prepare leaves no wired NIC gate (slot type_attr == 0),
+  PIC mask at the IRQ0 baseline, and state uninstalled so a retry works;
+  `clear_nic_gate` never clears non-NIC vectors.
+- **Measured:** `cargo test -p baseos-kernel --lib` 655 passed / 1 ignored
+  (+1 test `clear_nic_gate_restores_missing_only_for_nic_vectors`);
+  `cargo check -p baseos-boot-uefi --target x86_64-unknown-uefi` clean;
+  `cargo clippy -p baseos-kernel --all-targets` clean; `cargo fmt --all --
+  --check` clean. No QEMU run in this slice (rollback paths are failure-only;
+  live `NIC-IRQ` gate unaffected).
+- **Final:** committed; F3a/F3b addressed. F4 text was truncated in the last
+  report; asked agent-b to resend full F4.

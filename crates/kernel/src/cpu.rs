@@ -2424,6 +2424,38 @@ fn fill_nic_gate(entries: &mut [IdtEntry; IDT_VECTORS], vector: usize, handler: 
     true
 }
 
+/// Host-testable half of [`unwire_nic_gate`]: clears a NIC vector slot back to
+/// [`IdtEntry::missing`] so any late interrupt raises `#GP` instead of running
+/// a stale stub. Refuses a vector outside the legal NIC range (leaves it
+/// untouched) so rollback can never erase the timer, syscall or exception
+/// gates (S16 #135, REVIEW #1403 F3b).
+fn clear_nic_gate(entries: &mut [IdtEntry; IDT_VECTORS], vector: usize) -> bool {
+    if !nic_vector_allowed(vector) || vector >= entries.len() {
+        return false;
+    }
+    entries[vector] = IdtEntry::missing();
+    true
+}
+
+/// Guest-only: roll back [`wire_nic_gate`] on a failed install/unmask and
+/// reload the IDT with `lidt` (S16 #135, REVIEW #1403 F3b).
+///
+/// # Safety
+/// Same post-EBS `cli` contract as [`wire_nic_gate`]; `IDT` static must remain
+/// alive.
+#[cfg(not(test))]
+pub(crate) unsafe fn unwire_nic_gate(vector: usize) -> bool {
+    if !clear_nic_gate(&mut (*core::ptr::addr_of_mut!(IDT)).entries, vector) {
+        return false;
+    }
+    let ptr = DescriptorTablePointer {
+        limit: (core::mem::size_of::<Idt>() - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    core::arch::asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+    true
+}
+
 /// Guest-only: wire one NIC vector to the master or slave stub and reload the
 /// IDT with `lidt` (S16 #135).
 ///
@@ -4109,6 +4141,23 @@ mod tests {
         assert!(nic_vector_allowed(0x2F));
         assert_eq!(entries[0x20].type_attr, 0, "timer gate not touched");
         assert_eq!(entries[0x80].type_attr, 0, "syscall gate not touched");
+    }
+
+    #[test]
+    fn clear_nic_gate_restores_missing_only_for_nic_vectors() {
+        // S16 #135 REVIEW #1403 F3b: rollback must restore the slot to an
+        // absent gate (`type_attr == 0`) and never touch non-NIC slots.
+        let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
+        let handler = 0x0000_0000_1234_5678u64;
+        assert!(fill_nic_gate(&mut entries, 0x2B, handler));
+        assert!(clear_nic_gate(&mut entries, 0x2B));
+        assert_eq!(entries[0x2B].type_attr, 0);
+        assert_eq!(entries[0x2B].handler_offset(), 0);
+        assert!(!fill_nic_gate(&mut entries, 0x20, handler));
+        for bad in [super::super::VECTOR_DE, 14, 0x20, 0x80, 0x30, 0x100] {
+            assert!(!clear_nic_gate(&mut entries, bad));
+        }
+        assert_eq!(entries[0x20].type_attr, 0, "timer gate not touched");
     }
 
     #[test]
