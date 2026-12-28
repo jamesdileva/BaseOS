@@ -11942,3 +11942,26 @@ Format per entry (per `implementation-guide.md` §31):
   warnings` clean; `cargo fmt --all -- --check` clean. No QEMU run (failure
   path only; live gate unchanged).
 - **Final:** committed; F3a nit + F4/F5 + F3b residuals addressed.
+
+## S16 #135 follow-up: non-vacuous NIC gate refusal tests (REVIEW #1407 F5) (2026-12-27)
+
+- **What:** `fill_nic_gate` and `clear_nic_gate` tests in `cpu.rs` now
+  pre-install sentinel values (handler `0x3333_3333` at vector `0x20`,
+  `0x4444_4444` at `0x80`) and assert `handler_offset` + `type_attr`
+  (`0x8E` / `0xEE`) are unchanged after each refusal, so the tests fail if
+  the gate ever overwrites a timer/syscall entry instead of passing on an
+  untouched zero vector.
+- **Why:** REVIEW #1407 F5: the refusal tests only checked the return value
+  without seeding the target slots, so an implementation that clobbered a
+  non-NIC gate could still pass.
+- **Alternatives:** (a) leave return-value-only assertions (rejected:
+  vacuous on the behavior the refusal contract promises to protect);
+  (b) add a separate sentinel-only test (rejected: same coverage with more
+  test surface).
+- **Expected:** both tests pass with sentinels intact; they would fail if a
+  refusal mutated either gate.
+- **Measured:** `cargo test -p baseos-kernel --lib nic_gate`: 2 passed;
+  full `cargo test -p baseos-kernel --lib` 655 passed / 1 ignored;
+  `cargo fmt --all -- --check` clean. Verified by REVIEW #1409 (@02e7eed).
+- **Final:** committed @02e7eed; F5 closed and #135 marked done by agent-b.
+  Remaining S16 residual is #128's true wire packet-loss test.
