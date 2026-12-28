@@ -4131,9 +4131,14 @@ mod tests {
         // S16 #135: a NIC vector must be one of the remapped PIC lines
         // 0x21..=0x2F so it can never overwrite the timer (0x20), the DPL3
         // syscall gate (0x80) or a CPU exception vector. Accepted slots get a
-        // DPL0 present interrupt gate; refused slots stay missing.
+        // DPL0 present interrupt gate; refused slots leave the slot unchanged
+        // (a pre-installed timer/syscall sentinel must survive verbatim).
         let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
         let handler = 0x0000_0000_1234_5678u64;
+        let timer_sentinel = 0x0000_0000_3333_3333u64;
+        let syscall_sentinel = 0x0000_0000_4444_4444u64;
+        entries[0x20] = gate_for(timer_sentinel);
+        entries[0x80] = syscall_gate_for(syscall_sentinel);
         assert!(fill_nic_gate(&mut entries, 0x2B, handler));
         assert_eq!(entries[0x2B].handler_offset(), handler);
         assert_eq!(entries[0x2B].type_attr, 0x8E);
@@ -4145,16 +4150,32 @@ mod tests {
         }
         assert!(nic_vector_allowed(0x21));
         assert!(nic_vector_allowed(0x2F));
-        assert_eq!(entries[0x20].type_attr, 0, "timer gate not touched");
-        assert_eq!(entries[0x80].type_attr, 0, "syscall gate not touched");
+        assert_eq!(
+            entries[0x20].handler_offset(),
+            timer_sentinel,
+            "timer handler preserved"
+        );
+        assert_eq!(entries[0x20].type_attr, 0x8E, "timer gate not touched");
+        assert_eq!(
+            entries[0x80].handler_offset(),
+            syscall_sentinel,
+            "syscall handler preserved"
+        );
+        assert_eq!(entries[0x80].type_attr, 0xEE, "syscall gate not touched");
     }
 
     #[test]
     fn clear_nic_gate_restores_missing_only_for_nic_vectors() {
-        // S16 #135 REVIEW #1403 F3b: rollback must restore the slot to an
-        // absent gate (`type_attr == 0`) and never touch non-NIC slots.
+        // S16 #135 REVIEW #1403 F3b / #1407 F5: rollback must restore the slot
+        // to an absent gate (`type_attr == 0`) and never touch non-NIC slots.
+        // Pre-install sentinels so a refusal that wrongly clears a slot is
+        // observable, not hidden by the all-missing initial table.
         let mut entries = [super::super::IdtEntry::missing(); IDT_VECTORS];
         let handler = 0x0000_0000_1234_5678u64;
+        let timer_sentinel = 0x0000_0000_3333_3333u64;
+        let syscall_sentinel = 0x0000_0000_4444_4444u64;
+        entries[0x20] = gate_for(timer_sentinel);
+        entries[0x80] = syscall_gate_for(syscall_sentinel);
         assert!(fill_nic_gate(&mut entries, 0x2B, handler));
         assert!(clear_nic_gate(&mut entries, 0x2B));
         assert_eq!(entries[0x2B].type_attr, 0);
@@ -4163,7 +4184,18 @@ mod tests {
         for bad in [super::super::VECTOR_DE, 14, 0x20, 0x80, 0x30, 0x100] {
             assert!(!clear_nic_gate(&mut entries, bad));
         }
-        assert_eq!(entries[0x20].type_attr, 0, "timer gate not touched");
+        assert_eq!(
+            entries[0x20].handler_offset(),
+            timer_sentinel,
+            "timer handler preserved"
+        );
+        assert_eq!(entries[0x20].type_attr, 0x8E, "timer gate not touched");
+        assert_eq!(
+            entries[0x80].handler_offset(),
+            syscall_sentinel,
+            "syscall handler preserved"
+        );
+        assert_eq!(entries[0x80].type_attr, 0xEE, "syscall gate not touched");
     }
 
     #[test]
