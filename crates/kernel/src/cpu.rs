@@ -2437,8 +2437,14 @@ fn clear_nic_gate(entries: &mut [IdtEntry; IDT_VECTORS], vector: usize) -> bool 
     true
 }
 
-/// Guest-only: roll back [`wire_nic_gate`] on a failed install/unmask and
-/// reload the IDT with `lidt` (S16 #135, REVIEW #1403 F3b).
+/// Guest-only: roll back [`wire_nic_gate`] on a failed install and reload the
+/// IDT with `lidt` (S16 #135, REVIEW #1403 F3b).
+///
+/// Residual (REVIEW #1405): if the routed line is 7 or 15, clearing the slot
+/// back to [`IdtEntry::missing`] means a late spurious IRQ7/15 after rollback
+/// raises `#GP` instead of reaching the 8259 spurious gate. Accepted low risk:
+/// the rollback only runs before the line was ever unmasked, so no real
+/// in-service line can arrive there.
 ///
 /// # Safety
 /// Same post-EBS `cli` contract as [`wire_nic_gate`]; `IDT` static must remain

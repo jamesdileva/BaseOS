@@ -355,20 +355,21 @@ pub(crate) unsafe fn remap_pic() {
 /// Guest-only: unmask one IRQ line on top of the IRQ0-only baseline (S16
 /// #135), keeping the timer line unmasked.
 ///
-/// Fails closed (`false`) past line 15 without touching any port, matching
-/// [`pic_unmask_line`]. Returns `true` after writing the computed master/slave
-/// mask bytes.
+/// Precondition: `line <= 15` (the live caller `nic_irq_prepare` validated it
+/// via `nic_irq_target`), so [`pic_unmask_line`] always yields a mask pair.
+/// An out-of-range line fails closed by leaving every port untouched; the
+/// `debug_assert` catches a violated contract in debug builds.
 ///
 /// # Safety
 /// Post-EBS guest only, `cli` in effect; single-threaded boot owns the PIC.
 #[cfg(not(test))]
-pub(crate) unsafe fn unmask_irq_line(line: u8) -> bool {
+pub(crate) unsafe fn unmask_irq_line(line: u8) {
     let Some((master, slave)) = pic_unmask_line(PICM_MASK_IRQ0_ONLY, PICS_MASK_ALL, line) else {
-        return false;
+        debug_assert!(false, "unmask_irq_line: unvalidated line {line}");
+        return;
     };
     outb(PICM_DATA, master);
     outb(PICS_DATA, slave);
-    true
 }
 
 /// Guest-only: restore the IRQ0-only PIC masks after a live NIC-IRQ window

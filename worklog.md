@@ -11911,3 +11911,34 @@ Format per entry (per `implementation-guide.md` §31):
   live `NIC-IRQ` gate unaffected).
 - **Final:** committed; F3a/F3b addressed. F4 text was truncated in the last
   report; asked agent-b to resend full F4.
+
+## S16 #135 follow-up: remove dead unmask rollback, truthful unmask precondition + residual notes (REVIEW #1405 F4/F5) (2026-12-27)
+
+- **What:** `nic_irq_prepare` no longer carries an unreachable
+  unmask-failure rollback: `nic_irq_target` already proved `line` is 1..=15,
+  so `pic_unmask_line`/`unmask_irq_line` cannot refuse. `unmask_irq_line` now
+  returns `()` (fail-closed no-op + `debug_assert` on a violated precondition)
+  and is called unconditionally; the `uninstall()` state-reset helper and the
+  vacuous install/uninstall test block were removed (no production caller).
+  Fixed the `nic_irq_rust` comment ("service refuses", not "(zero base)"),
+  documented the accepted IRQ7/IRQ15 late-spurious `#GP` residual on the
+  remaining zero-base gate rollback (both in `nic_irq_prepare` and
+  `unwire_nic_gate`), and made the dropped `unwire_nic_gate` bool explicit
+  with the reason it cannot be false (`nic_vector_allowed` already passed).
+- **Why:** REVIEW #1405 F4: `unmask_irq_line` only returned false for
+  `line >= 16`, already rejected by `nic_irq_target`, so the rollback arm was
+  dead code and its host test comment (F5) claimed coverage of a path that
+  could never run.
+- **Alternatives:** (a) keep the bool and add a synthetic failure injection
+  seam (rejected: more API surface for an unreachable branch); (b) keep
+  `uninstall()` for future teardown (rejected: add it back when a real
+  caller exists).
+- **Expected:** same live `NIC-IRQ` behavior; failed zero-base prepare still
+  unwires the NIC gate; no dead rollback code or vacuous test claim.
+- **Measured:** `cargo test -p baseos-kernel --lib` 655 passed / 1 ignored;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo check -p baseos-boot-uefi --target x86_64-unknown-uefi` clean;
+  `cargo clippy -p baseos-boot-uefi --target x86_64-unknown-uefi -- -D
+  warnings` clean; `cargo fmt --all -- --check` clean. No QEMU run (failure
+  path only; live gate unchanged).
+- **Final:** committed; F3a nit + F4/F5 + F3b residuals addressed.

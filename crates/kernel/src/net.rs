@@ -1790,16 +1790,6 @@ impl NicIrqState {
         true
     }
 
-    /// Roll back an install whose later PIC-unmask step failed (S16 #137), so
-    /// a retry is not wedged behind `AlreadyInstalled` while the line was
-    /// never unmasked. Clears `installed` first so no ISR can observe a
-    /// half-cleared state.
-    pub fn uninstall(&self) {
-        self.installed.store(false, Ordering::Release);
-        self.base.store(0, Ordering::Release);
-        self.line.store(0, Ordering::Release);
-    }
-
     /// Installed BAR0 base (`0` when not installed).
     pub fn base(&self) -> u64 {
         self.base.load(Ordering::Acquire)
@@ -2163,12 +2153,12 @@ pub extern "C" fn nic_irq_rust() {
     // SAFETY: guest IRQ context only (interrupt gate cleared IF); single-core
     // post-EBS boot owns `NIC_IRQ_STATE`, installed before the vector line was
     // unmasked. When the state is installed, `deliver_nic_irq` sends the PIC
-    // EOI even if `service` refuses (zero base), so a real in-service line
-    // cannot wedge. When the state is *uninstalled* (`line() == 0`),
-    // `deliver_nic_irq` fails closed immediately with no service and no EOI;
-    // that path is only reachable after a rollback where the line was never
-    // unmasked (or the baseline mask was already restored), so no real
-    // in-service line can arrive there (REVIEW #1403 F3a).
+    // EOI even if `service` refuses, so a real in-service line cannot wedge.
+    // When the state is uninstalled (`line() == 0`), `deliver_nic_irq` fails
+    // closed immediately with no service and no EOI. That branch is defensive
+    // only: the gate is wired together with the install and unwired on a
+    // refused install, so this stub cannot run while uninstalled (REVIEW
+    // #1403 F3a, #1405 F4).
     unsafe {
         let gate = IrqGuard::enter();
         let mut pic = PortPic;
@@ -2214,22 +2204,21 @@ pub unsafe fn nic_irq_prepare(line: u8, base: u64) -> Result<usize, NicIrqError>
         }
         crate::timer::remap_pic();
         if !NIC_IRQ_STATE.install(base, line) {
-            // Roll the wired gate back so a refused install leaves no stale
-            // NIC gate behind (REVIEW #1403 F3b).
-            crate::cpu::unwire_nic_gate(vector);
+            // Roll the wired gate back so a refused install (zero base;
+            // `line` was validated above) leaves no stale NIC gate behind
+            // (REVIEW #1403 F3b). Residual (REVIEW #1405): if the routed line
+            // is 7 or 15, a late spurious IRQ7/15 after rollback would `#GP`
+            // instead of hitting the 8259 spurious gate; accepted because the
+            // line was never unmasked, so no real in-service line can arrive.
+            // `vector` passed `nic_vector_allowed` (and `wire_nic_gate`), so
+            // `clear_nic_gate` cannot refuse; the bool is dropped explicitly.
+            let _ = crate::cpu::unwire_nic_gate(vector);
             return Err(NicIrqError::ZeroBase);
         }
-        if !crate::timer::unmask_irq_line(line) {
-            // Roll back so a retry is not wedged behind `AlreadyInstalled` with
-            // a line that was never unmasked; the PIC baseline was not touched
-            // by `unmask_irq_line` on this refusal, but restoring is harmless
-            // under cli and keeps the baseline invariant unconditional. Unwire
-            // the IDT gate too so no half-installed path stays wired.
-            NIC_IRQ_STATE.uninstall();
-            crate::timer::restore_irq0_mask();
-            crate::cpu::unwire_nic_gate(vector);
-            return Err(NicIrqError::InvalidLine);
-        }
+        // `nic_irq_target` above proved `line` is 1..=15, so
+        // `pic_unmask_line` cannot refuse and there is no unmask-failure to
+        // roll back (REVIEW #1405 F4).
+        crate::timer::unmask_irq_line(line);
     }
     Ok(vector)
 }
@@ -6306,12 +6295,6 @@ mod tests {
         assert!(!unsafe { state.install(base, 0) });
         assert!(!unsafe { state.install(base, 16) });
         assert!(!state.is_installed());
-        assert_eq!(state.line(), 0);
-        // A valid install can be rolled back for the unmask-failure path.
-        assert!(unsafe { state.install(base, 11) });
-        state.uninstall();
-        assert!(!state.is_installed());
-        assert_eq!(state.base(), 0);
         assert_eq!(state.line(), 0);
     }
 
