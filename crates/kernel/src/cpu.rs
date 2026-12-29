@@ -2264,6 +2264,19 @@ pub const fn tsc_ticks_to_nanos(ticks: u64, tsc_per_ms: u64) -> u64 {
     ticks.saturating_mul(1_000_000) / tsc_per_ms
 }
 
+/// Ticks per millisecond from a timed PIT window (S16 #128 slice2b):
+/// `ticks / elapsed_ms`. A zero-length window fails closed to `0`, so the
+/// caller rejects an uncalibrated clock instead of feeding a zero rate into
+/// [`tsc_ticks_to_nanos`]. Pure so host tests pin it.
+#[inline(always)]
+#[must_use]
+pub const fn tsc_per_ms_from_window(ticks: u64, elapsed_ms: u32) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    ticks / elapsed_ms as u64
+}
+
 /// Overhead-corrected switch sample (S07 slice53, #21 R3): raw
 /// [`tsc_delta`] minus the [`empty_tsc_pair`] floor, saturating to 0 so a
 /// sub-floor sample (coarse/emulated TSC) records 0 instead of underflowing.
@@ -4743,6 +4756,13 @@ mod tests {
         assert_eq!(n(1_000, 400_000), 2_500);
         assert_eq!(n(123, 0), 0);
         assert!(n(u64::MAX, 1_000_000) >= u64::MAX / 1_000_000);
+        // S16 #128 slice2b: calibration window -> ticks/ms; zero-length window
+        // fails closed to 0 so the guest can reject it before probing.
+        let c: fn(u64, u32) -> u64 = tsc_per_ms_from_window;
+        assert_eq!(c(20_000_000, 20), 1_000_000);
+        assert_eq!(c(1_999_999, 20), 99_999);
+        assert_eq!(c(0, 20), 0);
+        assert_eq!(c(123_456, 0), 0);
     }
 
     #[test]

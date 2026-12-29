@@ -2650,9 +2650,22 @@ pub const NIC_WIRE_RX_TIMEOUT_NANOS: u64 = 100_000_000;
 /// witness still feeds a PIT-calibrated TSC-normalized nanosecond clock.
 pub const NIC_WIRE_RX_HARD_POLLS: u32 = 16_000_000;
 
+/// Measured cost of one [`poll_rx_slot_timed`] wait (S16 #128 slice2b).
+///
+/// `polls` counts descriptor loads in the wait (including the poll that found
+/// `DD`), and `wait_nanos` is the caller-clock delta across the same wait.
+/// The wire outcome accumulates both so the live witness can report the
+/// measured `ns/poll` and compare the 100 ms budget against the 16M hard cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RxPollStats {
+    polls: u32,
+    wait_nanos: u64,
+}
+
 /// Poll an RX slot until `DD` is set, the wall-clock budget is spent, the
 /// clock stops advancing for `frozen_limit` consecutive polls, or `hard_limit`
-/// total polls have run.
+/// total polls have run. Returns the wait result plus its measured
+/// [`RxPollStats`] on every path, including timeouts and ring-load errors.
 ///
 /// Mirrors [`wait_link_up`]: the nanosecond budget handles a slow peer, the
 /// frozen-clock poll bound handles a clock that never advances, and the hard
@@ -2665,7 +2678,7 @@ fn poll_rx_slot_timed<C>(
     timeout_nanos: u64,
     frozen_limit: u32,
     hard_limit: u32,
-) -> Result<(RxDescriptor, u32), NicBringupError>
+) -> (Result<(RxDescriptor, u32), NicBringupError>, RxPollStats)
 where
     C: FnMut() -> u64,
 {
@@ -2674,19 +2687,51 @@ where
     let mut stalled: u32 = 0;
     let mut polls: u32 = 0;
     loop {
-        let descriptor = load_rx_descriptor(ring, slot)?;
+        let descriptor = match load_rx_descriptor(ring, slot) {
+            Ok(descriptor) => descriptor,
+            Err(err) => {
+                return (
+                    Err(err),
+                    RxPollStats {
+                        polls,
+                        wait_nanos: last.saturating_sub(start),
+                    },
+                );
+            }
+        };
         if descriptor.status & RX_DESC_STATUS_DD != 0 {
-            return Ok((descriptor, polls + 1));
+            let end = clock();
+            let total = polls.saturating_add(1);
+            return (
+                Ok((descriptor, total)),
+                RxPollStats {
+                    polls: total,
+                    wait_nanos: end.saturating_sub(start),
+                },
+            );
         }
         polls = polls.saturating_add(1);
         let now = clock();
-        if polls >= hard_limit || now.saturating_sub(start) >= timeout_nanos {
-            return Err(NicBringupError::RxTimeout);
+        let spent = now.saturating_sub(start);
+        if polls >= hard_limit || spent >= timeout_nanos {
+            return (
+                Err(NicBringupError::RxTimeout),
+                RxPollStats {
+                    polls,
+                    wait_nanos: spent,
+                },
+            );
         }
         if now == last {
             stalled = stalled.saturating_add(1);
             if stalled >= frozen_limit {
-                return Err(NicBringupError::RxTimeout);
+                return (
+                    Err(NicBringupError::RxTimeout),
+                    RxPollStats {
+                        polls,
+                        wait_nanos: spent,
+                    },
+                );
             }
         } else {
             stalled = 0;
@@ -3144,6 +3189,15 @@ pub struct NicWireOutcome {
     /// True when a frame sent after a missing slot was echoed back, proving
     /// the receiver did not stall after the drop.
     pub recovered: bool,
+    /// Total RX poll iterations spent across every wait in the probe (S16 #128
+    /// slice2b). A frame that echoes immediately costs one poll; a timed-out
+    /// frame costs the whole budget's worth of polls. With `rx_wait_nanos`
+    /// this gives the measured `ns/poll` the live witness reports to justify
+    /// [`NIC_WIRE_RX_HARD_POLLS`].
+    pub rx_polls: u32,
+    /// Total nanoseconds spent inside RX waits, summed over every frame from
+    /// the clock handed to [`run_wire_loss_probe`] (S16 #128 slice2b).
+    pub rx_wait_nanos: u64,
 }
 
 /// Run the live wire packet-loss probe: bring the receiver up WITHOUT PHY
@@ -3275,6 +3329,8 @@ where
         missing_mask: 0,
         errors: 0,
         recovered: false,
+        rx_polls: 0,
+        rx_wait_nanos: 0,
     };
     let mut rx_next = 0usize;
     'frames: for seq in 0..frame_count {
@@ -3308,14 +3364,17 @@ where
         }
         'wait: loop {
             let rx_index = rx_next % rx_descriptors;
-            match poll_rx_slot_timed(
+            let (polled, stats) = poll_rx_slot_timed(
                 rx_ring,
                 rx_index,
                 clock,
                 NIC_WIRE_RX_TIMEOUT_NANOS,
                 poll_limit,
                 NIC_WIRE_RX_HARD_POLLS,
-            ) {
+            );
+            outcome.rx_polls = outcome.rx_polls.saturating_add(stats.polls);
+            outcome.rx_wait_nanos = outcome.rx_wait_nanos.saturating_add(stats.wait_nanos);
+            match polled {
                 Ok((completed, _)) => {
                     let length = completed.length as usize;
                     let structural_ok = completed.errors == 0
@@ -6012,6 +6071,8 @@ mod tests {
                 missing_mask: 0x24,
                 errors: 0,
                 recovered: true,
+                rx_polls: 206,
+                rx_wait_nanos: 206_000_000,
             }
         );
         let low = u32::from_le_bytes([0x52, 0x54, 0x00, 0x12]);
@@ -6044,6 +6105,8 @@ mod tests {
                 missing_mask: 0,
                 errors: 0,
                 recovered: false,
+                rx_polls: 8,
+                rx_wait_nanos: 8_000_000,
             },
             "an echo-all peer must not manufacture the expected drop mask"
         );
@@ -6063,6 +6126,8 @@ mod tests {
                 missing_mask: 0xFF,
                 errors: 0,
                 recovered: false,
+                rx_polls: 800,
+                rx_wait_nanos: 800_000_000,
             }
         );
     }
@@ -6095,6 +6160,8 @@ mod tests {
                 missing_mask: 0x80,
                 errors: 0,
                 recovered: true,
+                rx_polls: 107,
+                rx_wait_nanos: 107_000_000,
             },
             "only the final frame dropping still proves the receiver was alive"
         );
@@ -6121,6 +6188,8 @@ mod tests {
                 missing_mask: 0x02,
                 errors: 0,
                 recovered: true,
+                rx_polls: 201,
+                rx_wait_nanos: 201_000_000,
             },
             "a late echo clears its missing bit instead of failing the probe"
         );
@@ -6158,42 +6227,42 @@ mod tests {
             clock_calls += 1;
             (clock_calls as u64) * 1_000_000
         };
-        assert_eq!(
-            poll_rx_slot_timed(
-                &ring,
-                0,
-                &mut clock,
-                NIC_WIRE_RX_TIMEOUT_NANOS,
-                2,
-                NIC_WIRE_RX_HARD_POLLS
-            ),
-            Err(NicBringupError::RxTimeout)
+        let (result, stats) = poll_rx_slot_timed(
+            &ring,
+            0,
+            &mut clock,
+            NIC_WIRE_RX_TIMEOUT_NANOS,
+            2,
+            NIC_WIRE_RX_HARD_POLLS,
         );
+        assert_eq!(result, Err(NicBringupError::RxTimeout));
         assert!(
             u64::from(clock_calls) >= NIC_WIRE_RX_TIMEOUT_NANOS / 1_000_000,
             "must keep polling for the whole time budget despite a spin guard of 2"
         );
+        assert_eq!(stats.polls, 100, "the wall-clock budget drove the wait");
+        assert_eq!(stats.wait_nanos, NIC_WIRE_RX_TIMEOUT_NANOS);
 
         let mut frozen_calls = 0u32;
         let mut frozen = || {
             frozen_calls += 1;
             0u64
         };
-        assert_eq!(
-            poll_rx_slot_timed(
-                &ring,
-                0,
-                &mut frozen,
-                NIC_WIRE_RX_TIMEOUT_NANOS,
-                2,
-                NIC_WIRE_RX_HARD_POLLS
-            ),
-            Err(NicBringupError::RxTimeout)
+        let (result, stats) = poll_rx_slot_timed(
+            &ring,
+            0,
+            &mut frozen,
+            NIC_WIRE_RX_TIMEOUT_NANOS,
+            2,
+            NIC_WIRE_RX_HARD_POLLS,
         );
+        assert_eq!(result, Err(NicBringupError::RxTimeout));
         assert!(
             frozen_calls <= 4,
             "a frozen clock must still terminate on the poll bound"
         );
+        assert_eq!(stats.polls, 2, "the frozen-clock guard bounds the polls");
+        assert_eq!(stats.wait_nanos, 0, "a frozen clock spans no nanos");
 
         // REVIEW #1415 nit 2: a slowly crawling clock (one tick per poll) is
         // neither frozen nor near the time budget, so only the hard poll cap
@@ -6203,21 +6272,21 @@ mod tests {
             crawling_calls = crawling_calls.saturating_add(1);
             crawling_calls
         };
-        assert_eq!(
-            poll_rx_slot_timed(
-                &ring,
-                0,
-                &mut crawling,
-                NIC_WIRE_RX_TIMEOUT_NANOS,
-                NIC_WIRE_RX_HARD_POLLS,
-                8
-            ),
-            Err(NicBringupError::RxTimeout)
+        let (result, stats) = poll_rx_slot_timed(
+            &ring,
+            0,
+            &mut crawling,
+            NIC_WIRE_RX_TIMEOUT_NANOS,
+            NIC_WIRE_RX_HARD_POLLS,
+            8,
         );
+        assert_eq!(result, Err(NicBringupError::RxTimeout));
         assert!(
             crawling_calls <= 9,
             "a crawling clock must be bounded by the hard poll cap, not the time budget"
         );
+        assert_eq!(stats.polls, 8, "the hard cap bounds the crawl polls");
+        assert_eq!(stats.wait_nanos, 8, "the measured wait spans 8 ticks");
     }
 
     #[test]

@@ -12069,3 +12069,39 @@ Format per entry (per `implementation-guide.md` §31):
   for slice2b live NIC-WIRE witness + UDP peer. Non-blocking nits carried
   into slice2b: record a measured ns/poll witness for the 16M cap rationale,
   and fail closed on `tsc_per_ms == 0` with a distinct reason before probing.
+
+## S16 #128 slice2b(part 1): measured RX poll/ns stats + PIT TSC calibration helper (2026-12-28)
+
+- **What:** `crates/kernel/src/net.rs`: `poll_rx_slot_timed` now returns
+  `(result, RxPollStats { polls, wait_nanos })` on every path (success,
+  timeout, ring-load error), timing the wait with the caller clock; a DD
+  success reads one extra clock edge so even a single-poll echo carries a
+  real per-poll interval. `NicWireOutcome` gains `rx_polls` and
+  `rx_wait_nanos`, accumulated across all frames (including late-echo
+  reconciliation iterations). `crates/kernel/src/cpu.rs`: added pure
+  `tsc_per_ms_from_window(ticks, elapsed_ms)` (zero-length window fails
+  closed to 0) so the guest can turn a PIT-timed TSC window into the
+  `tsc_per_ms` passed to `tsc_ticks_to_nanos` and reject 0 before probing.
+  Tests pin the deterministic host values (echo-all 8 polls/8 ms, silent
+  peer 800 polls/800 ms, injected dual drop 206 polls/206 ms, late echo
+  201/201 ms) and the helper's zero/rounding paths.
+- **Why:** REVIEW #1420 (and #1417/#1415 carry nits) require an actual
+  measured ns/poll before #128 can close the 16M hard-cap rationale; the
+  outcome previously discarded the poll count and the guest had no calibrated
+  clock source. Measuring inside the timed wait keeps boot/settle time out of
+  the per-poll figure.
+- **Alternatives:** (a) time the whole probe with an outer clock (rejected:
+  includes the 1200 ms RCTL settle, not per-poll cost); (b) compute ns/poll
+  only in the guest by wrapping the closure (rejected: timeout polls are not
+  observable outside `poll_rx_slot_timed`); (c) divide TSC in the guest
+  inline (rejected: pure helpers keep zero-window fail-closed testable on
+  host).
+- **Expected:** All prior wire outcomes unchanged except the two new fields;
+  the live NIC-WIRE witness can print `polls`, `ns`, `nspp` and refuse to
+  start when the 20 ms PIT-calibrated `tsc_per_ms` is 0.
+- **Measured:** `cargo test -p baseos-kernel --lib`: 665 passed / 1 ignored;
+  `cargo clippy -p baseos-kernel --all-targets -- -D warnings` clean;
+  `cargo fmt --all -- --check` clean. Not yet wire-complete: the guest
+  NIC-WIRE path (6-page BAR0 window, PIT-calibrated clock, UDP peer script,
+  gate + negative controls) is the next segment.
+- **Final:** committed; #128 remains active for slice2b part 2.
