@@ -47,11 +47,12 @@ use baseos_kernel::block::{
 use baseos_kernel::block::{BlockProof, RandomReadBench};
 #[cfg(not(test))]
 use baseos_kernel::cpu::{
-    cli, empty_tsc_pair, read_tsc_fenced, switch_sample_delta, tsc_delta, warm_tsc,
+    cli, empty_tsc_pair, read_tsc_fenced, switch_sample_delta, tsc_delta, tsc_ticks_to_nanos,
+    warm_tsc,
 };
 use baseos_kernel::cpu::{
     cr3_pml4_base, cr4_la57_enabled, cr4_pke_enabled, efer_nxe_enabled, read_cr3, read_cr4,
-    read_efer, write_cr3, IrqGuard,
+    read_efer, tsc_per_ms_from_window, write_cr3, IrqGuard,
 };
 use baseos_kernel::cpu::{
     install_user_code_program, map_user_code_beside_stack_from_root, user_stack_alloc_frames,
@@ -67,9 +68,10 @@ use baseos_kernel::latency::{LatencySamples, LatencyStats};
 use baseos_kernel::net::{
     find_nic, measure_service_cost, nic_irq_prepare, nic_irq_quiesce, nic_irq_target,
     pci_interrupt_line, pci_interrupt_pin, read_nic_identity, reset_device, run_loopback_burst,
-    run_loopback_irq_burst, run_loopback_probe, run_rx_disabled_drop, write_nic_line,
-    NicBringupError, NicDiscoveryError, NicIdentity, NicIrqError, NicIrqLiveWait, NicRingSpec,
-    LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS, PCI_INTERRUPT_LINE_OFFSET,
+    run_loopback_irq_burst, run_loopback_probe, run_rx_disabled_drop, run_wire_loss_probe,
+    write_nic_line, MacAddress, NicBringupError, NicDiscoveryError, NicIdentity, NicIrqError,
+    NicIrqLiveWait, NicRingSpec, LOOPBACK_FRAME_DST, NIC_RX_FLUSH_SETTLE_MS,
+    NIC_WIRE_RX_HARD_POLLS, PCI_INTERRUPT_LINE_OFFSET,
 };
 #[cfg(not(test))]
 use baseos_kernel::nvme::{
@@ -5937,6 +5939,69 @@ const NIC_IRQ_FRAMES: u32 = 8;
 #[cfg(not(test))]
 const NIC_LOSS_MAGIC: &[u8; 16] = b"BASEOS-NIC-LOSS!";
 
+/// S16 #128 slice2b: BAR0 window proven for the live wire-loss probe. Unlike
+/// the loopback probes, wire mode programs `RAL0`/`RAH0` at `0x5400` so the
+/// echoed frame (peer-swapped MACs) passes the unicast filter; six pages
+/// (`0x6000`) cover those registers and the ring registers. The
+/// `MmioWindowReader` still bounds-checks every access.
+#[cfg(not(test))]
+const NIC_WIRE_BAR0_WINDOW: u64 = 6 * PAGE_SIZE;
+
+/// MAC carried as source in the outgoing wire frame and programmed into
+/// `RAL0`/`RAH0` as the receive filter. The host UDP peer swaps src/dst, so
+/// the echo's destination is this MAC and must be accepted by that filter.
+#[cfg(not(test))]
+const NIC_WIRE_MAC: MacAddress = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+
+/// Magic at offset 14 of every wire frame payload.
+#[cfg(not(test))]
+const NIC_WIRE_MAGIC: &[u8; 16] = b"BASEOS-NIC-WIRE!";
+
+/// Frames sent by the live wire-loss probe.
+#[cfg(not(test))]
+const NIC_WIRE_FRAMES: u32 = 8;
+
+/// Drop set the host UDP peer (`tools/qemu/nic-wire.ps1`) drops: bits 2 and 5
+/// (sequence bytes 2 and 5), decimal 36. The witness requires this exact
+/// `missing_mask`, so an echo-all peer cannot manufacture the expected drops.
+#[cfg(not(test))]
+const NIC_WIRE_DROP_MASK: u32 = 0x24;
+
+/// PIT window (ms) over which the guest calibrates TSC ticks -> ns before the
+/// wire probe starts. A zero result fails closed as `tsc-uncalibrated` before
+/// any NIC register write.
+const NIC_WIRE_CAL_MS: u32 = 20;
+
+/// Fail-closed preflight verdict for the wire probe's TSC calibration (S16
+/// #128 slice2b, REVIEW #1422 risk a). A zero ticks-per-ms (incl. a zero-length
+/// window) is a distinct refusal the caller must honour before any NIC
+/// register write, so an uncalibrated clock never starts the probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WirePreflightError {
+    TscUncalibrated,
+}
+
+impl WirePreflightError {
+    #[must_use]
+    const fn token(self) -> &'static str {
+        match self {
+            Self::TscUncalibrated => "tsc-uncalibrated",
+        }
+    }
+}
+
+/// Turn a PIT-timed TSC window into the `tsc_per_ms` rate the wire probe
+/// needs, failing closed to [`WirePreflightError::TscUncalibrated`] when the
+/// rate is zero. Pure so host tests pin the zero-window/zero-ticks abort.
+fn wire_tsc_preflight(ticks: u64, elapsed_ms: u32) -> Result<u64, WirePreflightError> {
+    let per_ms = tsc_per_ms_from_window(ticks, elapsed_ms);
+    if per_ms == 0 {
+        Err(WirePreflightError::TscUncalibrated)
+    } else {
+        Ok(per_ms)
+    }
+}
+
 /// Poll bound for a single admin Identify completion.
 #[cfg(not(test))]
 const NVME_IDENTIFY_POLLS: u32 = 1_000_000;
@@ -7605,6 +7670,365 @@ unsafe fn probe_live_nic_irq<E>(
     write_nic_irq_line(result, free, emit)
 }
 
+/// S16 #128 slice2b: fail-closed live wire-probe failure (never panics).
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+enum LiveNicWireError {
+    Mcfg,
+    EcamWindow,
+    Discovery(NicDiscoveryError),
+    UnexpectedId,
+    Bar0Window,
+    Alloc,
+    Frames,
+    Bringup(NicBringupError),
+    Preflight(WirePreflightError),
+    NoPollStats,
+    FrameRelease,
+    ResetFailed,
+}
+
+#[cfg(not(test))]
+impl LiveNicWireError {
+    #[must_use]
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Mcfg => "mcfg",
+            Self::EcamWindow => "ecam-window",
+            Self::Discovery(err) => err.token(),
+            Self::UnexpectedId => "unexpected-id",
+            Self::Bar0Window => "bar0-window",
+            Self::Alloc => "alloc",
+            Self::Frames => "frames",
+            Self::Bringup(err) => err.token(),
+            Self::Preflight(err) => err.token(),
+            Self::NoPollStats => "no-poll-stats",
+            Self::FrameRelease => "frame-release",
+            Self::ResetFailed => "reset-failed",
+        }
+    }
+}
+
+/// S16 #128 slice2b: live wire-loss witness fields.
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+struct LiveNicWire {
+    attempted: u32,
+    tx: u32,
+    rx: u32,
+    missing: u32,
+    errors: u32,
+    recovered: bool,
+    polls: u32,
+    wait_nanos: u64,
+    nspp: u64,
+    cap_ns: u64,
+}
+
+/// Emit `NIC-WIRE ok=<0|1> attempted=<dec> tx=<dec> rx=<dec> missing=<dec>
+/// errors=<dec> recovered=<0|1> polls=<dec> ns=<dec> nspp=<dec> capns=<dec>
+/// free=<0|1>` (S16 #128 slice2b), or `NIC-WIRE ok=0 reason=<token>`
+/// fail-closed. `ok=1` requires the pinned e1000 run: eight attempted and
+/// transmitted frames, the exact peer-injected drop set (`missing` ==
+/// [`NIC_WIRE_DROP_MASK`]) echoed and recovered around it, no errors, nonzero
+/// measured poll/nanosecond stats and `nspp` (no 0/0), a nonzero implied
+/// 16M-poll ceiling, and every tracked DMA frame released.
+#[cfg(not(test))]
+fn write_nic_wire_line<E>(
+    result: Result<LiveNicWire, LiveNicWireError>,
+    free: NvmeFree,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    match result {
+        Ok(wire) => {
+            let expected_rx = NIC_WIRE_FRAMES - NIC_WIRE_DROP_MASK.count_ones();
+            let ok = wire.attempted == NIC_WIRE_FRAMES
+                && wire.tx == NIC_WIRE_FRAMES
+                && wire.rx == expected_rx
+                && wire.missing == NIC_WIRE_DROP_MASK
+                && wire.errors == 0
+                && wire.recovered
+                && wire.polls > 0
+                && wire.wait_nanos > 0
+                && wire.nspp > 0
+                && wire.cap_ns > 0
+                && free.ok();
+            write_str(emit, "NIC-WIRE ok=")?;
+            write_u64_dec(emit, u64::from(ok))?;
+            write_str(emit, " attempted=")?;
+            write_u64_dec(emit, u64::from(wire.attempted))?;
+            write_str(emit, " tx=")?;
+            write_u64_dec(emit, u64::from(wire.tx))?;
+            write_str(emit, " rx=")?;
+            write_u64_dec(emit, u64::from(wire.rx))?;
+            write_str(emit, " missing=")?;
+            write_u64_dec(emit, u64::from(wire.missing))?;
+            write_str(emit, " errors=")?;
+            write_u64_dec(emit, u64::from(wire.errors))?;
+            write_str(emit, " recovered=")?;
+            write_u64_dec(emit, u64::from(wire.recovered))?;
+            write_str(emit, " polls=")?;
+            write_u64_dec(emit, u64::from(wire.polls))?;
+            write_str(emit, " ns=")?;
+            write_u64_dec(emit, wire.wait_nanos)?;
+            write_str(emit, " nspp=")?;
+            write_u64_dec(emit, wire.nspp)?;
+            write_str(emit, " capns=")?;
+            write_u64_dec(emit, wire.cap_ns)?;
+            write_str(emit, " free=")?;
+            write_u64_dec(emit, u64::from(free.ok()))?;
+            write_str(emit, "\n")
+        }
+        Err(err) => {
+            write_str(emit, "NIC-WIRE ok=0 reason=")?;
+            write_str(emit, err.token())?;
+            write_str(emit, "\n")
+        }
+    }
+}
+
+/// S16 #128 slice2b: run the live wire packet-loss probe against the host UDP
+/// peer (`tools/qemu/nic-wire.ps1`), NOT PHY loopback.
+///
+/// Discovery/ECAM/identity mirror [`live_nic_ring`]; the BAR0 window is six
+/// pages ([`NIC_WIRE_BAR0_WINDOW`]) because wire mode also programs the
+/// receive-address registers `RAL0`/`RAH0`. Before any NIC register write the
+/// guest calibrates TSC against a 20 ms PIT window and fails closed with
+/// `tsc-uncalibrated` (no probe/RCTL write) when the rate is 0 (REVIEW #1422
+/// risk a). The calibrated clock feeds [`run_wire_loss_probe`] in true
+/// nanoseconds, so its wall-clock RX budget and the measured `ns`/`nspp` are
+/// real time, including the timeout waits for the peer-dropped frames (REVIEW
+/// #1422 nit 2). The probe leaves the device reset on lossy runs and the
+/// caller performs an explicit [`reset_device`], failing closed on refusal
+/// (`reset-failed`). Zero poll/nanosecond stats refuse as `no-poll-stats` so
+/// the witness can never report a 0/0 ns/poll.
+///
+/// # Safety
+/// Post-EBS only, on the boot thread; reads live `CR3` and dereferences the
+/// firmware page tables through [`phys_to_table_ptr`] (see
+/// [`live_mcfg_window`]).
+#[cfg(not(test))]
+unsafe fn live_nic_wire(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    frames: &mut ProbeRuns,
+) -> Result<LiveNicWire, LiveNicWireError> {
+    let window = unsafe { live_mcfg_window(info) }.map_err(|_| LiveNicWireError::Mcfg)?;
+    let root = KernelRoot::new(cr3_pml4_base(read_cr3()));
+    let lookup = |base| phys_to_table_ptr(info, base);
+    // SAFETY: same active-root reader as `live_nic_ring`.
+    let Some(ecam_window) = (unsafe {
+        IdentityReadWindow::from_kernel_root(&root, window.base, ECAM_BUS_STRIDE, lookup)
+    }) else {
+        return Err(LiveNicWireError::EcamWindow);
+    };
+    let ecam = EcamWindowReader::new(window, IdentityReadPhys::new(ecam_window));
+    let function = find_nic(&ecam).map_err(LiveNicWireError::Discovery)?;
+    if !function.is_e1000() {
+        return Err(LiveNicWireError::UnexpectedId);
+    }
+    // SAFETY: same active-root reader; six pages cover RAL0/RAH0 at 0x5400
+    // plus the ring registers.
+    let Some(bar0) = (unsafe {
+        IdentityWindow::from_kernel_root(&root, function.bar0, NIC_WIRE_BAR0_WINDOW, lookup)
+    }) else {
+        return Err(LiveNicWireError::Bar0Window);
+    };
+    let Some(mut mmio) =
+        MmioWindowReader::new(function.bar0, NIC_WIRE_BAR0_WINDOW, IdentityPhys::new(bar0))
+    else {
+        return Err(LiveNicWireError::Bar0Window);
+    };
+
+    // Calibrate BEFORE any NIC register write (REVIEW #1422 risk a): a zero
+    // rate refuses here, so the uncalibrated path never touches the device.
+    let cal_start = unsafe { read_tsc_fenced() };
+    wait_pit_ms(NIC_WIRE_CAL_MS);
+    let cal_end = unsafe { read_tsc_fenced() };
+    let tsc_per_ms = match wire_tsc_preflight(cal_end.saturating_sub(cal_start), NIC_WIRE_CAL_MS) {
+        Ok(rate) => rate,
+        Err(err) => return Err(LiveNicWireError::Preflight(err)),
+    };
+
+    let Some(tx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicWireError::Alloc);
+    };
+    let Some(rx_ring_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicWireError::Alloc);
+    };
+    let Some(tx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicWireError::Alloc);
+    };
+    let Some(rx_frame_phys) = frames.alloc(alloc, 1) else {
+        return Err(LiveNicWireError::Alloc);
+    };
+
+    // SAFETY: same active-root reader; each frame is proven identity +
+    // writable so its physical DMA base is also a valid VA of the same bytes.
+    let Some(tx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicWireError::Frames);
+    };
+    let Some(rx_ring_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_ring_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicWireError::Frames);
+    };
+    let Some(tx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, tx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicWireError::Frames);
+    };
+    let Some(rx_frame_win) =
+        (unsafe { IdentityWindow::from_kernel_root(&root, rx_frame_phys, PAGE_SIZE, lookup) })
+    else {
+        return Err(LiveNicWireError::Frames);
+    };
+
+    let tx_spec = NicRingSpec::from_frame(tx_ring_win, tx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicWireError::Bringup)?;
+    let rx_spec = NicRingSpec::from_frame(rx_ring_win, rx_ring_phys, PAGE_SIZE)
+        .map_err(LiveNicWireError::Bringup)?;
+
+    // SAFETY: each window proved the whole page identity-mapped writable RAM
+    // the allocator just handed out exclusively, so a page-length slice at
+    // VA == PA cannot alias or fault.
+    let tx_ring = unsafe {
+        core::slice::from_raw_parts_mut(tx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX ring.
+    let rx_ring = unsafe {
+        core::slice::from_raw_parts_mut(rx_ring_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the TX frame.
+    let tx_frame = unsafe {
+        core::slice::from_raw_parts_mut(tx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    // SAFETY: as above for the RX frame.
+    let rx_frame = unsafe {
+        core::slice::from_raw_parts_mut(rx_frame_win.base() as *mut u8, PAGE_SIZE as usize)
+    };
+    if tx_ring.as_ptr() as u64 != tx_ring_win.base()
+        || rx_ring.as_ptr() as u64 != rx_ring_win.base()
+        || tx_frame.as_ptr() as u64 != tx_frame_win.base()
+        || rx_frame.as_ptr() as u64 != rx_frame_win.base()
+    {
+        return Err(LiveNicWireError::Frames);
+    }
+    tx_ring.fill(0);
+    rx_ring.fill(0);
+    rx_frame.fill(0);
+    tx_frame.fill(0xA5);
+    tx_frame[..6].copy_from_slice(LOOPBACK_FRAME_DST.as_bytes());
+    tx_frame[6..12].copy_from_slice(NIC_WIRE_MAC.as_bytes());
+    tx_frame[12] = 0x08;
+    tx_frame[14..14 + NIC_WIRE_MAGIC.len()].copy_from_slice(NIC_WIRE_MAGIC);
+
+    let clock_base = unsafe { read_tsc_fenced() };
+    let mut clock = || {
+        let now = unsafe { read_tsc_fenced() };
+        tsc_ticks_to_nanos(now.saturating_sub(clock_base), tsc_per_ms)
+    };
+    let mut settle = || {
+        wait_pit_ms(NIC_RX_FLUSH_SETTLE_MS);
+    };
+    let outcome = match run_wire_loss_probe(
+        &mut mmio,
+        NIC_WIRE_MAC,
+        tx_spec,
+        tx_ring,
+        tx_frame_phys,
+        tx_frame,
+        NIC_RING_FRAME_LEN,
+        rx_spec,
+        rx_ring,
+        rx_frame_phys,
+        &*rx_frame,
+        NIC_RING_RX_BUFFER_LEN,
+        NIC_WIRE_MAGIC,
+        NIC_WIRE_FRAMES,
+        &mut clock,
+        &mut settle,
+        NIC_RING_POLLS,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => match reset_device(&mut mmio) {
+            Ok(()) => return Err(LiveNicWireError::Bringup(err)),
+            Err(_) => return Err(LiveNicWireError::ResetFailed),
+        },
+    };
+    if reset_device(&mut mmio).is_err() {
+        return Err(LiveNicWireError::ResetFailed);
+    }
+    if outcome.rx_polls == 0 || outcome.rx_wait_nanos == 0 {
+        return Err(LiveNicWireError::NoPollStats);
+    }
+    let nspp = outcome.rx_wait_nanos / u64::from(outcome.rx_polls);
+    let cap_ns = u64::from(NIC_WIRE_RX_HARD_POLLS).saturating_mul(nspp);
+    if nspp == 0 || cap_ns == 0 {
+        return Err(LiveNicWireError::NoPollStats);
+    }
+    Ok(LiveNicWire {
+        attempted: outcome.attempted,
+        tx: outcome.tx_ok,
+        rx: outcome.rx_ok,
+        missing: outcome.missing_mask,
+        errors: outcome.errors,
+        recovered: outcome.recovered,
+        polls: outcome.rx_polls,
+        wait_nanos: outcome.rx_wait_nanos,
+        nspp,
+        cap_ns,
+    })
+}
+
+/// S16 #128 slice2b: drive [`live_nic_wire`] under a frame tracker and always
+/// return the DMA frames afterwards. A `ResetFailed` leaks the frames
+/// fail-closed; a successful probe whose frames did not all come back becomes
+/// [`LiveNicWireError::FrameRelease`].
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_wire`]).
+#[cfg(not(test))]
+unsafe fn live_nic_wire_probe(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+) -> (Result<LiveNicWire, LiveNicWireError>, NvmeFree) {
+    let before = alloc.free_pages();
+    let mut frames = ProbeRuns::new();
+    let mut result = unsafe { live_nic_wire(info, alloc, &mut frames) };
+    if matches!(result, Err(LiveNicWireError::ResetFailed)) {
+        let free = NvmeFree {
+            before,
+            after: alloc.free_pages(),
+            frames: frames.len,
+            released: false,
+        };
+        return (result, free);
+    }
+    let free = release_probe_frames(alloc, &mut frames, before);
+    if result.is_ok() && !free.ok() {
+        result = Err(LiveNicWireError::FrameRelease);
+    }
+    (result, free)
+}
+
+/// S16 #128 slice2b: emit the live `NIC-WIRE` witness (see
+/// [`live_nic_wire`]).
+///
+/// # Safety
+/// Post-EBS only, on the boot thread (see [`live_nic_wire`]).
+#[cfg(not(test))]
+unsafe fn probe_live_nic_wire<E>(
+    info: &BootInfo,
+    alloc: &mut FrameAllocator,
+    emit: &mut impl FnMut(u8) -> Result<(), E>,
+) -> Result<(), E> {
+    let (result, free) = unsafe { live_nic_wire_probe(info, alloc) };
+    write_nic_wire_line(result, free, emit)
+}
+
 /// UEFI entry point: marker, memory-map + framebuffer fill, summary,
 /// `ExitBootServices`, kernel handoff + CPU bring-up, park.
 ///
@@ -7904,6 +8328,19 @@ pub extern "efiapi" fn efi_main(image_handle: *const (), system_table: *const u8
                 // `NIC-HW ok=1 ... vid=0x8086 did=0x100e ...`; every refusal
                 // names its fail-closed class.
                 let _ = probe_live_nic::<Infallible>(&info, &mut emit);
+                // S16 #128 slice2b: live wire packet-loss probe against the
+                // host UDP peer (no PHY loopback). MUST run BEFORE the loopback
+                // probes below: QEMU's 82540EM keeps BMCR.LOOPBACK set across
+                // CTRL.RST, so later loopback probes would turn this into an
+                // internal echo (missing=0, fail-closed on the gate) rather
+                // than external wire evidence. Calibrates TSC over a 20 ms PIT
+                // window, fails closed before any NIC register write on a zero
+                // rate, runs eight frames with the peer dropping seqs {2,5},
+                // and reports measured polls/ns/ns-per-poll plus the implied
+                // 16M-poll cap. Emits `NIC-WIRE ok=1 ... free=1` only when the
+                // exact drop mask echoed and recovered and every DMA frame came
+                // back; any refusal prints `ok=0 reason=<token>`.
+                let _ = probe_live_nic_wire::<Infallible>(&info, &mut alloc, &mut emit);
                 // S16 slice5m: allocate TX/RX rings + frames from the same
                 // threaded allocator, mint ring specs from per-frame identity
                 // windows, settle the RCTL flush timer on the PIT, and run
@@ -12599,6 +13036,116 @@ mod tests {
         assert!(
             panic_quiesce < park,
             "panic quiesce must run before the hlt park loop"
+        );
+    }
+
+    /// S16 #128 slice2b (REVIEW #1422 risk a): the TSC preflight must fail
+    /// closed with a distinct `tsc-uncalibrated` token on a zero rate (zero
+    /// ticks or a zero-length PIT window), and pass a nonzero rate through.
+    /// This is the negative-control core: the live path calls this before any
+    /// NIC register write, so a zero rate can never start the probe/RCTL.
+    #[test]
+    fn wire_tsc_preflight_fails_closed_on_zero_rate() {
+        assert_eq!(
+            wire_tsc_preflight(0, NIC_WIRE_CAL_MS),
+            Err(WirePreflightError::TscUncalibrated),
+            "zero ticks must refuse as tsc-uncalibrated"
+        );
+        assert_eq!(
+            wire_tsc_preflight(1_000_000, 0),
+            Err(WirePreflightError::TscUncalibrated),
+            "a zero-length calibration window must refuse as tsc-uncalibrated"
+        );
+        assert_eq!(
+            wire_tsc_preflight(19, NIC_WIRE_CAL_MS),
+            Err(WirePreflightError::TscUncalibrated),
+            "a sub-ms rate truncating to zero must refuse"
+        );
+        assert_eq!(wire_tsc_preflight(1_000_000, 20), Ok(50_000));
+        assert_eq!(
+            WirePreflightError::TscUncalibrated.token(),
+            "tsc-uncalibrated"
+        );
+    }
+
+    /// S16 #128 slice2b (REVIEW #1422 risks a/b/c): pin the live wire path
+    /// source-side. Six-page BAR0 window; PIT TSC calibration + preflight
+    /// BEFORE the probe (and hence before any NIC register write); no PHY
+    /// loopback; explicit reset after the probe; zero poll/ns stats refuse as
+    /// `no-poll-stats`; the witness carries the measured polls/ns/nspp/capns
+    /// fields the gate pins and the tsc-uncalibrated token is reachable.
+    #[test]
+    fn live_nic_wire_preflight_peer_and_measurement_are_structural() {
+        const SRC: &str = include_str!("main.rs");
+        assert!(
+            SRC.contains(concat!(
+                "const NIC_WIRE_BAR0_WINDOW: u64 = 6 * ",
+                "PAGE_SIZE;"
+            )),
+            "the wire probe must prove six BAR0 pages to cover RAL0/RAH0"
+        );
+        let func = SRC
+            .find(concat!("unsafe fn ", "live_nic_wire("))
+            .expect("live_nic_wire must exist");
+        let rest = &SRC[func..];
+        let wrap_at = rest
+            .find(concat!("unsafe fn ", "live_nic_wire_probe("))
+            .expect("the live_nic_wire_probe wrapper must exist");
+        let body = &rest[..wrap_at];
+        let cal = body
+            .find(concat!("wait_pit_ms(NIC_WIRE_", "CAL_MS)"))
+            .expect("the live wire path must calibrate TSC over a PIT window");
+        let preflight = body
+            .find(concat!("wire_tsc_", "preflight("))
+            .expect("the live wire path must run the fail-closed preflight");
+        let probe = body
+            .find(concat!("run_wire_", "loss_probe("))
+            .expect("the live wire path must run the wire loss probe");
+        assert!(
+            cal < preflight && preflight < probe,
+            "PIT calibration -> preflight must precede the probe (no RCTL write on zero rate)"
+        );
+        assert!(
+            !body.contains(concat!("enable_phy_", "loopback")),
+            "wire mode must not use PHY loopback (external peer only)"
+        );
+        assert!(
+            body.contains(concat!("if reset_device(&mut ", "mmio).is_err()")),
+            "the live wire path must explicitly reset and fail closed after the probe"
+        );
+        assert!(
+            body.contains(concat!("LiveNicWireError::NoPoll", "Stats")),
+            "zero poll/ns stats must fail closed instead of reporting 0/0"
+        );
+        let witness = SRC
+            .split(concat!("\"NIC-", "WIRE ok=\""))
+            .nth(1)
+            .expect("the NIC-WIRE witness must be emitted");
+        for field in [
+            " attempted=",
+            " tx=",
+            " rx=",
+            " missing=",
+            " errors=",
+            " recovered=",
+            " polls=",
+            " ns=",
+            " nspp=",
+            " capns=",
+            " free=",
+        ] {
+            assert!(
+                witness.contains(field),
+                "the NIC-WIRE witness must carry the {field} field"
+            );
+        }
+        assert!(
+            SRC.contains(concat!("NIC_WIRE_DROP_MASK.", "count_ones()")),
+            "the expected echo count must be derived from the structural drop mask"
+        );
+        assert!(
+            SRC.contains(concat!("\"tsc-", "uncalibrated\"")),
+            "the tsc-uncalibrated fail-closed token must stay reachable"
         );
     }
 }

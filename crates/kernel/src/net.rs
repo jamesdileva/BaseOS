@@ -2652,8 +2652,10 @@ pub const NIC_WIRE_RX_HARD_POLLS: u32 = 16_000_000;
 
 /// Measured cost of one [`poll_rx_slot_timed`] wait (S16 #128 slice2b).
 ///
-/// `polls` counts descriptor loads in the wait (including the poll that found
-/// `DD`), and `wait_nanos` is the caller-clock delta across the same wait.
+/// `polls` counts completed descriptor loads in the wait (including the poll
+/// that found `DD`; a ring-load error returns the count of prior completed
+/// loads without counting the failed one), and `wait_nanos` is the caller-clock
+/// delta across the same wait.
 /// The wire outcome accumulates both so the live witness can report the
 /// measured `ns/poll` and compare the 100 ms budget against the 16M hard cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -141,6 +141,7 @@ $nloss = Get-Pat "nicLossPat"
 $ndrop = Get-Pat "nicDropPat"
 $ncost = Get-Pat "nicCostPat"
 $nirq = Get-Pat "nicIrqPat"
+$nwire = Get-Pat "nicWirePat"
 $ni = Get-Pat "nvmeIoPat"
 $nw = Get-Pat "nvmeWritePat"
 $nt = Get-Pat "nvmeThruPat"
@@ -425,6 +426,16 @@ if (($ncost -notlike '*NIC-COST ok=1 model=service *') -or (-not $ncost.Contains
 # Literal space after `ok=1` stops `ok=10`; `(\s|$)` ends the line.
 if (($nirq -notlike '*NIC-IRQ ok=1 *') -or (-not $nirq.Contains('raw=0x10b[ \t]line=11[ \t]pin=1[ \t]vec=43')) -or (-not $nirq.Contains('tx=8[ \t]rx=8[ \t]lost=0[ \t]comp=8[ \t]sp=0[ \t]polls=[1-9]\d*[ \t]free=1(\s|$)'))) {
   Write-Output "GATE TEST FAIL (NIC-IRQ pattern missing ok=1/raw=0x10b/line=11/pin=1/vec=43/tx=8/rx=8/lost=0/comp=8/sp=0/polls>0/free=1 tightening: $nirq)"
+  exit 1
+}
+# S16 #128 slice2b (REVIEW #1422): the live wire-loss gate must pin the exact
+# peer-injected drop set (missing=36, rx=6 recovered=1), all eight attempted
+# and transmitted, no errors, nonzero measured polls/ns/nspp AND the implied
+# 16M-poll cap ceiling (capns), plus frame release. A value-only positive with
+# zero nspp/capns, an echo-all peer (missing=0), a silent peer, or an
+# uncalibrated-clock fail-closed line must all fail.
+if (($nwire -notlike '*NIC-WIRE ok=1 *') -or (-not $nwire.Contains('attempted=8[ \t]tx=8[ \t]rx=6[ \t]missing=36[ \t]errors=0[ \t]recovered=1')) -or (-not $nwire.Contains('polls=[1-9]\d*[ \t]ns=[1-9]\d*[ \t]nspp=[1-9]\d*[ \t]capns=[1-9]\d*[ \t]free=1(\s|$)'))) {
+  Write-Output "GATE TEST FAIL (NIC-WIRE pattern missing ok=1/attempted=8/tx=8/rx=6/missing=36/errors=0/recovered=1/polls>0/ns>0/nspp>0/capns>0/free=1 tightening: $nwire)"
   exit 1
 }
 # S13 slice5b (board #98): the live I/O gate must bind ok=1 to a real Read on
@@ -807,6 +818,25 @@ $cases = @(
   @("NIRQ-notfree", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=0`n", $false, "unreleased frames fail"),
   @("NIRQ-ten", $nirq, "NIC-IRQ ok=10 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "ok=10 fails"),
   @("NIRQ-split", $nirq, "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8`n lost=0 comp=8 sp=0 polls=19716 free=1`n", $false, "newline-split fails"),
+  @("NWIRE-good", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $true, "live UDP-peer wire-loss witness passes"),
+  @("NWIRE-ok0", $nwire, "NIC-WIRE ok=0 reason=rx-timeout`n", $false, "ok=0 fails fail-closed"),
+  @("NWIRE-tsc0", $nwire, "NIC-WIRE ok=0 reason=tsc-uncalibrated`n", $false, "zero TSC calibration aborts fail-closed before any probe/RCTL write"),
+  @("NWIRE-nopoll", $nwire, "NIC-WIRE ok=0 reason=no-poll-stats`n", $false, "zero poll/ns stats abort fail-closed (no 0/0 nspp)"),
+  @("NWIRE-att7", $nwire, "NIC-WIRE ok=1 attempted=7 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "short attempted count fails"),
+  @("NWIRE-tx7", $nwire, "NIC-WIRE ok=1 attempted=8 tx=7 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "missing TX completion fails"),
+  @("NWIRE-rx8", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=8 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "unexpected RX count fails"),
+  @("NWIRE-miss0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=0 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "an echo-all peer (missing=0) is not the injected-loss witness"),
+  @("NWIRE-miss255", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=0 missing=255 errors=0 recovered=0 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "a silent peer is not the injected-loss witness"),
+  @("NWIRE-rec0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=0 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "no recovery after the drop fails"),
+  @("NWIRE-err1", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=1 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "nonzero errors fails"),
+  @("NWIRE-polls0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=0 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "zero polls (no measured cost) fails"),
+  @("NWIRE-ns0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=0 nspp=50 capns=800000000 free=1`n", $false, "zero ns fails"),
+  @("NWIRE-nspp0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=0 capns=0 free=1`n", $false, "zero nspp (0/0 floor) fails"),
+  @("NWIRE-capns0", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=0 free=1`n", $false, "zero implied 16M-poll ceiling fails"),
+  @("NWIRE-nonspp", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 capns=800000000 free=1`n", $false, "missing nspp fails"),
+  @("NWIRE-notfree", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=0`n", $false, "unreleased frames fails"),
+  @("NWIRE-ten", $nwire, "NIC-WIRE ok=10 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "ok=10 fails"),
+  @("NWIRE-split", $nwire, "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1`n polls=4000000 ns=200000000 nspp=50 capns=800000000 free=1`n", $false, "newline-split fails"),
   @("IO-good", $ni, "NVME-IO ok=1 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $true, "live I/O Read on qid 1 with seeded magic passes"),
   @("IO-ok0", $ni, "NVME-IO ok=0 qid=1 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "ok=0 fails fail-closed"),
   @("IO-qid0", $ni, "NVME-IO ok=1 qid=0 lba=0 nlb=1 magic=BASEOS-NVME-IO!`n", $false, "admin/invalid qid 0 fails"),

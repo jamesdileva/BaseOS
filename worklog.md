@@ -12105,3 +12105,64 @@ Format per entry (per `implementation-guide.md` Â§31):
   NIC-WIRE path (6-page BAR0 window, PIT-calibrated clock, UDP peer script,
   gate + negative controls) is the next segment.
 - **Final:** committed; #128 remains active for slice2b part 2.
+
+## S16 #128 slice2b(part 2): live NIC-WIRE witness + host UDP L2 peer + gate (2026-12-28)
+
+- **What:** Wired the live wire-loss witness end to end. `crates/boot-uefi`:
+  added `NIC_WIRE_BAR0_WINDOW = 6 * PAGE_SIZE` (covers `RAL0`/`RAH0` at
+  `0x5400`), `NIC_WIRE_MAC`/`NIC_WIRE_MAGIC`/`NIC_WIRE_FRAMES=8`/
+  `NIC_WIRE_DROP_MASK=0x24`, pure fail-closed `wire_tsc_preflight`
+  (`tsc-per-ms == 0` -> distinct `tsc-uncalibrated` before any NIC register
+  write; 20 ms PIT TSC window), and `live_nic_wire` which discovers the e1000,
+  proves the six-page BAR0 window, allocates the four DMA frames, calibrates
+  TSC, feeds `run_wire_loss_probe` a true nanosecond clock, explicitly
+  `reset_device`s and fails closed on refusal, and rejects zero poll/ns stats
+  (`no-poll-stats`) or zero `nspp`. Emits `NIC-WIRE ok=... attempted= tx= rx=
+  missing= errors= recovered= polls= ns= nspp= capns= free=`. The witness runs
+  BEFORE the PHY-loopback probes because QEMU's 82540EM keeps `BMCR.LOOPBACK`
+  across `CTRL.RST`; the exact `missing=36` gate makes a leftover-loopback echo
+  (`missing=0`) fail closed instead of false-passing. `crates/kernel/src/net.rs`:
+  corrected the `RxPollStats` doc nit (polls counts completed descriptor loads;
+  a ring-load error does not count the failed load). `tools/qemu/nic-wire.ps1`:
+  new host UDP L2 peer that receives raw frames from QEMU's socket netdev, swaps
+  src/dst MACs, drops the injected seqs {2,5}, echoes the rest, and logs counts.
+  `tools/qemu/boot-uefi.ps1`: e1000 now uses
+  `-netdev socket,udp=...` to that peer, starts/cleans it per run, and gates
+  `NIC-WIRE` on attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1
+  polls/ns/nspp/capns nonzero free=1. `tools/qemu/test-boot-uefi-gates.ps1`:
+  pattern lock + 17 negative controls (ok=0, `tsc-uncalibrated`,
+  `no-poll-stats`, echo-all missing=0, silent peer, recovered=0, errors=1,
+  zero polls/ns/nspp/capns, unreleased frames, ok=10, newline-split).
+- **Why:** REVIEW #1422 requires the live drop/timeout arm to be genuinely
+  external (host UDP peer, not only BMCR loopback), a fail-closed distinct
+  token for `tsc_per_ms == 0` before any probe/RCTL write, no 0/0 `nspp`, and a
+  measured `nspp` plus implied 16M-poll ceiling to justify
+  `NIC_WIRE_RX_HARD_POLLS` from real data instead of assertion.
+- **Alternatives:** (a) Run NIC-WIRE after the loopback probes and clear BMCR
+  loopback first (rejected this slice: ordering before any loopback arm is the
+  minimal end-to-end change, and the gate's missing=36 catches leftover
+  loopback); (b) write BMCR=0 unconditionally to clear loopback (rejected:
+  read-modify-write semantics/link risk, and QEMU's PHY state is unnecessary
+  when no loopback bit was ever set yet); (c) derive nspp only from immediate
+  echoes (rejected per REVIEW #1422 nit 2; the probe accumulates the two 100 ms
+  timeout waits too).
+- **Expected:** Live QEMU run reaches `NIC-WIRE ok=1 ... missing=36
+  recovered=1`, peer logs 8 received / 6 echoed / 2 dropped, and the gate
+  prints `UEFI BOOT PASS`; uncalibrated/zero-stat paths emit `ok=0 reason=`
+  and fail the gate via the added negative controls.
+- **Measured:** `cargo test -p baseos-boot-uefi`: 96 passed; `cargo test -p
+  baseos-kernel --lib`: 665 passed / 1 ignored; gate control
+  `test-boot-uefi-gates.ps1`: 397/397; `cargo clippy -p baseos-boot-uefi
+  --target x86_64-unknown-uefi -- -D warnings` and kernel `--all-targets`
+  clean; `cargo fmt --all -- --check` clean. Live QEMU (q35 + e1000 + socket
+  UDP peer, 30 s budget): `NIC wire peer: received=8 echoed=6 dropped=2
+  seqs=0..7`; `NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0
+  recovered=1 polls=43715 ns=279203715 nspp=6386 capns=102176000000 free=1`;
+  `UEFI BOOT PASS`.
+- **Decision:** Measured `ns/poll = 6386` gives an implied 16M-poll ceiling of
+  ~102.2 s (`capns=102176000000`), while the 100 ms RX budget costs
+  ~15,660 polls — more than three orders of magnitude below
+  `NIC_WIRE_RX_HARD_POLLS`, so the hard cap terminates a crawling clock long
+  after the real time budget without truncating legitimately slow peers.
+- **Final:** committed; #128 remains active for the final close-out review /
+  facts update.

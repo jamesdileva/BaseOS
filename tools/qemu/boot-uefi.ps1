@@ -124,6 +124,23 @@ $espFat = $esp -replace "\\", "/"
 $ovmfQemu = $ovmf -replace "\\", "/"
 $varsQemu = $varsFd -replace "\\", "/"
 $serialQemu = $serialLog -replace "\\", "/"
+
+# S16 #128 slice2b: start the host UDP L2 peer BEFORE QEMU so the live NIC-WIRE
+# probe reaches an external wire (not PHY loopback). QEMU's socket netdev sends
+# raw Ethernet frames to PeerPort and receives echoed frames on LocalPort; the
+# peer swaps the MAC pair and drops the injected seq set (0x24 = seqs 2,5).
+$nicPeerPort = 24000 + (Get-Random -Minimum 0 -Maximum 2000)
+$nicLocalPort = $nicPeerPort + 2000
+$peerScript = Join-Path $PSScriptRoot "nic-wire.ps1"
+$peerLog = Join-Path $logAbs "nic-wire-peer.log"
+if (Test-Path -LiteralPath $peerLog) { Remove-Item -LiteralPath $peerLog -Force }
+$peerProc = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $peerScript,
+  "-PeerPort", $nicPeerPort, "-LocalPort", $nicLocalPort,
+  "-DropMask", 36, "-FrameCount", 8, "-TimeoutSec", ($TimeoutSec + 20),
+  "-LogPath", $peerLog) -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 500
+
 $qemuArgs = @(
   "-display", "none",
   "-accel", $Accel,
@@ -141,9 +158,11 @@ $qemuArgs = @(
   "-device", "nvme,serial=baseos,drive=nvmedisk",
   # S16 slice3b: a real e1000 (82540EM, vid=0x8086 did=0x100e) on the PCIe root
   # complex so the live NIC probe must locate it over the MCFG ECAM window and
-  # read STATUS through an identity-proven BAR0 window. A user-mode netdev keeps
-  # the emulated device fully instantiated; the slice reads identity only.
-  "-netdev", "user,id=nic0",
+  # read STATUS through an identity-proven BAR0 window. S16 #128 slice2b: the
+  # netdev is a socket UDP wire to the host peer above, so NIC-WIRE drives real
+  # external-wire frames; all earlier loopback probes are PHY-internal and
+  # unaffected by the backend.
+  "-netdev", ("socket,id=nic0,udp=127.0.0.1:" + $nicPeerPort + ",localaddr=127.0.0.1:" + $nicLocalPort),
   "-device", "e1000,netdev=nic0",
   "-serial", ("file:" + $serialQemu),
   "-no-reboot"
@@ -158,6 +177,11 @@ Start-Sleep -Seconds $TimeoutSec
 if (-not $proc.HasExited) {
   Stop-Process -Id $proc.Id -Force
   $proc.WaitForExit(5000) | Out-Null
+}
+if (-not $peerProc.HasExited) { [void]$peerProc.WaitForExit(3000) }
+if (-not $peerProc.HasExited) { Stop-Process -Id $peerProc.Id -Force }
+if (Test-Path -LiteralPath $peerLog) {
+  Write-Output ("NIC wire peer: " + (Get-Content -LiteralPath $peerLog | Select-Object -Last 1))
 }
 
 $size = 0
@@ -542,6 +566,16 @@ if ($serialText -and $serialText.Contains($marker)) {
   # every DMA frame. Value gate: literal space after `ok=1` stops `ok=10`;
   # raw/line/pin/vec pin the real e1000 route; `(\s|$)` ends the line.
   $nicIrqPat = "NIC-IRQ ok=1 raw=0x10b[ \t]line=11[ \t]pin=1[ \t]vec=43[ \t]tx=8[ \t]rx=8[ \t]lost=0[ \t]comp=8[ \t]sp=0[ \t]polls=[1-9]\d*[ \t]free=1(\s|$)"
+  # S16 #128 slice2b (REVIEW #1422): the live wire-loss probe must reach the
+  # external host UDP peer (no PHY loopback), drop exactly the injected peer set
+  # (missing=36 = 0x24), echo/recover around it (attempted=8 tx=8 rx=6
+  # recovered=1), report no errors, and emit nonzero measured poll/ns/ns-per-poll
+  # AND the implied 16M-poll cap ceiling (capns) so the hard-cap rationale is
+  # backed by a real guest measurement. Value gate: literal space after `ok=1`
+  # stops `ok=10`; `missing=36 rx=6 recovered=1` forbids an echo-all peer or a
+  # silent peer from passing; nonzero `polls`/`ns`/`nspp`/`capns` forbid 0/0;
+  # `free=1(\s|$)` ends the line and pins frame release.
+  $nicWirePat = "NIC-WIRE ok=1 attempted=8[ \t]tx=8[ \t]rx=6[ \t]missing=36[ \t]errors=0[ \t]recovered=1[ \t]polls=[1-9]\d*[ \t]ns=[1-9]\d*[ \t]nspp=[1-9]\d*[ \t]capns=[1-9]\d*[ \t]free=1(\s|$)"
   # S16 residual (board #128): a deliberate live loss-injection burst whose
   # expected magic differs from the looped-back frame must witness the
   # content-mismatch counting path on real hardware. Value gate: literal space
@@ -761,6 +795,7 @@ if ($serialText -and $serialText.Contains($marker)) {
       $hasNicRing = [regex]::IsMatch($serialText, $nicRingPat)
       $hasNicSvc = [regex]::IsMatch($serialText, $nicSvcPat)
       $hasNicIrq = [regex]::IsMatch($serialText, $nicIrqPat)
+      $hasNicWire = [regex]::IsMatch($serialText, $nicWirePat)
       $hasNicLoss = [regex]::IsMatch($serialText, $nicLossPat)
       $hasNicDrop = [regex]::IsMatch($serialText, $nicDropPat)
       $hasNicCost = [regex]::IsMatch($serialText, $nicCostPat)
@@ -823,6 +858,7 @@ if ($serialText -and $serialText.Contains($marker)) {
     @("NIC-COST", $hasNicCost),
     @("NIC-LOSS", $hasNicLoss),
     @("NIC-DROP", $hasNicDrop),
+    @("NIC-WIRE", $hasNicWire),
     @("NVME-IO", $hasNvmeIo),
     @("NVME-WRITE", $hasNvmeWrite), @("NVME-THRU", $hasNvmeThru),
     @("NVME-RAND", $hasNvmeRand),
@@ -844,7 +880,7 @@ if ($serialText -and $serialText.Contains($marker)) {
    $missingGates = @($gateChecks | Where-Object { -not $_[1] } | ForEach-Object { $_[0] })
    if ($missingGates.Count -eq 0) {
     Write-Output ("Boot summary: FOUND (" + $bootinfo + " + " + $memmap + " + " + $notrunc + " + " + $mapsize + " + " + $descsize + " + " +
-      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-RAND ok=1 n=16 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + NIC-HW ok=1 vid=0x8086 did=0x100e + NIC-RING ok=1 tx=1 rx=1 err=0 frames=4 free=1 + NIC-SVC ok=1 tx=8 rx=8 lost=0 err=0 frames=4 free=1 + NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=nonzero free=1 + NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1 + NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
+      "budget ok + $fb + $gop + $ebs + $kernel + $framealloc + $paging + $perm + GUARD ok=1 passed=7/7 + USER ok=1 passed=9/9 + $permaudit + $permaudit2 + RMBZ ok=1 viol + THREAD ok=1 + THREAD-RUN id=2 + THREAD-CS ok=1 iter=16 + THREAD-SAVE ok=1 + THREAD-PONG ok=1 + THREAD-PONG-RUN id=1 + SCHED-SWITCH ok=1 from=1 to=2 + SWITCH-LAT ok=1 count=16 + SCHED-EXIT ok=1 + SCHED-JOIN ok=1 + SCHED-STAT ok=1 + SCHED-FAIR ok=1 + SCHED-TRACE ok=1 + SCHED-TRACE-X ok=1 + SCHED-TICK ok=1 + TICK ok=1 + STI ok=1 + IRQSTACK ok=1 + THREAD-JUMP ok=1 id=2 + THREAD-JUMP-RUN id=2 + THREAD-JUMP ok=0 id=0 + no REFUSAL-FAIL + CHAIN hop=2/3/1 + CHAIN ok=1 chain=1231 + CHAIN-CURSOR ok=1 legs=3 + PF ok=1 vector=14 + PFUS ok=1 us=0 w=0 p=0 + PFCPL ok=1 us=1 cpl=3 + PFFRAME ok=1 cs=0x1b ec=0x15 + TRYSTORE low=0 high=1 lcode=0x0 hcode=0x3 rok=1 + TRYSTORE-NMI ok=1 nmi=0 mce=0 idtr=1 + OWNEDPT ok=1 stage=0 re=1 + CR3GATE ok=1 if=0 + UMAP ok=1 usplit=0 + UCODE ok=1 stage=0 + SYSCALL ok=1 n=2 ret=1 + SYSCALL ok=0 n=99 ret=-1(wire) + SYSCALL ok=1 n=1 ret=1 + SYSCALL ok=1 n=3 ret=5 + SYSCALL ok=1 n=4 ret=5 + SENDPROOF ok=1 bytes=5 from=1 + USTACK ok=1 label=valid + PROC ok=1 spawned=2 terminated=2 released=4 freed=5 roots=2 + IPC ok=1 delivered=1 bytes=5 frames=2 full=1 self=1 unknown=1 term=3 + BLOCK ok=1 rd=25 wr=1 q=8 + BLOCK-LAT ok=1 n=16 + BLOCK-THRU ok=1 n=16 + NVME ok=1            src=fixture bdf=24 + RSDP ok=1 phys/rev + MCFG ok=1 base/seg/bus + NVME-HW ok=1 stage=identify vid=0x1b36    sn=baseos + NVME-IO ok=1 qid=1 lba=0 + NVME-WRITE ok=1 lba=1 + NVME-THRU ok=1 n=32 + NVME-RAND ok=1 n=16 + NVME-FREE ok=1 + BLOCK-LIVE ok=1 rd=25 wr=1 q=8 + BLOCK-LIVE-LAT ok=1 n=16 + NIC-HW ok=1 vid=0x8086 did=0x100e + NIC-RING ok=1 tx=1 rx=1 err=0 frames=4 free=1 + NIC-SVC ok=1 tx=8 rx=8 lost=0 err=0 frames=4 free=1 + NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=nonzero free=1 + NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1 + NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1 + NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls/ns/nspp/capns=nonzero free=1 + TR ok=1 sel=0x28 + no TR ok=0 + $exc)")
     Write-Output "UEFI BOOT PASS"
     exit 0
   } else {
@@ -917,6 +953,7 @@ if ($serialText -and $serialText.Contains($marker)) {
        "NIC-IRQ ok=1 raw=0x10b line=11 pin=1 vec=43 tx=8 rx=8 lost=0 comp=8 sp=0 polls=.. free=1-shape present=$hasNicIrq, " +
        "NIC-LOSS ok=1 tx=1 rx=0 lost=1 err=1-shape present=$hasNicLoss, " +
        "NIC-DROP ok=1 en=1 dis=0 tx=1 dd=0 acc=0 err=0 ptx=1 prx=1 pacc=1-shape present=$hasNicDrop, " +
+       "NIC-WIRE ok=1 attempted=8 tx=8 rx=6 missing=36 errors=0 recovered=1 polls=ns=nspp=capns=nonzero free=1-shape present=$hasNicWire, " +
        "NVME-IO ok=1 qid=1 lba=0 magic-shape present=$hasNvmeIo, " +
        "NVME-WRITE ok=1 lba=1 magic-shape present=$hasNvmeWrite, " +
        "NVME-THRU ok=1 n=32 bytes=16384-shape present=$hasNvmeThru, " +
