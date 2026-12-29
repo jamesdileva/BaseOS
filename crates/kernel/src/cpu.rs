@@ -2248,6 +2248,22 @@ pub const fn tsc_delta(start: u64, end: u64) -> u64 {
     end.saturating_sub(start)
 }
 
+/// Convert raw TSC ticks to nanoseconds using a calibrated `tsc_per_ms`
+/// (S16 #128, REVIEW #1415 nit 2): `nanos = ticks * 1_000_000 / tsc_per_ms`.
+///
+/// `tsc_per_ms` is ticks per millisecond measured against the PIT; a zero
+/// calibration fails closed to `0` (callers must reject an uncalibrated
+/// clock), and the multiply saturates so a huge tick delta still trips a
+/// nanosecond budget instead of wrapping small. Pure so host tests pin it.
+#[inline(always)]
+#[must_use]
+pub const fn tsc_ticks_to_nanos(ticks: u64, tsc_per_ms: u64) -> u64 {
+    if tsc_per_ms == 0 {
+        return 0;
+    }
+    ticks.saturating_mul(1_000_000) / tsc_per_ms
+}
+
 /// Overhead-corrected switch sample (S07 slice53, #21 R3): raw
 /// [`tsc_delta`] minus the [`empty_tsc_pair`] floor, saturating to 0 so a
 /// sub-floor sample (coarse/emulated TSC) records 0 instead of underflowing.
@@ -4718,6 +4734,15 @@ mod tests {
         assert_eq!(s(10, 110, 20), 80);
         assert_eq!(s(10, 25, 100), 0);
         assert_eq!(s(25, 10, 0), 0);
+        // S16 #128 (REVIEW #1415 nit 2): TSC ticks -> nanoseconds via a
+        // calibrated ticks/ms; zero calibration fails closed to 0 and the
+        // multiply saturates instead of wrapping.
+        let n: fn(u64, u64) -> u64 = tsc_ticks_to_nanos;
+        assert_eq!(n(0, 2_000_000), 0);
+        assert_eq!(n(2_000_000, 2_000_000), 1_000_000);
+        assert_eq!(n(1_000, 400_000), 2_500);
+        assert_eq!(n(123, 0), 0);
+        assert!(n(u64::MAX, 1_000_000) >= u64::MAX / 1_000_000);
     }
 
     #[test]

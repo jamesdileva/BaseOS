@@ -2640,18 +2640,31 @@ fn poll_rx_slot(
 /// arrives after it is still reconciled by the probe's late-echo path.
 pub const NIC_WIRE_RX_TIMEOUT_NANOS: u64 = 100_000_000;
 
-/// Poll an RX slot until `DD` is set, the wall-clock budget is spent, or the
-/// clock stops advancing for `frozen_limit` consecutive polls.
+/// Hard cap on total RX polls in [`poll_rx_slot_timed`], independent of the
+/// clock (REVIEW #1415 nit 2).
 ///
-/// Mirrors [`wait_link_up`]: the nanosecond budget handles a slow peer, and
-/// the frozen-clock poll bound guarantees termination if `clock()` never
-/// advances (REVIEW #1413 F1). `descriptor` is reloaded every poll.
+/// The frozen-clock bound only catches a clock that never moves; a clock that
+/// crawls (e.g. one tick per poll) would let the loop run for `timeout_nanos`
+/// iterations. This cap guarantees termination for any clock: at a realistic
+/// poll cost a 100 ms budget finishes far below it. The live NIC-WIRE
+/// witness still feeds a PIT-calibrated TSC-normalized nanosecond clock.
+pub const NIC_WIRE_RX_HARD_POLLS: u32 = 16_000_000;
+
+/// Poll an RX slot until `DD` is set, the wall-clock budget is spent, the
+/// clock stops advancing for `frozen_limit` consecutive polls, or `hard_limit`
+/// total polls have run.
+///
+/// Mirrors [`wait_link_up`]: the nanosecond budget handles a slow peer, the
+/// frozen-clock poll bound handles a clock that never advances, and the hard
+/// poll cap handles a clock that crawls (REVIEW #1413 F1, REVIEW #1415 nit 2).
+/// `descriptor` is reloaded every poll.
 fn poll_rx_slot_timed<C>(
     ring: &[u8],
     slot: usize,
     clock: &mut C,
     timeout_nanos: u64,
     frozen_limit: u32,
+    hard_limit: u32,
 ) -> Result<(RxDescriptor, u32), NicBringupError>
 where
     C: FnMut() -> u64,
@@ -2667,7 +2680,7 @@ where
         }
         polls = polls.saturating_add(1);
         let now = clock();
-        if now.saturating_sub(start) >= timeout_nanos {
+        if polls >= hard_limit || now.saturating_sub(start) >= timeout_nanos {
             return Err(NicBringupError::RxTimeout);
         }
         if now == last {
@@ -3157,11 +3170,15 @@ pub struct NicWireOutcome {
 /// receiver did not go mute after a drop. A drop set that contains only the
 /// final sequence therefore still reports `recovered = true` (REVIEW #1413 F3).
 ///
-/// Reset contract: bring-up failures and fatal I/O errors reset the device
-/// before returning `Err`. On `Ok`, any `errors > 0` or `missing_mask != 0`
-/// resets the device before returning so a failed or lossy probe never leaves
-/// an enabled NIC with an armed/dirty ring; a clean echo-all run leaves the
-/// device up (REVIEW #1413 F2).
+/// Reset contract: bring-up failures and fatal I/O errors attempt a
+/// best-effort reset before returning `Err` (a refused reset there is
+/// discarded, matching [`bring_up_nic`]). On `Ok`, any `errors > 0` or
+/// `missing_mask != 0` attempts a best-effort reset before returning so a
+/// failed or lossy probe does not leave an enabled NIC with an armed/dirty
+/// ring; a clean echo-all run leaves the device up (REVIEW #1413 F2). Because
+/// the reset is best-effort, the live caller re-runs [`reset_device`] after
+/// the probe and fails closed (`ResetFailed`) if that explicit reset is
+/// refused (REVIEW #1415 nit 1).
 ///
 /// The RX ring pre-arms one descriptor per frame (only the RX head advances on
 /// a completion, so a dropped frame consumes no slot); the tail roll matches
@@ -3297,6 +3314,7 @@ where
                 clock,
                 NIC_WIRE_RX_TIMEOUT_NANOS,
                 poll_limit,
+                NIC_WIRE_RX_HARD_POLLS,
             ) {
                 Ok((completed, _)) => {
                     let length = completed.length as usize;
@@ -6141,7 +6159,14 @@ mod tests {
             (clock_calls as u64) * 1_000_000
         };
         assert_eq!(
-            poll_rx_slot_timed(&ring, 0, &mut clock, NIC_WIRE_RX_TIMEOUT_NANOS, 2),
+            poll_rx_slot_timed(
+                &ring,
+                0,
+                &mut clock,
+                NIC_WIRE_RX_TIMEOUT_NANOS,
+                2,
+                NIC_WIRE_RX_HARD_POLLS
+            ),
             Err(NicBringupError::RxTimeout)
         );
         assert!(
@@ -6155,12 +6180,43 @@ mod tests {
             0u64
         };
         assert_eq!(
-            poll_rx_slot_timed(&ring, 0, &mut frozen, NIC_WIRE_RX_TIMEOUT_NANOS, 2),
+            poll_rx_slot_timed(
+                &ring,
+                0,
+                &mut frozen,
+                NIC_WIRE_RX_TIMEOUT_NANOS,
+                2,
+                NIC_WIRE_RX_HARD_POLLS
+            ),
             Err(NicBringupError::RxTimeout)
         );
         assert!(
             frozen_calls <= 4,
             "a frozen clock must still terminate on the poll bound"
+        );
+
+        // REVIEW #1415 nit 2: a slowly crawling clock (one tick per poll) is
+        // neither frozen nor near the time budget, so only the hard poll cap
+        // can terminate it.
+        let mut crawling_calls = 0u64;
+        let mut crawling = || {
+            crawling_calls = crawling_calls.saturating_add(1);
+            crawling_calls
+        };
+        assert_eq!(
+            poll_rx_slot_timed(
+                &ring,
+                0,
+                &mut crawling,
+                NIC_WIRE_RX_TIMEOUT_NANOS,
+                NIC_WIRE_RX_HARD_POLLS,
+                8
+            ),
+            Err(NicBringupError::RxTimeout)
+        );
+        assert!(
+            crawling_calls <= 9,
+            "a crawling clock must be bounded by the hard poll cap, not the time budget"
         );
     }
 
