@@ -12031,3 +12031,41 @@ Format per entry (per `implementation-guide.md` §31):
   (incl. 4 new wire/time tests); `cargo clippy -p baseos-kernel --all-targets
   -- -D warnings` clean; `cargo fmt --all -- --check` clean.
 - **Final:** committed; #128 stays active for live NIC-WIRE witness + UDP peer.
+
+## S16 #128 slice2a: hard RX wire poll cap + TSC tick-to-ns helper (REVIEW #1415) (2026-12-28)
+
+- **What:** Addressed REVIEW #1415 nits in `crates/kernel/src/net.rs` and
+  `crates/kernel/src/cpu.rs`. Added `NIC_WIRE_RX_HARD_POLLS` (16M) and gave
+  `poll_rx_slot_timed` a `hard_limit` so it returns `RxTimeout` at
+  `polls >= hard_limit` regardless of the clock (frozen-clock bound catches a
+  constant clock; the hard cap catches a crawling clock that advances one tick
+  per poll). Added pure `cpu::tsc_ticks_to_nanos(ticks, tsc_per_ms)`:
+  zero calibration fails closed to `0`, and the multiply saturates (so a huge
+  tick delta overestimates and trips the nanosecond budget early). Reworded
+  the `run_wire_loss_probe` reset contract as best-effort, matching
+  `bring_up_nic`'s ignored reset result, and stated that the live caller
+  must re-run `reset_device` and fail closed on `ResetFailed`.
+- **Why:** The slice1 time budget relied on the clock advancing; a broken or
+  crawling clock could spin for `timeout_nanos` iterations, and an
+  uncalibrated TSC would silently produce a constant-0 clock that masked the
+  failure as `RxTimeout`. Diverging reset semantics between the probe doc and
+  the live bring-up path would leave an enabled NIC on a refused reset.
+- **Alternatives:** (a) Only tighten `poll_limit` (rejected: conflates the
+  frozen-clock guard with a total-work bound and still scales with the time
+  budget); (b) use saturating division only, no multiply guard (rejected:
+  wrapping `ticks * 1_000_000` could under-report elapsed time and extend
+  the wait); (c) hard-fail the probe on any reset refusal (rejected: keeps
+  host behavior aligned with `bring_up_nic`; caller owns the explicit
+  post-probe reset).
+- **Expected:** Frozen clock terminates within `frozen_limit`; crawling clock
+  terminates at `hard_limit`; `tsc_ticks_to_nanos(_, 0) == 0`; saturating
+  conversion; existing `wire_probe_*` outcomes unchanged.
+- **Measured:** `cargo test -p baseos-kernel --lib`: 665 passed / 1 ignored
+  (incl. crawling-clock cap and `tsc_ticks_to_nanos` cases); `cargo clippy -p
+  baseos-kernel --lib -- -D warnings` clean; `cargo fmt --all -- --check`
+  clean. Not yet run live under QEMU (slice2b wires the live witness and
+  must also reject `tsc_per_ms == 0` before starting the probe).
+- **Final:** committed @bea9055, approved by REVIEW #1417; #128 stays active
+  for slice2b live NIC-WIRE witness + UDP peer. Non-blocking nits carried
+  into slice2b: record a measured ns/poll witness for the 16M cap rationale,
+  and fail closed on `tsc_per_ms == 0` with a distinct reason before probing.
