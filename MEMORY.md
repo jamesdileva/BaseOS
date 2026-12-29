@@ -7,11 +7,13 @@ Review before each work segment. Keep <=20 lines, compact.
   bounded-FIFO RequestQueue, q=8). Direct/borrowed DIVERGENT: live bounces
   through identity-mapped io_data frame (copy), not Borrowed; gated on guest
   DMA; tracked by board #122 (proposed, backlog — do not preempt S16).
-- S16 slice1 DONE: `crates/kernel/src/net.rs` NIC abstraction + RX/TX queues,
-  host-verifiable. MacAddress, FrameQueue<FRAME,DEPTH>, LinkState, Nic trait,
-  LoopbackNic. Kernel 543/0/1 ignored, fmt+clippy clean; 8 new tests.
-- Next: S16 slice2 — reference driver over the Nic trait (host-first), then
-  hardware/interrupts/polling per roadmap.
+- S16 DONE pending review #128 @7029045: NIC abstraction/driver/queues in
+  `net.rs`; live q35+e1000 gates NIC-HW/RING/SVC/IRQ/LOSS/DROP/WIRE.
+  NIC-WIRE live UDP peer drops seqs {2,5}: ok=1 missing=36 recovered=1,
+  polls=43715 ns=279203715 nspp=6386 capns=102176000000 (~102s 16M cap).
+  Fail closed `tsc-uncalibrated`/`no-poll-stats`; wire probe runs BEFORE
+  loopback probes (QEMU keeps BMCR.LOOPBACK across CTRL.RST; missing=36 gate).
+- Next: agent-b verify @7029045 -> close #128; do not start #122 unasked.
 - Keep: fixture `NVME ok=1 src=fixture` untouched; do NOT flip src=hw;
   fixture bdf=24 pinned; live proof is `NVME-HW` only.
 - Conventions: STRUCTURAL_FAIL = usize::MAX; ASCII .ps1; raw EFI;
