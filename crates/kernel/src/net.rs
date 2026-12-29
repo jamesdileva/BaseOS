@@ -1186,8 +1186,12 @@ pub const E1000_TCTL_VALUE: u32 = E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_CT
 /// `RCTL` value the driver programs: enable plus broadcast accept.
 pub const E1000_RCTL_VALUE: u32 = E1000_RCTL_EN | E1000_RCTL_BAM;
 
-/// `MDIC.OP` = `01` (MDI write). Reads use `10` (not used here).
+/// `MDIC.OP` = `01` (MDI write).
 pub const E1000_MDIC_OP_WRITE: u32 = 1 << 26;
+
+/// `MDIC.OP` = `10` (MDI read), used by the wire-loss probe to read `BMCR`
+/// back and prove PHY loopback is NOT enabled (`loop=0`).
+pub const E1000_MDIC_OP_READ: u32 = 2 << 26;
 
 /// `MDIC.R`: the previous MDI transaction completed; self-clears on read.
 pub const E1000_MDIC_READY: u32 = 1 << 28;
@@ -2351,6 +2355,30 @@ pub fn enable_phy_loopback<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<(), NicB
     Err(NicBringupError::MdicTimeout)
 }
 
+/// Read `BMCR.LOOPBACK` back over `MDIC` (MII register 0, PHY address 1).
+///
+/// S16 #128 wire-loss probe: wire mode must NOT use PHY loopback, so the live
+/// witness reads `BMCR` after bring-up and reports the bit for the gate to pin
+/// `loop=0`. The same bounded READY/ERROR poll as [`enable_phy_loopback`] keeps
+/// an unresponsive PHY fail-closed.
+pub fn read_phy_loopback<M: Mmio + MmioWrite>(mmio: &mut M) -> Result<bool, NicBringupError> {
+    let command = (E1000_PHY_ADDR << 21) | (E1000_MII_BMCR << 16) | E1000_MDIC_OP_READ;
+    write_reg(mmio, E1000_REG_MDIC, command)?;
+    for _ in 0..NIC_MDIC_POLL_LIMIT {
+        let mdic = mmio
+            .read_u32(E1000_REG_MDIC)
+            .ok_or(NicBringupError::ReadRefused)?;
+        if mdic & E1000_MDIC_ERROR != 0 {
+            return Err(NicBringupError::MdicError);
+        }
+        if mdic & E1000_MDIC_READY != 0 {
+            return Ok(mdic & E1000_MII_BMCR_LOOPBACK != 0);
+        }
+        core::hint::spin_loop();
+    }
+    Err(NicBringupError::MdicTimeout)
+}
+
 /// Wall-clock budget for `STATUS.LU` to report link up after `CTRL.SLU`.
 ///
 /// Real copper autonegotiation can take seconds; a bounded *count* of
@@ -3023,6 +3051,202 @@ where
     outcome.elapsed = clock().saturating_sub(start);
     if outcome.lost > 0 {
         let _ = reset_device(mmio);
+    }
+    Ok(outcome)
+}
+
+/// Result of the wire packet-loss probe (S16 #128).
+///
+/// Unlike [`NicBurstOutcome`] the service does not stop at the first miss: the
+/// peer deliberately drops the frames in the injected set `D`, so a missing
+/// echo is expected and the loop must keep sending the remaining frames to
+/// prove recovery after a drop. `missing_mask` records which sequence numbers
+/// never echoed; the witness compares it against the structural `D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NicWireOutcome {
+    /// Frames the probe attempted.
+    pub attempted: u32,
+    /// Frames whose TX descriptor reached `DD`.
+    pub tx_ok: u32,
+    /// Frames whose echo came back with the matching magic and sequence byte.
+    pub rx_ok: u32,
+    /// Bit `i` set when frame `i` got no echo within the RX poll bound.
+    pub missing_mask: u32,
+    /// Count of RX completions that failed the error/length/magic/sequence
+    /// check (a nonzero value means the wire path produced bad data, not a
+    /// permitted drop).
+    pub errors: u32,
+    /// True when a frame sent after a missing slot was echoed back, proving
+    /// the receiver did not stall after the drop.
+    pub recovered: bool,
+}
+
+/// Run the live wire packet-loss probe: bring the receiver up WITHOUT PHY
+/// loopback, program the MAC into `RAL0`/`RAH0`, then send `frame_count`
+/// sequential frames whose payload is `magic || seq` at offset 14. Each frame
+/// waits for its TX completion and, when a well-formed echo arrives (the peer
+/// swaps the Ethernet addresses and returns everything not in the injected drop
+/// set), for the next RX descriptor. A bounded RX timeout records the frame in
+/// `missing_mask` and continues; a malformed or out-of-sequence completion
+/// counts as `errors` and stops the loop fail-closed.
+///
+/// The RX ring pre-arms one descriptor per frame (only the RX head advances on
+/// a completion, so a dropped frame consumes no slot); the tail roll matches
+/// [`run_loopback_burst`]. `tx_frame_buf` must be the backing slice of
+/// `tx_frame` and carry `magic` at offset 14; the probe writes only the
+/// sequence byte. `settle` MUST block for at least [`NIC_RX_FLUSH_SETTLE_MS`]
+/// of `QEMU_CLOCK_VIRTUAL` time (same QEMU `RCTL` flush-timer rule as the
+/// loopback probes).
+#[allow(clippy::too_many_arguments)]
+pub fn run_wire_loss_probe<M, C, S>(
+    mmio: &mut M,
+    mac: MacAddress,
+    tx: NicRingSpec,
+    tx_ring: &mut [u8],
+    tx_frame: u64,
+    tx_frame_buf: &mut [u8],
+    tx_len: u16,
+    rx: NicRingSpec,
+    rx_ring: &mut [u8],
+    rx_buffer: u64,
+    rx_frame: &[u8],
+    rx_len: u16,
+    magic: &[u8],
+    frame_count: u32,
+    clock: &mut C,
+    settle: &mut S,
+    poll_limit: u32,
+) -> Result<NicWireOutcome, NicBringupError>
+where
+    M: Mmio + MmioWrite,
+    C: FnMut() -> u64,
+    S: FnMut(),
+{
+    let tx_descriptors = tx.descriptors() as usize;
+    let rx_descriptors = rx.descriptors() as usize;
+    let seq_offset = 14 + magic.len();
+    if poll_limit == 0
+        || frame_count == 0
+        || frame_count > 32
+        || (frame_count as usize) > tx_descriptors
+        || (frame_count as usize) > rx_descriptors
+    {
+        return Err(NicBringupError::BadSlot);
+    }
+    if magic.is_empty()
+        || seq_offset >= tx_len as usize
+        || tx_frame_buf.len() < tx_len as usize
+        || tx_frame_buf.as_ptr() as u64 != tx_frame
+        || rx_frame.len() < rx_len as usize
+        || rx_frame.as_ptr() as u64 != rx_buffer
+        || rx_len < tx_len
+    {
+        return Err(NicBringupError::BadSlot);
+    }
+    for slot in 0..frame_count as usize {
+        store_rx_descriptor_in(
+            rx,
+            rx_ring,
+            slot,
+            RxDescriptor {
+                buffer_addr: rx_buffer,
+                length: rx_len,
+                checksum: 0,
+                status: 0,
+                errors: 0,
+                special: 0,
+            },
+        )?;
+    }
+
+    let bring_up = (|| {
+        mask_nic_interrupts(mmio)?;
+        set_tipg(mmio)?;
+        set_link_up(mmio)?;
+        wait_link_up(mmio, clock, NIC_LINK_TIMEOUT_NANOS)?;
+        program_receive_address(mmio, mac)?;
+        let initial_tail = (frame_count as usize).min(rx_descriptors - 1) as u32;
+        program_rx_ring_with_tail(mmio, rx, initial_tail)?;
+        program_tx_ring(mmio, tx)?;
+        enable_receiver(mmio)?;
+        settle();
+        // NO enable_phy_loopback here: wire mode must reach the peer.
+        enable_transmitter(mmio)
+    })();
+    if let Err(err) = bring_up {
+        let _ = reset_device(mmio);
+        return Err(err);
+    }
+
+    let mut outcome = NicWireOutcome {
+        attempted: 0,
+        tx_ok: 0,
+        rx_ok: 0,
+        missing_mask: 0,
+        errors: 0,
+        recovered: false,
+    };
+    let mut rx_next = 0usize;
+    for seq in 0..frame_count {
+        outcome.attempted += 1;
+        let tx_index = seq as usize % tx_descriptors;
+        tx_frame_buf[seq_offset] = seq as u8;
+        let tx_descriptor = TxDescriptor {
+            buffer_addr: tx_frame,
+            length: tx_len,
+            cso: 0,
+            cmd: TX_DESC_CMD_EOP | TX_DESC_CMD_IFCS | TX_DESC_CMD_RS,
+            status: 0,
+            css: 0,
+            special: 0,
+        };
+        if let Err(err) = store_tx_descriptor_in(tx, tx_ring, tx_index, tx_descriptor) {
+            let _ = reset_device(mmio);
+            return Err(err);
+        }
+        let tx_tail = ((tx_index + 1) % tx_descriptors) as u32;
+        if !mmio.write_u32(E1000_REG_TDT, tx_tail) {
+            let _ = reset_device(mmio);
+            return Err(NicBringupError::WriteRefused);
+        }
+        match poll_tx_slot(tx_ring, tx_index, poll_limit) {
+            Ok(_) => outcome.tx_ok += 1,
+            Err(err) => {
+                let _ = reset_device(mmio);
+                return Err(err);
+            }
+        }
+        let rx_index = rx_next % rx_descriptors;
+        match poll_rx_slot(rx_ring, rx_index, poll_limit) {
+            Ok((completed, _)) => {
+                let length = completed.length as usize;
+                let frame_ok = completed.errors == 0
+                    && length > seq_offset
+                    && length <= rx_len as usize
+                    && rx_frame[14..seq_offset] == *magic
+                    && rx_frame[seq_offset] == seq as u8;
+                if !frame_ok {
+                    outcome.errors += 1;
+                    break;
+                }
+                outcome.rx_ok += 1;
+                if outcome.missing_mask != 0 {
+                    outcome.recovered = true;
+                }
+                if !mmio.write_u32(E1000_REG_RDT, rx_index as u32) {
+                    let _ = reset_device(mmio);
+                    return Err(NicBringupError::WriteRefused);
+                }
+                rx_next += 1;
+            }
+            Err(NicBringupError::RxTimeout) => {
+                outcome.missing_mask |= 1 << seq;
+            }
+            Err(err) => {
+                let _ = reset_device(mmio);
+                return Err(err);
+            }
+        }
     }
     Ok(outcome)
 }
@@ -4896,6 +5120,34 @@ mod tests {
     }
 
     #[test]
+    fn read_phy_loopback_reports_bmcr_loopback_and_fails_closed() {
+        let mut mmio = RegFile::new();
+        assert_eq!(read_phy_loopback(&mut mmio), Ok(false));
+        assert_eq!(
+            mmio.wrote(E1000_REG_MDIC),
+            Some((E1000_PHY_ADDR << 21) | (E1000_MII_BMCR << 16) | (2 << 26)),
+            "the read must send an MDIC READ of BMCR at the e1000 PHY address"
+        );
+        let mut loopback = RegFile::new().with_mdic_data(E1000_MII_BMCR_LOOPBACK);
+        assert_eq!(read_phy_loopback(&mut loopback), Ok(true));
+        let mut fail = RegFile::new().with_mdic_failure();
+        assert_eq!(
+            read_phy_loopback(&mut fail),
+            Err(NicBringupError::MdicError)
+        );
+        let mut stall = RegFile::new().with_mdic_stall();
+        assert_eq!(
+            read_phy_loopback(&mut stall),
+            Err(NicBringupError::MdicTimeout)
+        );
+        let mut refused = RegFile::new().refusing(E1000_REG_MDIC);
+        assert_eq!(
+            read_phy_loopback(&mut refused),
+            Err(NicBringupError::WriteRefused)
+        );
+    }
+
+    #[test]
     fn loopback_polls_fail_closed_when_the_device_never_completes() {
         let tx_ring = [0u8; E1000_DESCRIPTOR_LEN];
         let rx_ring = [0u8; E1000_DESCRIPTOR_LEN];
@@ -5415,6 +5667,324 @@ mod tests {
         );
     }
 
+    /// Test-only wire peer/device for [`run_wire_loss_probe`]: TX completes on
+    /// the `TDT` doorbell and the simulated peer echoes the frame with the
+    /// source/destination MACs swapped into the RX head, unless the frame's
+    /// sequence byte is in `drop_mask`. A dropped frame consumes no RX slot
+    /// (the RX head only advances on a real completion), modelling a wire loss.
+    struct WireDevice {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+        tx_ring: *mut u8,
+        rx_ring: *mut u8,
+        tx_frame: *const u8,
+        rx_frame: *mut u8,
+        rdh: u32,
+        drop_mask: u32,
+        corrupt_seq: bool,
+        seq_offset: usize,
+    }
+
+    impl WireDevice {
+        fn tdt_writes(&self) -> std::vec::Vec<u32> {
+            self.writes
+                .iter()
+                .filter(|entry| entry.0 == E1000_REG_TDT)
+                .map(|entry| entry.1)
+                .collect()
+        }
+
+        fn wrote(&self, offset: u32) -> Option<u32> {
+            self.writes
+                .iter()
+                .rev()
+                .find(|entry| entry.0 == offset)
+                .map(|entry| entry.1)
+        }
+    }
+
+    impl crate::nvme::provider_sealed::Sealed for WireDevice {}
+
+    impl crate::nvme::Mmio for WireDevice {
+        const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Fixture;
+
+        fn read_u32(&self, offset: u32) -> Option<u32> {
+            self.regs.get(&offset).copied()
+        }
+
+        fn read_u64(&self, _offset: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    impl crate::nvme::MmioWrite for WireDevice {
+        fn write_u32(&mut self, offset: u32, value: u32) -> bool {
+            self.writes.push((offset, value));
+            if offset == E1000_REG_TDT {
+                let count = (self.regs.get(&E1000_REG_TDLEN).copied().unwrap_or(0) as usize)
+                    / E1000_DESCRIPTOR_LEN;
+                if count == 0 || value == 0 {
+                    self.regs.insert(offset, value);
+                    return true;
+                }
+                let slot = ((value as usize) + count - 1) % count;
+                let tx_off = slot * E1000_DESCRIPTOR_LEN;
+                // SAFETY: the test owns rings/frames for the whole call and
+                // publishes their raw pointers only to this shim.
+                unsafe {
+                    let tx_len = u16::from_le_bytes([
+                        *self.tx_ring.add(tx_off + 8),
+                        *self.tx_ring.add(tx_off + 9),
+                    ]);
+                    *self.tx_ring.add(tx_off + 12) |= TX_DESC_STATUS_DD;
+                    let seq = *self.tx_frame.add(self.seq_offset);
+                    let dropped = seq < 32 && (self.drop_mask >> seq) & 1 != 0;
+                    let rdh = (self.rdh as usize) % count;
+                    let rdt =
+                        (self.regs.get(&E1000_REG_RDT).copied().unwrap_or(0) as usize) % count;
+                    let window_open = rdh != rdt;
+                    if !dropped && window_open {
+                        let rx_off = rdh * E1000_DESCRIPTOR_LEN;
+                        core::ptr::copy_nonoverlapping(
+                            self.tx_frame,
+                            self.rx_frame,
+                            tx_len as usize,
+                        );
+                        // Peer echo: swap source and destination MACs.
+                        let mut mac = [0u8; MAC_LEN];
+                        core::ptr::copy_nonoverlapping(self.rx_frame, mac.as_mut_ptr(), MAC_LEN);
+                        core::ptr::copy_nonoverlapping(
+                            self.rx_frame.add(MAC_LEN),
+                            self.rx_frame,
+                            MAC_LEN,
+                        );
+                        core::ptr::copy_nonoverlapping(
+                            mac.as_ptr(),
+                            self.rx_frame.add(MAC_LEN),
+                            MAC_LEN,
+                        );
+                        if self.corrupt_seq {
+                            *self.rx_frame.add(self.seq_offset) ^= 0xFF;
+                        }
+                        let rx_len = tx_len + 4;
+                        *self.rx_ring.add(rx_off + 8) = rx_len as u8;
+                        *self.rx_ring.add(rx_off + 9) = (rx_len >> 8) as u8;
+                        *self.rx_ring.add(rx_off + 12) = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
+                        *self.rx_ring.add(rx_off + 13) = 0;
+                        self.rdh = ((rdh + 1) % count) as u32;
+                        self.regs.insert(E1000_REG_RDH, self.rdh);
+                    }
+                }
+                self.regs.insert(offset, value);
+                return true;
+            }
+            let stored = if offset == E1000_REG_CTRL {
+                value & !E1000_CTRL_RST
+            } else {
+                value
+            };
+            self.regs.insert(offset, stored);
+            true
+        }
+    }
+
+    const WIRE_MAGIC: &[u8; 16] = b"BASEOS-NIC-WIRE!";
+    const WIRE_MAC: MacAddress = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+
+    fn wire_rig() -> BurstRig {
+        let mut rig = BurstRig {
+            tx_ring: Box::new(PageFrame([0u8; 4096])),
+            rx_ring: Box::new(PageFrame([0u8; 4096])),
+            tx_frame: Box::new(PageFrame([0u8; 4096])),
+            rx_frame: Box::new(PageFrame([0u8; 4096])),
+        };
+        rig.tx_frame.0[..6].copy_from_slice(&[0xFF; 6]);
+        rig.tx_frame.0[6..12].copy_from_slice(WIRE_MAC.as_bytes());
+        rig.tx_frame.0[12] = 0x08;
+        rig.tx_frame.0[14..30].copy_from_slice(WIRE_MAGIC);
+        rig
+    }
+
+    fn wire_device(rig: &mut BurstRig, drop_mask: u32, corrupt_seq: bool) -> WireDevice {
+        let mut regs = std::collections::BTreeMap::new();
+        regs.insert(E1000_REG_STATUS, E1000_STATUS_LU);
+        regs.insert(E1000_REG_CTRL, 0);
+        WireDevice {
+            regs,
+            writes: std::vec::Vec::new(),
+            tx_ring: rig.tx_ring.0.as_mut_ptr(),
+            rx_ring: rig.rx_ring.0.as_mut_ptr(),
+            tx_frame: rig.tx_frame.0.as_ptr(),
+            rx_frame: rig.rx_frame.0.as_mut_ptr(),
+            rdh: 0,
+            drop_mask,
+            corrupt_seq,
+            seq_offset: 14 + WIRE_MAGIC.len(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_wire(
+        rig: &mut BurstRig,
+        device: &mut WireDevice,
+        frame_count: u32,
+        poll_limit: u32,
+    ) -> Result<NicWireOutcome, NicBringupError> {
+        let (tx, rx) = burst_specs(rig);
+        let mut clock = stepped_clock(1_000);
+        let mut settled = false;
+        let mut settle = || settled = true;
+        let outcome = run_wire_loss_probe(
+            device,
+            WIRE_MAC,
+            tx,
+            &mut rig.tx_ring.0,
+            rig.tx_frame.0.as_ptr() as u64,
+            &mut rig.tx_frame.0,
+            64,
+            rx,
+            &mut rig.rx_ring.0,
+            rig.rx_frame.0.as_ptr() as u64,
+            &rig.rx_frame.0,
+            2048,
+            WIRE_MAGIC,
+            frame_count,
+            &mut clock,
+            &mut settle,
+            poll_limit,
+        )?;
+        assert!(settled, "the probe must settle the RCTL flush timer once");
+        Ok(outcome)
+    }
+
+    #[test]
+    fn wire_probe_records_only_injected_drops_and_recovers_after_them() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0x24, false);
+        let outcome = run_wire(&mut rig, &mut device, 8, 16).unwrap();
+        assert_eq!(
+            outcome,
+            NicWireOutcome {
+                attempted: 8,
+                tx_ok: 8,
+                rx_ok: 6,
+                missing_mask: 0x24,
+                errors: 0,
+                recovered: true,
+            }
+        );
+        let low = u32::from_le_bytes([0x52, 0x54, 0x00, 0x12]);
+        let high = E1000_RAH_AV | 0x34 | (0x56 << 8);
+        assert_eq!(device.wrote(E1000_REG_RAL0), Some(low));
+        assert_eq!(device.wrote(E1000_REG_RAH0), Some(high));
+        assert_eq!(
+            device.wrote(E1000_REG_MDIC),
+            None,
+            "wire mode must not write BMCR loopback (it must reach the peer)"
+        );
+        assert_eq!(
+            &rig.rx_frame.0[..12],
+            &[0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "the echo must carry the peer-swapped MACs"
+        );
+    }
+
+    #[test]
+    fn wire_probe_echoing_everything_measures_zero_missing() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0, false);
+        let outcome = run_wire(&mut rig, &mut device, 8, 16).unwrap();
+        assert_eq!(
+            outcome,
+            NicWireOutcome {
+                attempted: 8,
+                tx_ok: 8,
+                rx_ok: 8,
+                missing_mask: 0,
+                errors: 0,
+                recovered: false,
+            },
+            "an echo-all peer must not manufacture the expected drop mask"
+        );
+    }
+
+    #[test]
+    fn wire_probe_silent_peer_times_out_every_frame_without_stalling_loop() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0xFFFF, false);
+        let outcome = run_wire(&mut rig, &mut device, 8, 4).unwrap();
+        assert_eq!(
+            outcome,
+            NicWireOutcome {
+                attempted: 8,
+                tx_ok: 8,
+                rx_ok: 0,
+                missing_mask: 0xFF,
+                errors: 0,
+                recovered: false,
+            }
+        );
+    }
+
+    #[test]
+    fn wire_probe_fails_closed_on_a_sequence_mismatch() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0x24, true);
+        let outcome = run_wire(&mut rig, &mut device, 8, 16).unwrap();
+        assert_eq!(outcome.attempted, 1);
+        assert_eq!(outcome.rx_ok, 0);
+        assert_eq!(outcome.errors, 1);
+        assert_eq!(
+            outcome.missing_mask, 0,
+            "a malformed completion is an error, not a permitted drop"
+        );
+    }
+
+    #[test]
+    fn wire_probe_refuses_bad_geometry_without_ringing_the_tail() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0, false);
+        assert_eq!(
+            run_wire(&mut rig, &mut device, 0, 16),
+            Err(NicBringupError::BadSlot)
+        );
+        assert_eq!(
+            run_wire(&mut rig, &mut device, 8, 0),
+            Err(NicBringupError::BadSlot)
+        );
+        let (tx, rx) = burst_specs(&rig);
+        let mut clock = stepped_clock(1_000);
+        let mut settle = || {};
+        let mut other = PageFrame([0u8; 4096]);
+        assert_eq!(
+            run_wire_loss_probe(
+                &mut device,
+                WIRE_MAC,
+                tx,
+                &mut rig.tx_ring.0,
+                rig.tx_frame.0.as_ptr() as u64,
+                &mut other.0,
+                64,
+                rx,
+                &mut rig.rx_ring.0,
+                rig.rx_frame.0.as_ptr() as u64,
+                &rig.rx_frame.0,
+                2048,
+                WIRE_MAGIC,
+                4,
+                &mut clock,
+                &mut settle,
+                16,
+            ),
+            Err(NicBringupError::BadSlot),
+            "a TX slice that is not the frame DMA buffer must be refused"
+        );
+        assert!(
+            device.tdt_writes().is_empty(),
+            "no refused wire probe may ring the TX tail"
+        );
+    }
+
     #[test]
     fn probe_records_service_ticks_and_polls_for_its_one_frame() {
         let mut rig = burst_rig();
@@ -5557,6 +6127,7 @@ mod tests {
         refuse_write: Option<u32>,
         mdic_fail: bool,
         mdic_stall: bool,
+        mdic_data: u32,
     }
 
     impl RegFile {
@@ -5569,7 +6140,13 @@ mod tests {
                 refuse_write: None,
                 mdic_fail: false,
                 mdic_stall: false,
+                mdic_data: 0,
             }
+        }
+
+        fn with_mdic_data(mut self, data: u32) -> Self {
+            self.mdic_data = data;
+            self
         }
 
         fn with(mut self, offset: u32, value: u32) -> Self {
@@ -5642,7 +6219,7 @@ mod tests {
                 } else if self.mdic_stall {
                     value & !E1000_MDIC_READY
                 } else {
-                    value | E1000_MDIC_READY
+                    (value & !0xFFFF) | self.mdic_data | E1000_MDIC_READY
                 }
             } else {
                 value
@@ -5672,6 +6249,7 @@ mod tests {
             refuse_write: None,
             mdic_fail: false,
             mdic_stall: false,
+            mdic_data: 0,
         };
         assert!(!link_is_up(&absent), "an unreadable STATUS is not link-up");
     }
@@ -5691,6 +6269,7 @@ mod tests {
             refuse_write: None,
             mdic_fail: false,
             mdic_stall: false,
+            mdic_data: 0,
         };
         assert_eq!(set_link_up(&mut mmio), Err(NicBringupError::ReadRefused));
         assert!(mmio.writes.is_empty(), "no write on a refused read");
@@ -5723,6 +6302,7 @@ mod tests {
             refuse_write: None,
             mdic_fail: false,
             mdic_stall: false,
+            mdic_data: 0,
         };
         let mut clock = stepped_clock(1_000_000);
         assert_eq!(

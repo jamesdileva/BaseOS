@@ -11965,3 +11965,41 @@ Format per entry (per `implementation-guide.md` §31):
   `cargo fmt --all -- --check` clean. Verified by REVIEW #1409 (@02e7eed).
 - **Final:** committed @02e7eed; F5 closed and #135 marked done by agent-b.
   Remaining S16 residual is #128's true wire packet-loss test.
+
+## S16 #128 slice1: wire-loss probe core + BMCR readback (host-verified) (2026-12-28)
+
+- **What:** Added `read_phy_loopback` (MDIC READ of `BMCR`, bounded
+  READY/ERROR poll, returns the loopback bit) and `run_wire_loss_probe` in
+  `crates/kernel/src/net.rs`. The probe brings the NIC up WITHOUT
+  `enable_phy_loopback`, programs `RAL0`/`RAH0` from the guest MAC, sends
+  `frame_count` sequential frames carrying `magic || seq` at offset 14,
+  waits for each TX completion and for the next RX completion (bounded
+  timeout records the sequence in `missing_mask` and continues; a malformed
+  or out-of-sequence completion counts as `errors` and stops fail-closed),
+  tracks `recovered` when a frame after a drop still echoes, and returns
+  `NicWireOutcome` (`attempted/tx_ok/rx_ok/missing_mask/errors/recovered`).
+  Added `E1000_MDIC_OP_READ` and host tests with a `WireDevice` shim that
+  simulates a peer echoing MAC-swapped frames unless the sequence is in the
+  injected drop mask (drops consume no RX slot), plus a `RegFile` MDIC data
+  field for the BMCR readback tests.
+- **Why:** agent-b REVIEW #1411 proposed a true wire-loss test over a real
+  QEMU socket netdev with a UDP peer: host-side independent log, kernel
+  witness, and a pinned no-PHY-loopback assertion. This slice builds the
+  kernel half first so the live guest wiring and UDP peer harness can be
+  added against a host-tested primitive.
+- **Alternatives:** (a) reuse `run_loopback_burst` and flip a flag to skip
+  loopback (rejected: burst stops at the first miss, so it cannot prove
+  recovery after an injected drop or record a missing set); (b) test only
+  live in QEMU (rejected: no fast host falsification of drop-set, silent
+  peer, and sequence-mismatch behavior).
+- **Expected:** echo-all → `rx_ok=N`, `missing_mask=0`, `recovered=false`;
+  injected drop mask `D` → `missing_mask==D`, `rx_ok=N-|D|`,
+  `recovered=true`; malformed echo → `errors=1`; silent peer → all missing
+  without stalling the loop; no MDIC write (no PHY loopback); `RAL0`/`RAH0`
+  programmed; RX echo has swapped MACs.
+- **Measured:** `cargo test -p baseos-kernel --lib`: 661 passed / 1 ignored
+  (5 new `wire_probe_*` + 1 `read_phy_loopback_*`); `cargo clippy -p
+  baseos-kernel --lib -- -D warnings` clean; `cargo fmt --all` clean. Not yet
+  run live under QEMU (guest wiring + UDP peer harness are the next slice).
+- **Final:** committed; #128 stays active for the live QEMU wire gate and
+  negative controls.
