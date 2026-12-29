@@ -2631,6 +2631,58 @@ fn poll_rx_slot(
     Err(NicBringupError::RxTimeout)
 }
 
+/// Wall-clock budget for one echoed frame to land in the RX ring during the
+/// wire probe (S16 #128).
+///
+/// Bounded in nanoseconds on the caller's monotonic clock, not in spins, so a
+/// peer with real latency/jitter is not misread as a wire drop (REVIEW #1413
+/// F1). The peer latency margin is part of this budget; a late echo that
+/// arrives after it is still reconciled by the probe's late-echo path.
+pub const NIC_WIRE_RX_TIMEOUT_NANOS: u64 = 100_000_000;
+
+/// Poll an RX slot until `DD` is set, the wall-clock budget is spent, or the
+/// clock stops advancing for `frozen_limit` consecutive polls.
+///
+/// Mirrors [`wait_link_up`]: the nanosecond budget handles a slow peer, and
+/// the frozen-clock poll bound guarantees termination if `clock()` never
+/// advances (REVIEW #1413 F1). `descriptor` is reloaded every poll.
+fn poll_rx_slot_timed<C>(
+    ring: &[u8],
+    slot: usize,
+    clock: &mut C,
+    timeout_nanos: u64,
+    frozen_limit: u32,
+) -> Result<(RxDescriptor, u32), NicBringupError>
+where
+    C: FnMut() -> u64,
+{
+    let start = clock();
+    let mut last = start;
+    let mut stalled: u32 = 0;
+    let mut polls: u32 = 0;
+    loop {
+        let descriptor = load_rx_descriptor(ring, slot)?;
+        if descriptor.status & RX_DESC_STATUS_DD != 0 {
+            return Ok((descriptor, polls + 1));
+        }
+        polls = polls.saturating_add(1);
+        let now = clock();
+        if now.saturating_sub(start) >= timeout_nanos {
+            return Err(NicBringupError::RxTimeout);
+        }
+        if now == last {
+            stalled = stalled.saturating_add(1);
+            if stalled >= frozen_limit {
+                return Err(NicBringupError::RxTimeout);
+            }
+        } else {
+            stalled = 0;
+        }
+        last = now;
+        core::hint::spin_loop();
+    }
+}
+
 /// Poll an RX slot for the whole bound and report whether the device ever set
 /// `DD` (rather than failing on a timeout). A disabled receiver must leave the
 /// descriptor untouched, so "no `DD` by the end of the bound" is the positive
@@ -3086,9 +3138,30 @@ pub struct NicWireOutcome {
 /// sequential frames whose payload is `magic || seq` at offset 14. Each frame
 /// waits for its TX completion and, when a well-formed echo arrives (the peer
 /// swaps the Ethernet addresses and returns everything not in the injected drop
-/// set), for the next RX descriptor. A bounded RX timeout records the frame in
-/// `missing_mask` and continues; a malformed or out-of-sequence completion
-/// counts as `errors` and stops the loop fail-closed.
+/// set), for the next RX descriptor. The RX wait is bounded by
+/// [`NIC_WIRE_RX_TIMEOUT_NANOS`] on `clock` (peer latency/jitter margin is
+/// inside that budget); `poll_limit` is only the frozen-clock termination
+/// guard, matching [`wait_link_up`]. A timeout records the frame in
+/// `missing_mask` and continues; a malformed or unexpected completion counts
+/// as `errors` and stops the loop fail-closed.
+///
+/// A late echo of a frame that already timed out is recognised by its sequence
+/// byte: it clears that bit in `missing_mask`, is counted as `rx_ok`, and the
+/// probe keeps waiting for the current frame instead of misreading the stale
+/// completion as a sequence error (REVIEW #1413 F1). Only a structurally bad
+/// frame or an echo that is neither the current frame nor a still-missing
+/// earlier frame is an error.
+///
+/// `recovered` is computed after the loop: it is true when at least one frame
+/// echoed (`rx_ok > 0`) in a run that also recorded missing slots, proving the
+/// receiver did not go mute after a drop. A drop set that contains only the
+/// final sequence therefore still reports `recovered = true` (REVIEW #1413 F3).
+///
+/// Reset contract: bring-up failures and fatal I/O errors reset the device
+/// before returning `Err`. On `Ok`, any `errors > 0` or `missing_mask != 0`
+/// resets the device before returning so a failed or lossy probe never leaves
+/// an enabled NIC with an armed/dirty ring; a clean echo-all run leaves the
+/// device up (REVIEW #1413 F2).
 ///
 /// The RX ring pre-arms one descriptor per frame (only the RX head advances on
 /// a completion, so a dropped frame consumes no slot); the tail roll matches
@@ -3187,7 +3260,7 @@ where
         recovered: false,
     };
     let mut rx_next = 0usize;
-    for seq in 0..frame_count {
+    'frames: for seq in 0..frame_count {
         outcome.attempted += 1;
         let tx_index = seq as usize % tx_descriptors;
         tx_frame_buf[seq_offset] = seq as u8;
@@ -3216,37 +3289,60 @@ where
                 return Err(err);
             }
         }
-        let rx_index = rx_next % rx_descriptors;
-        match poll_rx_slot(rx_ring, rx_index, poll_limit) {
-            Ok((completed, _)) => {
-                let length = completed.length as usize;
-                let frame_ok = completed.errors == 0
-                    && length > seq_offset
-                    && length <= rx_len as usize
-                    && rx_frame[14..seq_offset] == *magic
-                    && rx_frame[seq_offset] == seq as u8;
-                if !frame_ok {
+        'wait: loop {
+            let rx_index = rx_next % rx_descriptors;
+            match poll_rx_slot_timed(
+                rx_ring,
+                rx_index,
+                clock,
+                NIC_WIRE_RX_TIMEOUT_NANOS,
+                poll_limit,
+            ) {
+                Ok((completed, _)) => {
+                    let length = completed.length as usize;
+                    let structural_ok = completed.errors == 0
+                        && length > seq_offset
+                        && length <= rx_len as usize
+                        && rx_frame[14..seq_offset] == *magic;
+                    if !structural_ok {
+                        outcome.errors += 1;
+                        break 'frames;
+                    }
+                    let echoed_seq = rx_frame[seq_offset] as u32;
+                    if !mmio.write_u32(E1000_REG_RDT, rx_index as u32) {
+                        let _ = reset_device(mmio);
+                        return Err(NicBringupError::WriteRefused);
+                    }
+                    rx_next += 1;
+                    if echoed_seq == seq {
+                        outcome.rx_ok += 1;
+                        break 'wait;
+                    }
+                    if echoed_seq < seq && (outcome.missing_mask >> echoed_seq) & 1 != 0 {
+                        // Late echo of a frame that already timed out: it was
+                        // on the wire after all, so clear the miss and keep
+                        // waiting for the current frame in the next slot.
+                        outcome.missing_mask &= !(1 << echoed_seq);
+                        outcome.rx_ok += 1;
+                        continue 'wait;
+                    }
                     outcome.errors += 1;
-                    break;
+                    break 'frames;
                 }
-                outcome.rx_ok += 1;
-                if outcome.missing_mask != 0 {
-                    outcome.recovered = true;
+                Err(NicBringupError::RxTimeout) => {
+                    outcome.missing_mask |= 1 << seq;
+                    break 'wait;
                 }
-                if !mmio.write_u32(E1000_REG_RDT, rx_index as u32) {
+                Err(err) => {
                     let _ = reset_device(mmio);
-                    return Err(NicBringupError::WriteRefused);
+                    return Err(err);
                 }
-                rx_next += 1;
-            }
-            Err(NicBringupError::RxTimeout) => {
-                outcome.missing_mask |= 1 << seq;
-            }
-            Err(err) => {
-                let _ = reset_device(mmio);
-                return Err(err);
             }
         }
+    }
+    outcome.recovered = outcome.missing_mask != 0 && outcome.rx_ok > 0;
+    if outcome.errors > 0 || outcome.missing_mask != 0 {
+        let _ = reset_device(mmio);
     }
     Ok(outcome)
 }
@@ -5681,6 +5777,8 @@ mod tests {
         rx_frame: *mut u8,
         rdh: u32,
         drop_mask: u32,
+        late_mask: u32,
+        pending_late: Option<u8>,
         corrupt_seq: bool,
         seq_offset: usize,
     }
@@ -5704,6 +5802,42 @@ mod tests {
     }
 
     impl crate::nvme::provider_sealed::Sealed for WireDevice {}
+
+    impl WireDevice {
+        /// Deliver one echoed frame into the current RX head, optionally
+        /// overriding the echoed sequence byte to model a late echo of an
+        /// earlier frame. Returns false when the RX window is closed.
+        ///
+        /// SAFETY: the test owns the rings/frames for the whole call and
+        /// publishes their raw pointers only to this shim.
+        unsafe fn echo_frame(&mut self, count: usize, tx_len: u16, seq: Option<u8>) -> bool {
+            let rdh = (self.rdh as usize) % count;
+            let rdt = (self.regs.get(&E1000_REG_RDT).copied().unwrap_or(0) as usize) % count;
+            if rdh == rdt {
+                return false;
+            }
+            let rx_off = rdh * E1000_DESCRIPTOR_LEN;
+            core::ptr::copy_nonoverlapping(self.tx_frame, self.rx_frame, tx_len as usize);
+            let mut mac = [0u8; MAC_LEN];
+            core::ptr::copy_nonoverlapping(self.rx_frame, mac.as_mut_ptr(), MAC_LEN);
+            core::ptr::copy_nonoverlapping(self.rx_frame.add(MAC_LEN), self.rx_frame, MAC_LEN);
+            core::ptr::copy_nonoverlapping(mac.as_ptr(), self.rx_frame.add(MAC_LEN), MAC_LEN);
+            if let Some(seq) = seq {
+                *self.rx_frame.add(self.seq_offset) = seq;
+            }
+            if self.corrupt_seq {
+                *self.rx_frame.add(self.seq_offset) ^= 0xFF;
+            }
+            let rx_len = tx_len + 4;
+            *self.rx_ring.add(rx_off + 8) = rx_len as u8;
+            *self.rx_ring.add(rx_off + 9) = (rx_len >> 8) as u8;
+            *self.rx_ring.add(rx_off + 12) = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
+            *self.rx_ring.add(rx_off + 13) = 0;
+            self.rdh = ((rdh + 1) % count) as u32;
+            self.regs.insert(E1000_REG_RDH, self.rdh);
+            true
+        }
+    }
 
     impl crate::nvme::Mmio for WireDevice {
         const SOURCE: crate::nvme::NvmeSource = crate::nvme::NvmeSource::Fixture;
@@ -5739,40 +5873,18 @@ mod tests {
                     *self.tx_ring.add(tx_off + 12) |= TX_DESC_STATUS_DD;
                     let seq = *self.tx_frame.add(self.seq_offset);
                     let dropped = seq < 32 && (self.drop_mask >> seq) & 1 != 0;
-                    let rdh = (self.rdh as usize) % count;
-                    let rdt =
-                        (self.regs.get(&E1000_REG_RDT).copied().unwrap_or(0) as usize) % count;
-                    let window_open = rdh != rdt;
-                    if !dropped && window_open {
-                        let rx_off = rdh * E1000_DESCRIPTOR_LEN;
-                        core::ptr::copy_nonoverlapping(
-                            self.tx_frame,
-                            self.rx_frame,
-                            tx_len as usize,
-                        );
-                        // Peer echo: swap source and destination MACs.
-                        let mut mac = [0u8; MAC_LEN];
-                        core::ptr::copy_nonoverlapping(self.rx_frame, mac.as_mut_ptr(), MAC_LEN);
-                        core::ptr::copy_nonoverlapping(
-                            self.rx_frame.add(MAC_LEN),
-                            self.rx_frame,
-                            MAC_LEN,
-                        );
-                        core::ptr::copy_nonoverlapping(
-                            mac.as_ptr(),
-                            self.rx_frame.add(MAC_LEN),
-                            MAC_LEN,
-                        );
-                        if self.corrupt_seq {
-                            *self.rx_frame.add(self.seq_offset) ^= 0xFF;
+                    let late = seq < 32 && (self.late_mask >> seq) & 1 != 0;
+                    if let Some(prev) = self.pending_late {
+                        if self.echo_frame(count, tx_len, Some(prev)) {
+                            self.pending_late = None;
                         }
-                        let rx_len = tx_len + 4;
-                        *self.rx_ring.add(rx_off + 8) = rx_len as u8;
-                        *self.rx_ring.add(rx_off + 9) = (rx_len >> 8) as u8;
-                        *self.rx_ring.add(rx_off + 12) = RX_DESC_STATUS_DD | RX_DESC_STATUS_EOP;
-                        *self.rx_ring.add(rx_off + 13) = 0;
-                        self.rdh = ((rdh + 1) % count) as u32;
-                        self.regs.insert(E1000_REG_RDH, self.rdh);
+                    }
+                    if !dropped {
+                        if late {
+                            self.pending_late = Some(seq);
+                        } else {
+                            let _ = self.echo_frame(count, tx_len, None);
+                        }
                     }
                 }
                 self.regs.insert(offset, value);
@@ -5806,6 +5918,15 @@ mod tests {
     }
 
     fn wire_device(rig: &mut BurstRig, drop_mask: u32, corrupt_seq: bool) -> WireDevice {
+        wire_device_full(rig, drop_mask, 0, corrupt_seq)
+    }
+
+    fn wire_device_full(
+        rig: &mut BurstRig,
+        drop_mask: u32,
+        late_mask: u32,
+        corrupt_seq: bool,
+    ) -> WireDevice {
         let mut regs = std::collections::BTreeMap::new();
         regs.insert(E1000_REG_STATUS, E1000_STATUS_LU);
         regs.insert(E1000_REG_CTRL, 0);
@@ -5818,6 +5939,8 @@ mod tests {
             rx_frame: rig.rx_frame.0.as_mut_ptr(),
             rdh: 0,
             drop_mask,
+            late_mask,
+            pending_late: None,
             corrupt_seq,
             seq_offset: 14 + WIRE_MAGIC.len(),
         }
@@ -5831,7 +5954,7 @@ mod tests {
         poll_limit: u32,
     ) -> Result<NicWireOutcome, NicBringupError> {
         let (tx, rx) = burst_specs(rig);
-        let mut clock = stepped_clock(1_000);
+        let mut clock = stepped_clock(1_000_000);
         let mut settled = false;
         let mut settle = || settled = true;
         let outcome = run_wire_loss_probe(
@@ -5937,6 +6060,107 @@ mod tests {
         assert_eq!(
             outcome.missing_mask, 0,
             "a malformed completion is an error, not a permitted drop"
+        );
+    }
+
+    #[test]
+    fn wire_probe_final_frame_drop_still_reports_recovered() {
+        let mut rig = wire_rig();
+        let mut device = wire_device(&mut rig, 0x80, false);
+        let outcome = run_wire(&mut rig, &mut device, 8, 16).unwrap();
+        assert_eq!(
+            outcome,
+            NicWireOutcome {
+                attempted: 8,
+                tx_ok: 8,
+                rx_ok: 7,
+                missing_mask: 0x80,
+                errors: 0,
+                recovered: true,
+            },
+            "only the final frame dropping still proves the receiver was alive"
+        );
+        assert_eq!(
+            device.wrote(E1000_REG_CTRL).map(|v| v & E1000_CTRL_RST),
+            Some(E1000_CTRL_RST),
+            "a lossy probe must reset the device before returning"
+        );
+    }
+
+    #[test]
+    fn wire_probe_reconciles_a_late_echo_instead_of_failing() {
+        let mut rig = wire_rig();
+        // seq 0 is deferred until seq 1 is sent (so it times out first) and
+        // seq 1 is dropped: the late seq 0 echo arrives while seq 1 is awaited.
+        let mut device = wire_device_full(&mut rig, 0x02, 0x01, false);
+        let outcome = run_wire(&mut rig, &mut device, 2, 16).unwrap();
+        assert_eq!(
+            outcome,
+            NicWireOutcome {
+                attempted: 2,
+                tx_ok: 2,
+                rx_ok: 1,
+                missing_mask: 0x02,
+                errors: 0,
+                recovered: true,
+            },
+            "a late echo clears its missing bit instead of failing the probe"
+        );
+    }
+
+    #[test]
+    fn wire_probe_resets_on_errors_but_not_on_clean_echo() {
+        let mut rig = wire_rig();
+        let mut corrupt = wire_device(&mut rig, 0x24, true);
+        let bad = run_wire(&mut rig, &mut corrupt, 8, 16).unwrap();
+        assert!(bad.errors > 0);
+        assert_eq!(
+            corrupt.wrote(E1000_REG_CTRL).map(|v| v & E1000_CTRL_RST),
+            Some(E1000_CTRL_RST),
+            "a fail-closed probe must not leave the NIC enabled"
+        );
+
+        let mut rig2 = wire_rig();
+        let mut clean = wire_device(&mut rig2, 0, false);
+        let good = run_wire(&mut rig2, &mut clean, 8, 16).unwrap();
+        assert_eq!(good.errors, 0);
+        assert_eq!(good.missing_mask, 0);
+        assert_eq!(
+            clean.wrote(E1000_REG_CTRL).map(|v| v & E1000_CTRL_RST),
+            Some(0),
+            "a clean echo-all probe leaves the NIC enabled"
+        );
+    }
+
+    #[test]
+    fn timed_rx_poll_uses_wall_clock_not_spin_count() {
+        let ring = [0u8; E1000_DESCRIPTOR_LEN];
+        let mut clock_calls = 0u32;
+        let mut clock = || {
+            clock_calls += 1;
+            (clock_calls as u64) * 1_000_000
+        };
+        assert_eq!(
+            poll_rx_slot_timed(&ring, 0, &mut clock, NIC_WIRE_RX_TIMEOUT_NANOS, 2),
+            Err(NicBringupError::RxTimeout)
+        );
+        assert!(
+            u64::from(clock_calls) >= NIC_WIRE_RX_TIMEOUT_NANOS / 1_000_000,
+            "must keep polling for the whole time budget despite a spin guard of 2"
+        );
+
+        let mut frozen_calls = 0u32;
+        let mut frozen = || {
+            frozen_calls += 1;
+            0u64
+        };
+        assert_eq!(
+            poll_rx_slot_timed(&ring, 0, &mut frozen, NIC_WIRE_RX_TIMEOUT_NANOS, 2),
+            Err(NicBringupError::RxTimeout)
+        );
+        assert!(
+            frozen_calls <= 4,
+            "a frozen clock must still terminate on the poll bound"
         );
     }
 

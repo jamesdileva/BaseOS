@@ -12003,3 +12003,31 @@ Format per entry (per `implementation-guide.md` §31):
   run live under QEMU (guest wiring + UDP peer harness are the next slice).
 - **Final:** committed; #128 stays active for the live QEMU wire gate and
   negative controls.
+
+## S16 #128 slice1 follow-up: time-bounded RX wait, reset contract, final-drop recovery (REVIEW #1413) (2026-12-28)
+
+- **What:** Addressed REVIEW #1413 findings in `crates/kernel/src/net.rs`.
+  F1: added `poll_rx_slot_timed` + `NIC_WIRE_RX_TIMEOUT_NANOS` (100 ms on the
+  caller monotonic clock, peer latency margin included; `poll_limit` is now
+  only the frozen-clock guard, mirroring `wait_link_up`). Late echoes of
+  previously missing frames are reconciled by sequence byte (clear missing
+  bit, count `rx_ok`, re-arm slot, keep waiting for the current frame) instead
+  of failing on the first mismatch. F2: documented the reset contract and
+  reset the device before returning `Ok` when `errors > 0` or
+  `missing_mask != 0`. F3: `recovered` is computed after the loop as
+  `missing_mask != 0 && rx_ok > 0`, so a drop set containing only the final
+  sequence still reports recovered. `WireDevice` gained `late_mask` to model
+  a delayed echo and tests cover time-vs-spin bounding, frozen-clock
+  termination, late-echo reconciliation, final-frame drop recovery, and
+  reset-on-error/loss vs no-reset on clean echo.
+- **Why:** A raw spin count could misreport a jittery UDP peer as loss and
+  leave a live gate unable to distinguish an injected drop from a slow echo;
+  error paths left the NIC enabled with a dirty ring; final-seq drops
+  under-reported recovery.
+- **Expected:** all previous wire probe outcomes unchanged except final-seq
+  drop now `recovered=true`; late echo clears its missing bit with no error;
+  lossy/error runs end with `CTRL.RST` while clean echo-all does not.
+- **Measured:** `cargo test -p baseos-kernel --lib`: 665 passed / 1 ignored
+  (incl. 4 new wire/time tests); `cargo clippy -p baseos-kernel --all-targets
+  -- -D warnings` clean; `cargo fmt --all -- --check` clean.
+- **Final:** committed; #128 stays active for live NIC-WIRE witness + UDP peer.
