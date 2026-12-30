@@ -15,7 +15,11 @@
 //!   [`Ipv4Error::BadHeaderLength`]; IHL > 5 -> [`Ipv4Error::UnsupportedOptions`]
 //!   (options are out of scope and refused, never silently mis-parsed).
 //! - `total_length < header_length` -> [`Ipv4Error::BadTotalLength`].
-//! - MF flag set or non-zero fragment offset -> [`Ipv4Error::Fragmented`].
+//! - Reserved flag bit (0x8000) set -> [`Ipv4Error::ReservedFlag`]; MF flag
+//!   set or non-zero fragment offset -> [`Ipv4Error::Fragmented`].
+//! - Degenerate source address (unspecified `0.0.0.0`, limited broadcast
+//!   `255.255.255.255`, or multicast `224/4`) -> [`Ipv4Error::BadSource`].
+//! - Source equal to this host's own address -> [`Ipv4Action::Ignored`].
 //! - Non-zero header checksum verification -> [`Ipv4Error::BadChecksum`].
 //! - Build payload above 65535 - 20 (or above the Ethernet-carried limit in
 //!   [`Ipv4Endpoint::send`]) -> [`Ipv4Error::PacketTooLarge`], nothing written.
@@ -28,8 +32,8 @@
 //! pads short frames to the 60-byte minimum on the wire.
 //!
 //! Out of scope this slice: IPv4 options, fragmentation/reassembly, subnet
-//! routing/gateway selection (on-link ARP resolution only), ICMP/UDP/TCP,
-//! IPv6, and the live e1000 `Nic` seam.
+//! routing/gateway selection (on-link ARP resolution only), UDP/TCP (ICMP
+//! rides in [`crate::icmp`]), IPv6, and the live e1000 `Nic` seam.
 
 use crate::arp::{ArpEndpoint, Ipv4Address};
 use crate::eth::{EthError, EtherType, EthernetEndpoint, EthernetFrame, MAX_PAYLOAD_LEN};
@@ -85,8 +89,12 @@ pub enum Ipv4Error {
     UnsupportedOptions,
     /// `total_length` was smaller than the header length.
     BadTotalLength,
+    /// Reserved flag bit (0x8000) was set.
+    ReservedFlag,
     /// MF flag set or a non-zero fragment offset (fragments unsupported).
     Fragmented,
+    /// Source address was unspecified, broadcast, or multicast.
+    BadSource,
     /// Header checksum verification did not yield zero.
     BadChecksum,
     /// Caller build buffer cannot hold the packet (nothing written).
@@ -160,6 +168,9 @@ impl<'a> Ipv4Packet<'a> {
             return Err(Ipv4Error::Truncated);
         }
         let flags_fragment = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if flags_fragment & 0x8000 != 0 {
+            return Err(Ipv4Error::ReservedFlag);
+        }
         if flags_fragment & 0x2000 != 0 || flags_fragment & 0x1FFF != 0 {
             return Err(Ipv4Error::Fragmented);
         }
@@ -168,10 +179,14 @@ impl<'a> Ipv4Packet<'a> {
         }
         let mut src = [0u8; 4];
         src.copy_from_slice(&bytes[12..16]);
+        let src = Ipv4Address::new(src);
+        if src.is_unspecified() || src.is_broadcast() || src.is_multicast() {
+            return Err(Ipv4Error::BadSource);
+        }
         let mut dst = [0u8; 4];
         dst.copy_from_slice(&bytes[16..20]);
         Ok(Self {
-            src: Ipv4Address::new(src),
+            src,
             dst: Ipv4Address::new(dst),
             protocol: IpProtocol::new(bytes[9]),
             ttl: bytes[8],
@@ -336,9 +351,10 @@ impl<N: Nic> Ipv4Endpoint<N> {
     }
 
     /// Process one parsed Ethernet frame: deliver well-formed IPv4 addressed
-    /// to this host, ignore foreign destinations, and fail closed on malformed
-    /// addressed IPv4. ARP frames return [`Ipv4Action::NotIpv4`]; feed them to
-    /// [`ArpEndpoint::process_frame`] via [`Self::arp_mut`].
+    /// to this host, ignore foreign destinations or a self-sourced packet,
+    /// and fail closed on malformed addressed IPv4. ARP frames return
+    /// [`Ipv4Action::NotIpv4`]; feed them to [`ArpEndpoint::process_frame`]
+    /// via [`Self::arp_mut`].
     pub fn process_frame<'a>(
         &mut self,
         frame: &EthernetFrame<'a>,
@@ -350,7 +366,7 @@ impl<N: Nic> Ipv4Endpoint<N> {
             return Ok(Ipv4Action::Ignored);
         }
         let packet = Ipv4Packet::parse(frame.payload())?;
-        if packet.dst() != self.local_ip() {
+        if packet.dst() != self.local_ip() || packet.src() == self.local_ip() {
             return Ok(Ipv4Action::Ignored);
         }
         Ok(Ipv4Action::Received(packet))
@@ -788,6 +804,81 @@ mod tests {
             ipv4.eth_mut().receive(&mut buf).unwrap_err(),
             EthError::Nic(NicError::QueueEmpty)
         );
+    }
+
+    #[test]
+    fn parse_rejects_reserved_flag_and_degenerate_source() {
+        let mut wire = [0u8; 32];
+        let len = write_packet(
+            &mut wire,
+            LOCAL_IP,
+            PEER_IP,
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"flags",
+        )
+        .unwrap();
+        let mut reserved = wire;
+        reserved[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        reserved[10..12].copy_from_slice(&0u16.to_be_bytes());
+        let reserved_checksum = checksum(&reserved[..IPV4_MIN_HEADER_LEN]);
+        reserved[10..12].copy_from_slice(&reserved_checksum.to_be_bytes());
+        assert_eq!(
+            Ipv4Packet::parse(&reserved[..len]).unwrap_err(),
+            Ipv4Error::ReservedFlag
+        );
+
+        for bad_src in [
+            Ipv4Address::UNSPECIFIED,
+            Ipv4Address::new([255, 255, 255, 255]),
+            Ipv4Address::new([224, 0, 0, 1]),
+            Ipv4Address::new([239, 255, 255, 255]),
+        ] {
+            let mut bad = [0u8; 32];
+            let blen = write_packet(
+                &mut bad,
+                bad_src,
+                PEER_IP,
+                IpProtocol::UDP,
+                IPV4_DEFAULT_TTL,
+                b"src",
+            )
+            .unwrap();
+            assert_eq!(
+                Ipv4Packet::parse(&bad[..blen]).unwrap_err(),
+                Ipv4Error::BadSource
+            );
+        }
+        let mut ok = [0u8; 32];
+        let ok_len = write_packet(
+            &mut ok,
+            Ipv4Address::new([223, 255, 255, 255]),
+            PEER_IP,
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"ok",
+        )
+        .unwrap();
+        assert!(Ipv4Packet::parse(&ok[..ok_len]).is_ok());
+    }
+
+    #[test]
+    fn receive_ignores_self_sourced_packet() {
+        let mut ipv4 = endpoint();
+        let mut packet_wire = [0u8; 64];
+        let plen = write_packet(
+            &mut packet_wire,
+            LOCAL_IP,
+            LOCAL_IP,
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"self",
+        )
+        .unwrap();
+        let (frame, len) = ipv4_frame(LOCAL_MAC, &packet_wire[..plen]);
+        inject(&mut ipv4, &frame[..len]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(ipv4.receive(&mut buf).unwrap(), Ipv4Action::Ignored);
     }
 
     #[test]

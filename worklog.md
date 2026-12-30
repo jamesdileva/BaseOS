@@ -12399,3 +12399,49 @@ Format per entry (per `implementation-guide.md` §31):
   DoS (no ageing) accepted for later; IPv4 options/fragmentation/subnet routing
   deferred. Next S17 slice: ICMP/UDP over IPv4 (or IPv4/IPv6 foundation as
   scoped).
+
+## S17 slice 4: ICMP echo over IPv4 (+ close REVIEW #1443 F2 IPv4 nits) (2026-12-29)
+
+- **Decision:** add `crates/kernel/src/icmp.rs` with the RFC 792 echo
+  request/reply codec (`IcmpEchoPacket` parse/write, 8-byte header, type 8/0,
+  code 0, RFC 1071 checksum reusing `ipv4::checksum`, identifier, sequence,
+  data) and an `IcmpEndpoint<N: Nic>` layered over `Ipv4Endpoint`: sends echo
+  requests through the ARP-resolved IPv4 path, answers inbound echo requests
+  addressed to this host by sending an echo reply with the same
+  identifier/sequence/data through the learned ARP mapping, and returns
+  inbound echo replies as `IcmpAction::EchoReply`. Also closes REVIEW #1443
+  F2 in `ipv4.rs`: reject the reserved flag bit `0x8000` with
+  `Ipv4Error::ReservedFlag`, reject degenerate source addresses
+  (`0.0.0.0`, limited broadcast `255.255.255.255`, multicast `224/4`) with
+  `Ipv4Error::BadSource` (new `Ipv4Address` predicates), and ignore a packet
+  whose source equals the local IP in `Ipv4Endpoint::process_frame`.
+- **Why:** S17 roadmap Ping verification; echo request/reply over IPv4 is the
+  smallest host-verifiable L4 slice and exercises ARP resolution, IPv4 build,
+  and IPv4 RX dispatch end-to-end before UDP/TCP and live NIC wiring. F2
+  closes the remaining fail-closed source/flag gaps noted in the slice 3
+  review on the same poisoning theme.
+- **Alternatives:** (a) fold ICMP into `Ipv4Endpoint` (rejected: keeps the
+  IPv4 codec independent of L4 and avoids `Ipv4Action` churn); (b) raw
+  request/reply codec with no auto-responder (rejected: no self-contained
+  answer path for the ping verification); (c) parse verbatim transport for
+  non-ICMP protocols (deferred: endpoint ignores non-ICMP protocols until
+  UDP/TCP slices).
+- **Failure model:** ICMP `<8` -> `Truncated`; type != 8/0 -> `BadType`;
+  code != 0 -> `BadCode`; bad checksum -> `BadChecksum`; oversize ICMP/IP or
+  Ethernet-carried payload -> `PacketTooLarge` with nothing written/TX; short
+  buffer -> `BufferTooSmall` untouched; IPv4/ARP/Ethernet refusal (including
+  ARP unresolved when answering a request) -> `Ipv4(Ipv4Error)` with no TX.
+  IPv4: reserved flag -> `ReservedFlag`; unspecified/broadcast/multicast
+  source -> `BadSource`; source == local IP -> `Ignored`.
+- **Expected:** 11 icmp + 2 ipv4 tests (18 ipv4, 720 kernel) pass on host.
+- **Measured:** `cargo test -p baseos-kernel --lib icmp::` 11/11; `ipv4::`
+  18/18; `arp::` 14/14; `cargo test -p baseos-kernel --lib` 720 passed / 1
+  ignored; full `cargo test` green (kernel 720/1 ignored, serial-marker 4 + 2
+  + 4, version 2, doc-tests 5, boot-info 23); `cargo clippy -p
+  baseos-kernel --lib --all-targets -- -D warnings` clean; `cargo clippy -p
+  baseos-boot-uefi --target x86_64-unknown-uefi -- -D warnings` clean;
+  `cargo fmt --all -- --check` clean.
+- **Final:** committed; S17 slice 4 host slice complete. Residuals unchanged:
+  F3 live e1000 `Nic` seam deferred to live-wiring slice; combined IPv4/ARP RX
+  dispatch tracked by board #1444 before live wiring; ARP cache-full DoS /
+  ageing accepted for later; ICMP error messages and UDP/TCP deferred.

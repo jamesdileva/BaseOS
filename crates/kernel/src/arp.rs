@@ -83,6 +83,24 @@ impl Ipv4Address {
     pub const fn from_be_bytes(bytes: [u8; 4]) -> Self {
         Self(bytes)
     }
+
+    /// `true` for the all-zero unspecified address `0.0.0.0`.
+    #[must_use]
+    pub const fn is_unspecified(self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+
+    /// `true` for the limited broadcast address `255.255.255.255`.
+    #[must_use]
+    pub const fn is_broadcast(self) -> bool {
+        self.0[0] == 255 && self.0[1] == 255 && self.0[2] == 255 && self.0[3] == 255
+    }
+
+    /// `true` for the class-D multicast range `224.0.0.0/4`.
+    #[must_use]
+    pub const fn is_multicast(self) -> bool {
+        self.0[0] >= 224 && self.0[0] <= 239
+    }
 }
 
 /// ARP operation code (only the RFC 826 Ethernet/IPv4 pair is accepted).
