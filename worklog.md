@@ -12322,3 +12322,32 @@ Format per entry (per `implementation-guide.md` §31):
   `Nic` seam (REVIEW #1431 F3) remains deferred to the live-wiring slice; ARP is
   not yet wired into the live e1000 path (host-verifiable only). Next S17 slice:
   IPv4 over EthernetEndpoint/ARP.
+
+## S17 slice 2 follow-up: ARP hardening (no partial mutation + L2/L3 identity) (2026-12-29)
+
+- **Decision:** close REVIEW #1437 F1/F2 and board #142/#1438 in
+  `crates/kernel/src/arp.rs`: (F1) `process_frame` request arm now pre-checks
+  cache capacity (`lookup(sender_ip).is_none() && is_full()` -> `CacheFull`),
+  sends the reply, then learns, so a refused reply returns `Err` without any
+  cache mutation; (F2) both request and reply arms ignore a packet whose
+  `sender_mac` differs from `frame.src()` or is not unicast (broadcast/
+  multicast), so a forged sha cannot poison the cache or redirect a reply.
+- **Why:** the module header promises no partial mutation on refuse, and an
+  unbound sender MAC lets a spoofed frame learn a false mapping; both are cheap
+  fail-closed guards before IPv4 rides on ARP.
+- **Alternatives:** (a) learn-then-reply with rollback on send failure
+  (rejected: manual rollback is easy to get wrong); (b) treat unbound/non-unicast
+  sha as an `ArpError` (rejected: malformed/foreign sender is ordinary network
+  noise and must be ignored, not an endpoint failure).
+- **Failure model:** down-link/refused reply -> `ArpError::Eth` with cache
+  unchanged (pre-checked capacity, reply before learn); spoofed or broadcast/
+  multicast sender MAC -> `ArpAction::Ignored`, no reply sent, cache unchanged.
+- **Expected:** 13 arp tests (2 new: refused-reply no partial mutation,
+  forged/non-unicast sha ignored).
+- **Measured:** `cargo test -p baseos-kernel arp::` 13/13; `cargo test -p
+  baseos-kernel` 690 passed / 1 ignored; `cargo clippy -p baseos-kernel
+  --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean.
+- **Final:** committed; S17 slice 2 hardening complete. Residuals: F3 live e1000
+  `Nic` seam still deferred to the live-wiring slice; cache-full remote DoS
+  (fixed capacity, no ageing/eviction) accepted for now and tracked for a later
+  ageing slice.

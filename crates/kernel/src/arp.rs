@@ -11,11 +11,15 @@
 //! - An ARP payload shorter than [`ARP_PACKET_LEN`] -> [`ArpError::Truncated`].
 //! - Any field the wire format pins (htype/ptype/hlen/plen/opcode) that does
 //!   not match Ethernet/IPv4 request/reply -> the matching [`ArpError`].
+//! - A sender hardware address that differs from the frame source or is not
+//!   unicast -> [`ArpAction::Ignored`] (no reply, no cache mutation).
 //! - A build buffer shorter than 28 bytes -> [`ArpError::BufferTooSmall`]
 //!   (buffer left untouched).
 //! - A cache insert for a new address when full -> [`ArpError::CacheFull`]
-//!   (cache unchanged). An existing entry is updated in place.
-//! - An underlying Ethernet/NIC refusal is preserved as [`ArpError::Eth`].
+//!   (cache unchanged, no reply sent). An existing entry is updated in place.
+//! - An underlying Ethernet/NIC refusal is preserved as [`ArpError::Eth`];
+//!   a refused reply leaves the cache unchanged (capacity is pre-checked,
+//!   the reply is sent before learning).
 //!
 //! Trailing bytes past the 28-byte ARP payload are ignored on parse because
 //! Ethernet pads short frames to the 60-byte minimum on the wire.
@@ -345,7 +349,8 @@ impl<const N: usize> Default for ArpCache<N> {
 pub enum ArpAction {
     /// EtherType was not ARP; nothing was parsed or changed.
     NotArp,
-    /// Well-formed ARP not addressed to this host (or for another IP).
+    /// Well-formed ARP not addressed to this host, for another IP, or with an
+    /// unbound/non-unicast sender hardware address.
     Ignored,
     /// A reply for this host was learned into the cache.
     Learned,
@@ -436,13 +441,19 @@ impl<N: Nic> ArpEndpoint<N> {
             return Ok(ArpAction::Ignored);
         }
         let packet = ArpPacket::parse(frame.payload())?;
+        if packet.sender_mac() != frame.src() || !packet.sender_mac().is_unicast() {
+            return Ok(ArpAction::Ignored);
+        }
         match packet.opcode() {
             ArpOpcode::Request => {
                 if packet.target_ip() != self.local_ip {
                     return Ok(ArpAction::Ignored);
                 }
-                self.cache.learn(packet.sender_ip(), packet.sender_mac())?;
+                if self.cache.lookup(packet.sender_ip()).is_none() && self.cache.is_full() {
+                    return Err(ArpError::CacheFull);
+                }
                 self.send_reply(packet.sender_mac(), packet.sender_ip())?;
+                self.cache.learn(packet.sender_ip(), packet.sender_mac())?;
                 Ok(ArpAction::Replied)
             }
             ArpOpcode::Reply => {
@@ -760,6 +771,97 @@ mod tests {
             arp.eth_mut().receive(&mut buf).unwrap_err(),
             EthError::Nic(NicError::QueueEmpty),
             "a refused request must not transmit a reply"
+        );
+    }
+
+    #[test]
+    fn refused_reply_leaves_cache_unchanged() {
+        let mut arp = arp_endpoint();
+        let request = ArpPacket::request(PEER_MAC, PEER_IP, LOCAL_IP);
+        let (frame, len) = arp_frame(MacAddress::BROADCAST, &request);
+        inject(&mut arp, &frame[..len]);
+        arp.eth_mut().nic_mut().set_link(LinkState::Down);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            arp.receive(&mut buf).unwrap_err(),
+            ArpError::Eth(EthError::Nic(NicError::LinkDown))
+        );
+        assert!(
+            arp.cache().is_empty(),
+            "a refused reply must not leave a partial cache mutation"
+        );
+        assert_eq!(
+            arp.eth_mut().receive(&mut buf).unwrap_err(),
+            EthError::Nic(NicError::QueueEmpty),
+            "no reply was transmitted"
+        );
+    }
+
+    #[test]
+    fn forged_or_non_unicast_sender_mac_is_ignored() {
+        let mut arp = arp_endpoint();
+        let other_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x44]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+
+        let spoofed_request = ArpPacket::request(other_mac, PEER_IP, LOCAL_IP);
+        let mut payload = [0u8; ARP_PACKET_LEN];
+        let plen = spoofed_request.write(&mut payload).unwrap();
+        let mut raw = [0u8; MAX_FRAME_LEN];
+        let len = write_frame(
+            &mut raw,
+            MacAddress::BROADCAST,
+            PEER_MAC,
+            EtherType::ARP,
+            &payload[..plen],
+        )
+        .unwrap();
+        inject(&mut arp, &raw[..len]);
+        assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+        assert!(arp.cache().is_empty(), "spoofed sha must not be learned");
+
+        let spoofed_reply = ArpPacket::reply(other_mac, PEER_IP, LOCAL_MAC, LOCAL_IP);
+        let mut payload = [0u8; ARP_PACKET_LEN];
+        let plen = spoofed_reply.write(&mut payload).unwrap();
+        let mut raw = [0u8; MAX_FRAME_LEN];
+        let len = write_frame(
+            &mut raw,
+            LOCAL_MAC,
+            PEER_MAC,
+            EtherType::ARP,
+            &payload[..plen],
+        )
+        .unwrap();
+        inject(&mut arp, &raw[..len]);
+        assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+        assert!(arp.cache().is_empty(), "spoofed reply sha is not learned");
+
+        for sha in [
+            MacAddress::BROADCAST,
+            MacAddress::new([0x01, 0x00, 0x5E, 0, 0, 1]),
+        ] {
+            let request = ArpPacket::request(sha, PEER_IP, LOCAL_IP);
+            let mut payload = [0u8; ARP_PACKET_LEN];
+            let plen = request.write(&mut payload).unwrap();
+            let mut raw = [0u8; MAX_FRAME_LEN];
+            let len = write_frame(
+                &mut raw,
+                MacAddress::BROADCAST,
+                sha,
+                EtherType::ARP,
+                &payload[..plen],
+            )
+            .unwrap();
+            inject(&mut arp, &raw[..len]);
+            assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+            assert!(
+                arp.cache().is_empty(),
+                "non-unicast sha must not be learned or replied to"
+            );
+        }
+        assert_eq!(
+            arp.eth_mut().receive(&mut buf).unwrap_err(),
+            EthError::Nic(NicError::QueueEmpty),
+            "no reply must be transmitted for rejected senders"
         );
     }
 
