@@ -12351,3 +12351,51 @@ Format per entry (per `implementation-guide.md` §31):
   `Nic` seam still deferred to the live-wiring slice; cache-full remote DoS
   (fixed capacity, no ageing/eviction) accepted for now and tracked for a later
   ageing slice.
+
+## S17 slice 3: IPv4 foundation over Ethernet/ARP (+ close REVIEW #1440 ARP nits) (2026-12-29)
+
+- **Decision:** add `crates/kernel/src/ipv4.rs` with the IPv4 L3 foundation:
+  RFC 1071 `checksum`, a borrowed `Ipv4Packet::parse` (version 4, IHL exactly 5,
+  `total_length` bounds, MF/fragment-offset -> `Fragmented`, header checksum
+  validation, trailing Ethernet padding ignored), fail-closed `write_packet`
+  (20-byte header, total length, computed checksum), and an
+  `Ipv4Endpoint<N: Nic>` over `ArpEndpoint` whose `send` resolves the next-hop
+  MAC from the ARP cache and frames with `EtherType::IPV4`, whose
+  `process_frame` delivers only well-formed IPv4 addressed to the local MAC and
+  local IP (`NotIpv4` / `Ignored` / `Received`), and whose `receive` drives RX.
+  Also closes the two non-blocking REVIEW #1440 ARP nits in `arp.rs`: a reply
+  must be unicast to `local_mac` (`FrameDestination::Local`), and senders with
+  `sender_ip == 0.0.0.0` or `sender_ip == local_ip` are ignored in both arms so
+  they cannot consume a cache slot or poison the local mapping.
+- **Why:** S17 moves from ARP to L3; IPv4 needs host-proven header validation,
+  checksum, and ARP-backed send/receive before ICMP/UDP/TCP and the live e1000
+  `Nic` seam. The two ARP nits directly affect IPv4 packet acceptance/poisoning
+  and were one-line guards best closed before any upper layer rides on ARP.
+- **Alternatives:** (a) parse IPv4 options (rejected: no roadmap consumer;
+  explicit `UnsupportedOptions` fail-closed); (b) reassemble fragments now
+  (deferred: reject `Fragmented` until a reassembly slice); (c) subnet/gateway
+  routing table in this slice (deferred: on-link ARP lookup is the smallest
+  e2e shape); (d) accept all destination IPs and let upper layers filter
+  (rejected: `Ignored` for foreign IP keeps RX fail-closed); (e) move
+  `Ipv4Address` out of `arp.rs` (reused as-is to avoid churn).
+- **Failure model:** `<20` bytes or `total_length` beyond buffer -> `Truncated`;
+  version != 4 -> `BadVersion`; IHL < 5 -> `BadHeaderLength`; IHL > 5 ->
+  `UnsupportedOptions`; `total_length < 20` -> `BadTotalLength`; MF/offset ->
+  `Fragmented`; bad checksum -> `BadChecksum`; oversized build -> `PacketTooLarge`
+  with nothing written/TX; short build buffer -> `BufferTooSmall` untouched; no
+  ARP entry -> `ArpUnresolved` with nothing TX; Ethernet/NIC refusal ->
+  `Eth(EthError)`. ARP: broadcast-dst reply and degenerate `sender_ip` ->
+  `Ignored`, cache unchanged, no reply sent.
+- **Expected:** 16 ipv4 tests + 1 arp test (14 arp, 707 kernel) pass on host.
+- **Measured:** `cargo test -p baseos-kernel --lib ipv4::` 16/16; `arp::` 14/14;
+  `cargo test -p baseos-kernel --lib` 707 passed / 1 ignored; full `cargo test`
+  green (kernel 707/1 ignored, boot-info 23, serial-marker 4 + guard 2 + S01
+  harness 4, version 2, doc-tests 5); `cargo clippy -p baseos-kernel --lib
+  --all-targets -- -D warnings` clean; `cargo clippy -p baseos-boot-uefi
+  --target x86_64-unknown-uefi -- -D warnings` clean; `cargo fmt --all --
+  --check` clean.
+- **Final:** committed; S17 slice 3 host slice complete. Residuals unchanged:
+  F3 live e1000 `Nic` seam deferred to live-wiring slice; ARP cache-full remote
+  DoS (no ageing) accepted for later; IPv4 options/fragmentation/subnet routing
+  deferred. Next S17 slice: ICMP/UDP over IPv4 (or IPv4/IPv6 foundation as
+  scoped).

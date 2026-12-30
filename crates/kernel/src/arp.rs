@@ -13,6 +13,9 @@
 //!   not match Ethernet/IPv4 request/reply -> the matching [`ArpError`].
 //! - A sender hardware address that differs from the frame source or is not
 //!   unicast -> [`ArpAction::Ignored`] (no reply, no cache mutation).
+//! - A sender IP of `0.0.0.0` or this host's own IP -> [`ArpAction::Ignored`]
+//!   (no cache slot consumed, no self-mapping poisoned).
+//! - A reply not unicast to this host's hardware address -> [`ArpAction::Ignored`].
 //! - A build buffer shorter than 28 bytes -> [`ArpError::BufferTooSmall`]
 //!   (buffer left untouched).
 //! - A cache insert for a new address when full -> [`ArpError::CacheFull`]
@@ -28,7 +31,7 @@
 //! [`ArpEndpoint::send_request`]), cache ageing, gratuitous ARP, RARP, and the
 //! live e1000 `Nic` seam (tracked with REVIEW #1431 F3 for the live slice).
 
-use crate::eth::{EthError, EtherType, EthernetEndpoint, EthernetFrame};
+use crate::eth::{EthError, EtherType, EthernetEndpoint, EthernetFrame, FrameDestination};
 use crate::net::{MacAddress, Nic, MAC_LEN};
 
 /// Exact ARP packet size for Ethernet/IPv4 (RFC 826).
@@ -444,6 +447,9 @@ impl<N: Nic> ArpEndpoint<N> {
         if packet.sender_mac() != frame.src() || !packet.sender_mac().is_unicast() {
             return Ok(ArpAction::Ignored);
         }
+        if packet.sender_ip() == Ipv4Address::UNSPECIFIED || packet.sender_ip() == self.local_ip {
+            return Ok(ArpAction::Ignored);
+        }
         match packet.opcode() {
             ArpOpcode::Request => {
                 if packet.target_ip() != self.local_ip {
@@ -457,6 +463,9 @@ impl<N: Nic> ArpEndpoint<N> {
                 Ok(ArpAction::Replied)
             }
             ArpOpcode::Reply => {
+                if frame.destination(self.local_mac()) != FrameDestination::Local {
+                    return Ok(ArpAction::Ignored);
+                }
                 if packet.target_ip() != self.local_ip || packet.target_mac() != self.local_mac() {
                     return Ok(ArpAction::Ignored);
                 }
@@ -862,6 +871,46 @@ mod tests {
             arp.eth_mut().receive(&mut buf).unwrap_err(),
             EthError::Nic(NicError::QueueEmpty),
             "no reply must be transmitted for rejected senders"
+        );
+    }
+
+    #[test]
+    fn broadcast_dst_reply_and_degenerate_sender_ip_are_ignored() {
+        let mut arp = arp_endpoint();
+        let mut buf = [0u8; MAX_FRAME_LEN];
+
+        let reply = ArpPacket::reply(PEER_MAC, PEER_IP, LOCAL_MAC, LOCAL_IP);
+        let (frame, len) = arp_frame(MacAddress::BROADCAST, &reply);
+        inject(&mut arp, &frame[..len]);
+        assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+        assert!(
+            arp.cache().is_empty(),
+            "broadcast-dst reply must not be learned"
+        );
+
+        for sender_ip in [Ipv4Address::UNSPECIFIED, LOCAL_IP] {
+            let request = ArpPacket::request(PEER_MAC, sender_ip, LOCAL_IP);
+            let (frame, len) = arp_frame(MacAddress::BROADCAST, &request);
+            inject(&mut arp, &frame[..len]);
+            assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+            assert!(
+                arp.cache().is_empty(),
+                "degenerate request sender_ip must not be learned"
+            );
+
+            let reply = ArpPacket::reply(PEER_MAC, sender_ip, LOCAL_MAC, LOCAL_IP);
+            let (frame, len) = arp_frame(LOCAL_MAC, &reply);
+            inject(&mut arp, &frame[..len]);
+            assert_eq!(arp.receive(&mut buf).unwrap(), ArpAction::Ignored);
+            assert!(
+                arp.cache().is_empty(),
+                "degenerate reply sender_ip must not be learned"
+            );
+        }
+        assert_eq!(
+            arp.eth_mut().receive(&mut buf).unwrap_err(),
+            EthError::Nic(NicError::QueueEmpty),
+            "no reply must be transmitted for ignored senders"
         );
     }
 

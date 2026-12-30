@@ -31,6 +31,7 @@ pub mod cpu;
 pub mod eth;
 pub mod frame_alloc;
 pub mod fs;
+pub mod ipv4;
 pub mod latency;
 pub mod net;
 pub mod nvme;
