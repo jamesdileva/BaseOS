@@ -31,11 +31,18 @@
 //! Trailing bytes past `total_length` are ignored on parse because Ethernet
 //! pads short frames to the 60-byte minimum on the wire.
 //!
+//! [`Ipv4Endpoint::dispatch_frame`] / [`Ipv4Endpoint::receive_dispatch`] add
+//! the combined ARP/IPv4 RX path: EtherType ARP is routed to the underlying
+//! [`ArpEndpoint`] (so inbound ARP is learned/replied, never silently dropped),
+//! EtherType IPv4 goes through [`Ipv4Endpoint::process_frame`], and any other
+//! EtherType is reported as [`DispatchAction::Other`] without mutation.
+//! Per-layer failures are kept distinct in [`DispatchError`].
+//!
 //! Out of scope this slice: IPv4 options, fragmentation/reassembly, subnet
 //! routing/gateway selection (on-link ARP resolution only), UDP/TCP (ICMP
 //! rides in [`crate::icmp`]), IPv6, and the live e1000 `Nic` seam.
 
-use crate::arp::{ArpEndpoint, Ipv4Address};
+use crate::arp::{ArpAction, ArpEndpoint, ArpError, Ipv4Address};
 use crate::eth::{EthError, EtherType, EthernetEndpoint, EthernetFrame, MAX_PAYLOAD_LEN};
 use crate::net::{MacAddress, Nic, MAX_FRAME_LEN};
 
@@ -273,6 +280,28 @@ pub enum Ipv4Action<'a> {
     Received(Ipv4Packet<'a>),
 }
 
+/// Result of combined ARP/IPv4 RX dispatch for one Ethernet frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchAction<'a> {
+    /// An ARP frame was handled by the [`ArpEndpoint`].
+    Arp(ArpAction),
+    /// An IPv4 frame was handled by [`Ipv4Endpoint::process_frame`].
+    Ipv4(Ipv4Action<'a>),
+    /// EtherType was neither ARP nor IPv4; nothing was parsed or changed.
+    Other,
+}
+
+/// Failure from combined ARP/IPv4 RX dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchError {
+    /// ARP layer refusal (malformed ARP addressed to this host, cache full,
+    /// or Ethernet/NIC refusal while replying).
+    Arp(ArpError),
+    /// IPv4/Ethernet layer refusal (malformed addressed IPv4 or Ethernet/NIC
+    /// refusal).
+    Ipv4(Ipv4Error),
+}
+
 /// IPv4 layered over an [`ArpEndpoint`] and its [`Nic`].
 #[derive(Debug)]
 pub struct Ipv4Endpoint<N: Nic> {
@@ -280,7 +309,10 @@ pub struct Ipv4Endpoint<N: Nic> {
 }
 
 impl<N: Nic> Ipv4Endpoint<N> {
-    /// Bind an ARP endpoint and local IPv4 address.
+    /// Bind an ARP endpoint and local IPv4 address. `local_ip` must be a
+    /// valid unicast host address; the constructor does not validate it, and a
+    /// degenerate value would make `send` emit a source `parse` rejects as
+    /// `BadSource` (live wiring must supply a real address).
     #[must_use]
     pub const fn new(nic: N, local_ip: Ipv4Address) -> Self {
         Self {
@@ -376,6 +408,43 @@ impl<N: Nic> Ipv4Endpoint<N> {
     pub fn receive<'a>(&mut self, buf: &'a mut [u8]) -> Result<Ipv4Action<'a>, Ipv4Error> {
         let (_, frame) = self.arp.eth_mut().receive(buf)?;
         self.process_frame(&frame)
+    }
+
+    /// Dispatch one parsed Ethernet frame by EtherType: ARP goes to the
+    /// underlying [`ArpEndpoint`] (learn/reply), IPv4 goes to
+    /// [`Self::process_frame`], and every other EtherType is
+    /// [`DispatchAction::Other`] without mutation.
+    pub fn dispatch_frame<'a>(
+        &mut self,
+        frame: &EthernetFrame<'a>,
+    ) -> Result<DispatchAction<'a>, DispatchError> {
+        match frame.ether_type() {
+            EtherType::ARP => self
+                .arp
+                .process_frame(frame)
+                .map(DispatchAction::Arp)
+                .map_err(DispatchError::Arp),
+            EtherType::IPV4 => self
+                .process_frame(frame)
+                .map(DispatchAction::Ipv4)
+                .map_err(DispatchError::Ipv4),
+            _ => Ok(DispatchAction::Other),
+        }
+    }
+
+    /// Receive one frame from the NIC and dispatch it to ARP or IPv4 by
+    /// EtherType. Unlike [`Self::receive`], an inbound ARP frame is not
+    /// dropped: it is learned or answered through the [`ArpEndpoint`].
+    pub fn receive_dispatch<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+    ) -> Result<DispatchAction<'a>, DispatchError> {
+        let (_, frame) = self
+            .arp
+            .eth_mut()
+            .receive(buf)
+            .map_err(|error| DispatchError::Ipv4(Ipv4Error::Eth(error)))?;
+        self.dispatch_frame(&frame)
     }
 }
 
@@ -890,6 +959,185 @@ mod tests {
             ipv4.send(PEER_IP, IpProtocol::UDP, IPV4_DEFAULT_TTL, b"x")
                 .unwrap_err(),
             Ipv4Error::Eth(EthError::Nic(NicError::LinkDown))
+        );
+    }
+
+    fn arp_frame(dst: MacAddress, packet: &ArpPacket) -> ([u8; MAX_FRAME_LEN], usize) {
+        let mut payload = [0u8; ARP_PACKET_LEN];
+        let plen = packet.write(&mut payload).unwrap();
+        let mut frame = [0u8; MAX_FRAME_LEN];
+        let len = write_frame(
+            &mut frame,
+            dst,
+            packet.sender_mac(),
+            EtherType::ARP,
+            &payload[..plen],
+        )
+        .unwrap();
+        (frame, len)
+    }
+
+    #[test]
+    fn dispatch_routes_arp_reply_to_arp_endpoint_and_learns_sender() {
+        let mut ipv4 = endpoint();
+        let reply = ArpPacket::reply(PEER_MAC, PEER_IP, LOCAL_MAC, LOCAL_IP);
+        let (frame, len) = arp_frame(LOCAL_MAC, &reply);
+        inject(&mut ipv4, &frame[..len]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap(),
+            DispatchAction::Arp(ArpAction::Learned)
+        );
+        assert_eq!(
+            ipv4.arp().cache().lookup(PEER_IP),
+            Some(PEER_MAC),
+            "ARP must be learned through combined dispatch, not dropped"
+        );
+        // The learned mapping unblocks IPv4 send without a separate ARP RX.
+        ipv4.send(PEER_IP, IpProtocol::UDP, IPV4_DEFAULT_TTL, b"ok")
+            .unwrap();
+        let (_, sent) = ipv4.eth_mut().receive(&mut buf).unwrap();
+        assert_eq!(sent.dst(), PEER_MAC);
+        assert_eq!(sent.ether_type(), EtherType::IPV4);
+    }
+
+    #[test]
+    fn dispatch_routes_arp_request_and_sends_reply() {
+        let mut ipv4 = endpoint();
+        let request = ArpPacket::request(PEER_MAC, PEER_IP, LOCAL_IP);
+        let (frame, len) = arp_frame(MacAddress::BROADCAST, &request);
+        inject(&mut ipv4, &frame[..len]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap(),
+            DispatchAction::Arp(ArpAction::Replied)
+        );
+        assert_eq!(ipv4.arp().cache().lookup(PEER_IP), Some(PEER_MAC));
+        let (_, sent) = ipv4.eth_mut().receive(&mut buf).unwrap();
+        assert_eq!(sent.dst(), PEER_MAC);
+        assert_eq!(sent.ether_type(), EtherType::ARP);
+        let reply = ArpPacket::parse(sent.payload()).unwrap();
+        assert_eq!(reply.opcode(), crate::arp::ArpOpcode::Reply);
+        assert_eq!(reply.sender_mac(), LOCAL_MAC);
+        assert_eq!(reply.sender_ip(), LOCAL_IP);
+        assert_eq!(reply.target_mac(), PEER_MAC);
+        assert_eq!(reply.target_ip(), PEER_IP);
+    }
+
+    #[test]
+    fn dispatch_routes_ipv4_and_reports_other_ethertypes() {
+        let mut ipv4 = endpoint();
+        let mut packet_wire = [0u8; 64];
+        let plen = write_packet(
+            &mut packet_wire,
+            PEER_IP,
+            LOCAL_IP,
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"dgram",
+        )
+        .unwrap();
+        let (frame, len) = ipv4_frame(LOCAL_MAC, &packet_wire[..plen]);
+        inject(&mut ipv4, &frame[..len]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        match ipv4.receive_dispatch(&mut buf).unwrap() {
+            DispatchAction::Ipv4(Ipv4Action::Received(packet)) => {
+                assert_eq!(packet.src(), PEER_IP);
+                assert_eq!(packet.dst(), LOCAL_IP);
+                assert_eq!(packet.protocol(), IpProtocol::UDP);
+                assert_eq!(packet.payload(), b"dgram");
+            }
+            other => panic!("expected Ipv4(Received), got {other:?}"),
+        }
+        assert!(ipv4.arp().cache().is_empty());
+
+        let mut other = [0u8; 60];
+        let olen = write_frame(&mut other, LOCAL_MAC, PEER_MAC, EtherType::IPV6, b"v6").unwrap();
+        inject(&mut ipv4, &other[..olen]);
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap(),
+            DispatchAction::Other
+        );
+        assert!(ipv4.arp().cache().is_empty());
+    }
+
+    #[test]
+    fn dispatch_ignores_foreign_arp_and_ipv4_frames() {
+        let mut ipv4 = endpoint();
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let other_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x77]);
+        let reply = ArpPacket::reply(PEER_MAC, PEER_IP, LOCAL_MAC, LOCAL_IP);
+        let (frame, len) = arp_frame(other_mac, &reply);
+        inject(&mut ipv4, &frame[..len]);
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap(),
+            DispatchAction::Arp(ArpAction::Ignored)
+        );
+        assert!(ipv4.arp().cache().is_empty());
+
+        let mut packet_wire = [0u8; 64];
+        let plen = write_packet(
+            &mut packet_wire,
+            PEER_IP,
+            Ipv4Address::new([192, 168, 1, 99]),
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"foreign",
+        )
+        .unwrap();
+        let (frame, len) = ipv4_frame(LOCAL_MAC, &packet_wire[..plen]);
+        inject(&mut ipv4, &frame[..len]);
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap(),
+            DispatchAction::Ipv4(Ipv4Action::Ignored)
+        );
+    }
+
+    #[test]
+    fn dispatch_fails_closed_on_malformed_arp_and_ipv4() {
+        let mut ipv4 = endpoint();
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let mut raw = [0u8; MAX_FRAME_LEN];
+        let bad_arp_len = write_frame(
+            &mut raw,
+            MacAddress::BROADCAST,
+            PEER_MAC,
+            EtherType::ARP,
+            &[0u8; ARP_PACKET_LEN - 1],
+        )
+        .unwrap();
+        inject(&mut ipv4, &raw[..bad_arp_len]);
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap_err(),
+            DispatchError::Arp(crate::arp::ArpError::Truncated)
+        );
+        assert!(ipv4.arp().cache().is_empty());
+        assert_eq!(
+            ipv4.eth_mut().receive(&mut buf).unwrap_err(),
+            EthError::Nic(NicError::QueueEmpty),
+            "malformed ARP must not transmit a reply"
+        );
+
+        let mut packet_wire = [0u8; 64];
+        let plen = write_packet(
+            &mut packet_wire,
+            PEER_IP,
+            LOCAL_IP,
+            IpProtocol::UDP,
+            IPV4_DEFAULT_TTL,
+            b"bad",
+        )
+        .unwrap();
+        packet_wire[8] = 1;
+        let (frame, len) = ipv4_frame(LOCAL_MAC, &packet_wire[..plen]);
+        inject(&mut ipv4, &frame[..len]);
+        assert_eq!(
+            ipv4.receive_dispatch(&mut buf).unwrap_err(),
+            DispatchError::Ipv4(Ipv4Error::BadChecksum)
+        );
+        assert_eq!(
+            ipv4.eth_mut().receive(&mut buf).unwrap_err(),
+            EthError::Nic(NicError::QueueEmpty)
         );
     }
 }

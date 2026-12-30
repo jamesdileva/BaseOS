@@ -12445,3 +12445,52 @@ Format per entry (per `implementation-guide.md` §31):
   F3 live e1000 `Nic` seam deferred to live-wiring slice; combined IPv4/ARP RX
   dispatch tracked by board #1444 before live wiring; ARP cache-full DoS /
   ageing accepted for later; ICMP error messages and UDP/TCP deferred.
+
+## S17 slice 5: combined ARP/IPv4 RX dispatch (+ REVIEW #1446 doc nits) (2026-12-29)
+
+- **Decision:** add `DispatchAction`/`DispatchError` and
+  `Ipv4Endpoint::dispatch_frame`/`receive_dispatch` in `ipv4.rs`: frames are
+  routed by EtherType so ARP goes to the underlying `ArpEndpoint`
+  (learn/reply/ignore), IPv4 goes through the existing
+  `Ipv4Endpoint::process_frame`, and any other EtherType returns
+  `DispatchAction::Other` with no mutation; per-layer failures stay distinct
+  (`DispatchError::Arp` / `DispatchError::Ipv4`). `IcmpEndpoint` now uses the
+  combined dispatch in `process_frame` (hence `receive`), adds
+  `IcmpAction::Arp(ArpAction)` and `IcmpError::Arp(ArpError)` with a
+  `From<DispatchError>` mapping, so inbound ARP frames received through the
+  top-level endpoint are processed instead of dropped as `NotIpv4`. Also closes
+  the REVIEW #1446 non-blocking doc nits: `IcmpEchoPacket::write` doc now says
+  only the IP message limit is enforced there (Ethernet-carried limit enforced
+  by `send_echo_request`), and `Ipv4Endpoint::new`/`IcmpEndpoint::new` document
+  that `local_ip` must be a valid unicast address (not validated by the const
+  constructor).
+- **Why:** the slice 4 review flagged that `IcmpEndpoint::receive` consumed ARP
+  frames and returned `NotIpv4`, dropping them; live e1000 wiring needs one RX
+  path where ARP learning/replies actually happen before IPv4/ICMP traffic.
+  The two doc nits were cheap truthfulness fixes on files this slice edits.
+- **Alternatives:** (a) new standalone `NetStack` wrapper owning the chain
+  (rejected: duplicates ownership and would split ICMP); (b) change
+  `Ipv4Action` to carry ARP (rejected: churns existing `NotIpv4` semantics and
+  couples the IPv4 codec to ARP actions); (c) let callers inspect EtherType and
+  call the right endpoint themselves (rejected: that is the bug the task
+  tracks; one dispatch entry point keeps live wiring fail-closed).
+- **Failure model:** ARP EtherType with malformed addressed payload ->
+  `DispatchError::Arp(ArpError)` (also `IcmpError::Arp`), cache unchanged, no
+  reply; ARP cache full on request -> `CacheFull`; refused ARP reply ->
+  `ArpError::Eth` with cache unchanged; IPv4 layer failures unchanged
+  (`DispatchError::Ipv4(Ipv4Error)`); other EtherTypes never mutate state or
+  send.
+- **Expected:** 5 new ipv4 tests (23 ipv4) + 3 new icmp tests (14 icmp), kernel
+  lib 728 passed / 1 ignored.
+- **Measured:** `cargo test -p baseos-kernel --lib ipv4::` 23/23; `icmp::`
+  14/14; `cargo test -p baseos-kernel --lib` 728 passed / 1 ignored; full
+  `cargo test` green (kernel 728/1 ignored, serial-marker 4 + 2 + 4, version 2,
+  doc-tests 5, boot-info 23); `cargo clippy -p baseos-kernel --lib
+  --all-targets -- -D warnings` clean; `cargo fmt --all -- --check` clean.
+- **Final:** committed; S17 slice 5 host slice complete. Residuals: F3 live
+  e1000 `Nic` seam still deferred to live-wiring slice; ARP auto-reply has no
+  rate limit (spoofed-source reflection accepted for host slice); IPv4
+  `BadSource` does not cover 127/8 or 240/4 and parse-before-dst can return
+  `Err` for a foreign-dst frame with a degenerate source (pre-existing pattern,
+  hardening candidate); ARP cache-full DoS / ageing accepted for later; ICMP
+  error messages, IPv4 options/fragments/routing, and UDP/TCP deferred.

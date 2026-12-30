@@ -5,30 +5,35 @@
 //! [`IcmpEndpoint`] layered over [`Ipv4Endpoint`]: it sends echo requests
 //! through the ARP-resolved IPv4 path, answers inbound echo requests addressed
 //! to this host with an echo reply carrying the same identifier/sequence/data,
-//! and delivers inbound echo replies to the caller. No allocation, no live
-//! hardware: host tests drive it over the reference `LoopbackNic`.
+//! and delivers inbound echo replies to the caller. Its RX path uses the
+//! combined ARP/IPv4 dispatch, so inbound ARP frames are routed to the ARP
+//! endpoint (learned/replied, not dropped by the IPv4 layer) and reported as
+//! [`IcmpAction::Arp`]. No allocation, no live hardware: host tests drive it
+//! over the reference `LoopbackNic`.
 //!
 //! Failure model (fail-closed, never panics, no partial mutation on refuse):
 //! - ICMP message shorter than 8 bytes -> [`IcmpError::Truncated`].
 //! - Type other than echo request (8) or echo reply (0) -> [`IcmpError::BadType`].
 //! - Non-zero code -> [`IcmpError::BadCode`].
 //! - Non-zero checksum verification -> [`IcmpError::BadChecksum`].
-//! - Build payload above the IPv4/Ethernet ICMP message limit or the IP
-//!   message limit -> [`IcmpError::PacketTooLarge`], buffer untouched.
+//! - `IcmpEchoPacket::write` payload above the IPv4 ICMP message limit
+//!   ([`ICMP_MAX_MESSAGE_LEN`]); `send_echo_request` payload above the
+//!   Ethernet-carried limit ([`ICMP_MAX_ETHERNET_PAYLOAD`]) ->
+//!   [`IcmpError::PacketTooLarge`], buffer untouched / nothing transmitted.
 //! - Build buffer too short -> [`IcmpError::BufferTooSmall`], buffer untouched.
 //! - Underlying IPv4 refusal (truncated/bad header, ARP unresolved, Ethernet
-//!   refusal) is preserved as [`IcmpError::Ipv4`]; a refused echo reply sends
-//!   nothing.
+//!   refusal) is preserved as [`IcmpError::Ipv4`]; ARP refusal is preserved as
+//!   [`IcmpError::Arp`]; a refused echo reply sends nothing.
 //!
 //! Out of scope this slice: ICMP error messages (destination unreachable, time
 //! exceeded, redirect), timestamp/info queries, IPv4 options/fragments, and
 //! the live e1000 `Nic` seam.
 
-use crate::arp::Ipv4Address;
+use crate::arp::{ArpAction, ArpError, Ipv4Address};
 use crate::eth::{EthError, EthernetFrame};
 use crate::ipv4::{
-    checksum, IpProtocol, Ipv4Action, Ipv4Endpoint, Ipv4Error, IPV4_DEFAULT_TTL,
-    IPV4_MAX_ETHERNET_PAYLOAD, IPV4_MAX_PACKET_LEN, IPV4_MIN_HEADER_LEN,
+    checksum, DispatchAction, DispatchError, IpProtocol, Ipv4Action, Ipv4Endpoint, Ipv4Error,
+    IPV4_DEFAULT_TTL, IPV4_MAX_ETHERNET_PAYLOAD, IPV4_MAX_PACKET_LEN, IPV4_MIN_HEADER_LEN,
 };
 use crate::net::{MacAddress, Nic};
 
@@ -91,15 +96,27 @@ pub enum IcmpError {
     BadChecksum,
     /// Caller build buffer cannot hold the message (nothing written).
     BufferTooSmall,
-    /// Message exceeds the ICMP/IPv4/Ethernet payload limit.
+    /// Message exceeds the ICMP/IPv4 message limit on write, or the
+    /// Ethernet-carried payload limit on send.
     PacketTooLarge,
     /// Underlying IPv4 refusal.
     Ipv4(Ipv4Error),
+    /// Underlying ARP refusal during combined RX dispatch.
+    Arp(ArpError),
 }
 
 impl From<Ipv4Error> for IcmpError {
     fn from(error: Ipv4Error) -> Self {
         Self::Ipv4(error)
+    }
+}
+
+impl From<DispatchError> for IcmpError {
+    fn from(error: DispatchError) -> Self {
+        match error {
+            DispatchError::Arp(error) => Self::Arp(error),
+            DispatchError::Ipv4(error) => Self::Ipv4(error),
+        }
     }
 }
 
@@ -163,8 +180,9 @@ impl<'a> IcmpEchoPacket<'a> {
     }
 
     /// Serialize into `out`, returning the ICMP message length. Fails closed
-    /// without touching `out` when the message exceeds the IP limit or `out`
-    /// is too short.
+    /// without touching `out` when the message exceeds the IP message limit
+    /// ([`ICMP_MAX_MESSAGE_LEN`]) or `out` is too short. Ethernet-carried
+    /// sending enforces [`ICMP_MAX_ETHERNET_PAYLOAD`] separately.
     pub fn write(&self, out: &mut [u8]) -> Result<usize, IcmpError> {
         let total = ICMP_ECHO_HEADER_LEN
             .checked_add(self.payload.len())
@@ -214,11 +232,13 @@ impl<'a> IcmpEchoPacket<'a> {
 /// Result of feeding one received Ethernet frame to [`IcmpEndpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IcmpAction<'a> {
-    /// EtherType was not IPv4.
+    /// EtherType was neither IPv4 nor ARP.
     NotIpv4,
     /// Frame was not addressed to this host, carried another protocol, or was
     /// otherwise ignored by the IPv4 layer.
     Ignored,
+    /// An ARP frame was routed to and handled by the ARP endpoint.
+    Arp(ArpAction),
     /// An echo request for this host was answered with an echo reply.
     Replied,
     /// A well-formed echo reply addressed to this host.
@@ -232,7 +252,10 @@ pub struct IcmpEndpoint<N: Nic> {
 }
 
 impl<N: Nic> IcmpEndpoint<N> {
-    /// Bind an IPv4 endpoint and local IPv4 address.
+    /// Bind an IPv4 endpoint and local IPv4 address. `local_ip` must be a
+    /// valid unicast host address; the constructor does not validate it, and a
+    /// degenerate value would make `send` emit a source `parse` rejects as
+    /// `BadSource` (live wiring must supply a real address).
     #[must_use]
     pub const fn new(nic: N, local_ip: Ipv4Address) -> Self {
         Self {
@@ -285,18 +308,22 @@ impl<N: Nic> IcmpEndpoint<N> {
         Ok(())
     }
 
-    /// Process one parsed Ethernet frame: answer an echo request for this host
-    /// (using the learned ARP mapping for the sender) or deliver an echo
-    /// reply. Non-IPv4 and non-ICMP frames are ignored without error; malformed
-    /// ICMP addressed to this host fails closed with no reply transmitted.
+    /// Process one parsed Ethernet frame via combined ARP/IPv4 dispatch: ARP
+    /// frames go to the ARP endpoint (learn/reply), and IPv4 echo requests for
+    /// this host are answered (using the learned ARP mapping for the sender)
+    /// while IPv4 echo replies are delivered. Non-ICMP IPv4 and non-IP/non-ARP
+    /// frames are ignored without error; malformed addressed ARP or ICMP fails
+    /// closed with no reply transmitted.
     pub fn process_frame<'a>(
         &mut self,
         frame: &EthernetFrame<'a>,
     ) -> Result<IcmpAction<'a>, IcmpError> {
-        let packet = match self.ipv4.process_frame(frame)? {
-            Ipv4Action::NotIpv4 => return Ok(IcmpAction::NotIpv4),
-            Ipv4Action::Ignored => return Ok(IcmpAction::Ignored),
-            Ipv4Action::Received(packet) => packet,
+        let packet = match self.ipv4.dispatch_frame(frame)? {
+            DispatchAction::Other => return Ok(IcmpAction::NotIpv4),
+            DispatchAction::Arp(action) => return Ok(IcmpAction::Arp(action)),
+            DispatchAction::Ipv4(Ipv4Action::NotIpv4) => return Ok(IcmpAction::Ignored),
+            DispatchAction::Ipv4(Ipv4Action::Ignored) => return Ok(IcmpAction::Ignored),
+            DispatchAction::Ipv4(Ipv4Action::Received(packet)) => packet,
         };
         if packet.protocol() != IpProtocol::ICMP {
             return Ok(IcmpAction::Ignored);
@@ -642,20 +669,101 @@ mod tests {
         assert_eq!(icmp.receive(&mut buf).unwrap(), IcmpAction::Ignored);
         expect_no_tx(&mut icmp);
 
-        let mut arp_payload = [0u8; ARP_PACKET_LEN];
-        let arp = ArpPacket::request(PEER_MAC, PEER_IP, LOCAL_IP);
-        let alen = arp.write(&mut arp_payload).unwrap();
-        let mut arp_frame = [0u8; MAX_FRAME_LEN];
+        let mut other = [0u8; 60];
+        let olen = write_frame(&mut other, LOCAL_MAC, PEER_MAC, EtherType::IPV6, b"v6").unwrap();
+        inject(&mut icmp, &other[..olen]);
+        assert_eq!(icmp.receive(&mut buf).unwrap(), IcmpAction::NotIpv4);
+        expect_no_tx(&mut icmp);
+    }
+
+    #[test]
+    fn receive_routes_arp_frames_to_arp_endpoint_not_dropped() {
+        let mut icmp = endpoint();
+        let mut buf = [0u8; MAX_FRAME_LEN];
+
+        // A unicast ARP reply for this host is learned through IcmpEndpoint.
+        let reply = ArpPacket::reply(PEER_MAC, PEER_IP, LOCAL_MAC, LOCAL_IP);
+        let mut payload = [0u8; ARP_PACKET_LEN];
+        let plen = reply.write(&mut payload).unwrap();
+        let mut frame = [0u8; MAX_FRAME_LEN];
         let flen = write_frame(
-            &mut arp_frame,
+            &mut frame,
             LOCAL_MAC,
             PEER_MAC,
             EtherType::ARP,
-            &arp_payload[..alen],
+            &payload[..plen],
         )
         .unwrap();
-        inject(&mut icmp, &arp_frame[..flen]);
-        assert_eq!(icmp.receive(&mut buf).unwrap(), IcmpAction::NotIpv4);
+        inject(&mut icmp, &frame[..flen]);
+        assert_eq!(
+            icmp.receive(&mut buf).unwrap(),
+            IcmpAction::Arp(ArpAction::Learned)
+        );
+        assert_eq!(
+            icmp.ipv4().arp().cache().lookup(PEER_IP),
+            Some(PEER_MAC),
+            "ARP reply must populate the cache instead of being dropped"
+        );
+        expect_no_tx(&mut icmp);
+
+        // The learned mapping unblocks a normal ICMP echo request.
+        icmp.send_echo_request(PEER_IP, 0x0102, 3, b"via-arp")
+            .unwrap();
+        let (_, sent) = icmp.ipv4_mut().eth_mut().receive(&mut buf).unwrap();
+        assert_eq!(sent.dst(), PEER_MAC);
+        assert_eq!(sent.ether_type(), EtherType::IPV4);
+    }
+
+    #[test]
+    fn receive_answers_arp_request_through_combined_dispatch() {
+        let mut icmp = endpoint();
+        let request = ArpPacket::request(PEER_MAC, PEER_IP, LOCAL_IP);
+        let mut payload = [0u8; ARP_PACKET_LEN];
+        let plen = request.write(&mut payload).unwrap();
+        let mut frame = [0u8; MAX_FRAME_LEN];
+        let flen = write_frame(
+            &mut frame,
+            MacAddress::BROADCAST,
+            PEER_MAC,
+            EtherType::ARP,
+            &payload[..plen],
+        )
+        .unwrap();
+        inject(&mut icmp, &frame[..flen]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            icmp.receive(&mut buf).unwrap(),
+            IcmpAction::Arp(ArpAction::Replied)
+        );
+        assert_eq!(icmp.ipv4().arp().cache().lookup(PEER_IP), Some(PEER_MAC));
+        let (_, sent) = icmp.ipv4_mut().eth_mut().receive(&mut buf).unwrap();
+        assert_eq!(sent.dst(), PEER_MAC);
+        assert_eq!(sent.ether_type(), EtherType::ARP);
+        let arp_reply = ArpPacket::parse(sent.payload()).unwrap();
+        assert_eq!(arp_reply.opcode(), crate::arp::ArpOpcode::Reply);
+        assert_eq!(arp_reply.sender_ip(), LOCAL_IP);
+        assert_eq!(arp_reply.target_ip(), PEER_IP);
+    }
+
+    #[test]
+    fn malformed_arp_fails_closed_without_reply() {
+        let mut icmp = endpoint();
+        let mut raw = [0u8; MAX_FRAME_LEN];
+        let len = write_frame(
+            &mut raw,
+            MacAddress::BROADCAST,
+            PEER_MAC,
+            EtherType::ARP,
+            &[0u8; ARP_PACKET_LEN - 1],
+        )
+        .unwrap();
+        inject(&mut icmp, &raw[..len]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            icmp.receive(&mut buf).unwrap_err(),
+            IcmpError::Arp(crate::arp::ArpError::Truncated)
+        );
+        assert!(icmp.ipv4().arp().cache().is_empty());
         expect_no_tx(&mut icmp);
     }
 
