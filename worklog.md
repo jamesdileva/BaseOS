@@ -12220,3 +12220,35 @@ Format per entry (per `implementation-guide.md` §31):
   invalid-UTF-8 / U+FFFD offenders.
 - **Final:** committed; #139/#128 closure from REVIEW #1423/#1426 stands with no
   open residual; S16 complete.
+
+## S17 slice 1: Ethernet II frame layer (host-verifiable) (2026-12-29)
+
+- **Decision:** add `crates/kernel/src/eth.rs` with the Ethernet II codec: a
+  14-byte destination/source/EtherType header, `EtherType` constants for
+  IPv4/ARP/IPv6, an `EthernetFrame` parsed view with an `is_for(local)` address
+  filter (own unicast or broadcast), a fail-closed `write_frame` builder, and
+  an `EthernetEndpoint<N: Nic>` that frames TX with the NIC's own MAC as source
+  and parses RX over the existing `Nic` trait. No new dependency, `core`-only.
+- **Why:** S17 (Network Stack) opens with Ethernet; pinning the L2 header and
+  its failure model on the host lets ARP/IP/UDP/TCP build directly on it and
+  gives the live e1000 path a typed frame layer without touching MMIO again.
+- **Alternatives:** (a) put the codec in `net.rs` (rejected: that file is
+  already ~7.6k lines and driver-specific); (b) lean on the `Nic` raw-frame
+  interface and let each upper layer parse headers ad hoc (rejected: repeated
+  bounds checks and inconsistent error tokens); (c) include a VLAN/802.3 tag
+  parser now (rejected: scope growth, no roadmap consumer yet).
+- **Failure model:** frame shorter than 14 bytes -> `EthError::FrameTooShort`;
+  payload above `MAX_PAYLOAD_LEN` (1500) -> `EthError::FrameTooLarge` with
+  nothing transmitted; undersized build buffer -> `EthError::BufferTooSmall`
+  with the buffer left untouched; NIC refusal preserved as `EthError::Nic`.
+- **Expected:** 8 host tests pass (round trip over `LoopbackNic`, big-endian
+  EtherType bytes, 13-byte reject + header-only accept, broadcast filter,
+  oversized-path no-TX, max-payload exact fit, short-buffer no-partial-write,
+  link-down propagation).
+- **Measured:** `cargo test -p baseos-kernel eth::` 8/8 pass; default
+  `cargo test` green (kernel 673 passed / 1 ignored, boot-info 23, serial-marker
+  4 + guard 2 + S01 harness 4, version 2, doc-tests 5); `cargo clippy -p
+  baseos-kernel --all-targets -- -D warnings` clean; `cargo fmt --all -- --check`
+  clean.
+- **Final:** committed; S17 slice 1 host slice complete, next S17 slice is ARP
+  over this frame layer.

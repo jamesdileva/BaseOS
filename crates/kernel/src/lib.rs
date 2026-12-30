@@ -27,6 +27,7 @@ use baseos_boot_info::{write_str, write_u64_dec, write_u64_hex, BootInfo};
 /// `cpu::probe_addr_valid` without an `unsafe` block.
 pub mod block;
 pub mod cpu;
+pub mod eth;
 pub mod frame_alloc;
 pub mod fs;
 pub mod latency;
