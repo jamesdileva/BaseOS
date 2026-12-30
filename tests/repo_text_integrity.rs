@@ -1,7 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// Invariant: every file tracked by git that looks like text (no NUL byte) must
+// be valid UTF-8 and free of literal U+FFFD. Binary files (any NUL byte) are
+// skipped wholesale so a committed fixture (e.g. .bin/image) does not fail the
+// guard. Scope note: `git ls-files` covers committed content only; mojibake in
+// an untracked draft is not seen until it is staged/committed.
+
 const REPLACEMENT_CHAR: char = '\u{FFFD}';
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0)
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -60,6 +70,9 @@ fn guard_rejects_invalid_utf8_and_literal_replacement_char() {
     assert!(literal[0].contains("U+FFFD"));
 
     assert!(text_integrity_findings("good.md", "ok \u{2014} fine\n".as_bytes()).is_empty());
+
+    assert!(is_binary(b"\x7fELF\0\x01\xff"));
+    assert!(!is_binary("plain text \u{2014} no NUL\n".as_bytes()));
 }
 
 #[test]
@@ -73,6 +86,9 @@ fn tracked_text_files_have_no_mojibake() {
         let path = root.join(rel);
         let bytes =
             std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        if is_binary(&bytes) {
+            continue;
+        }
         findings.extend(text_integrity_findings(rel, &bytes));
     }
 

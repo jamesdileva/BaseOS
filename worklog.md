@@ -12200,3 +12200,23 @@ Format per entry (per `implementation-guide.md` §31):
 - **#128 close-out:** REVIEW #1423 approved the live NIC-WIRE slice; the only
   remaining blocker was this doc defect, fixed and guarded here, so #128 has
   no open residual and no further S16 work is required.
+
+## S16 #139 follow-up: text-integrity guard skips NUL-byte binaries (REVIEW #1426 nit 2) (2026-12-29)
+
+- **Decision:** the repo text-integrity guard now skips any tracked file whose
+  bytes contain a NUL (`is_binary`), and documents that its scope is committed
+  content only (`git ls-files`).
+- **Why:** REVIEW #1426 nit 2: the guard treated every tracked file as UTF-8
+  text; a future committed binary fixture would fail the check and invite an ad
+  hoc weakening. Nit 1 (untracked drafts invisible) is now recorded as a scope
+  note rather than left implicit.
+- **Alternatives:** (a) leave as-is and handle binaries when one appears
+  (rejected: requires re-touching the guard under time pressure); (b) extension
+  allowlist (rejected: brittle, new text extensions would be silently skipped).
+- **Expected:** NUL-containing bytes skipped; text files still checked; unit
+  test pins `is_binary` on an ELF-like prefix and a plain UTF-8 sample.
+- **Measured:** `cargo test --test repo_text_integrity` passes 2/2 with the new
+  assertions; `cargo fmt --all -- --check` clean; tracked tree still has 0
+  invalid-UTF-8 / U+FFFD offenders.
+- **Final:** committed; #139/#128 closure from REVIEW #1423/#1426 stands with no
+  open residual; S16 complete.
