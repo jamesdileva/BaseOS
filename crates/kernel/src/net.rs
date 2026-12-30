@@ -288,6 +288,11 @@ pub trait Nic {
     /// still deliverable while the link is down (they arrived before the drop),
     /// so `receive` does not consult [`Nic::link`]. A driver must not assume a
     /// down link flushes or hides queued frames.
+    ///
+    /// Length invariant: a conforming driver returns `len <= buf.len()` (the
+    /// reference backends copy into `buf` and return the copied count).
+    /// [`crate::eth::EthernetEndpoint::receive`] re-checks this fail-closed and
+    /// refuses a larger report instead of panicking on a slice.
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NicError>;
 }
 

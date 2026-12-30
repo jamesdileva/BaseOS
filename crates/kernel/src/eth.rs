@@ -11,7 +11,8 @@
 //! - A raw frame shorter than the 14-byte header -> [`EthError::FrameTooShort`].
 //! - A raw frame above [`MAX_FRAME_LEN`] -> [`EthError::FrameTooLarge`]. A
 //!   payload above [`MAX_PAYLOAD_LEN`] likewise -> [`EthError::FrameTooLarge`]
-//!   (nothing is transmitted).
+//!   (nothing is transmitted). A `Nic::receive` reporting more bytes than the
+//!   caller buffer holds is also refused with `FrameTooLarge`, never sliced.
 //! - A caller buffer shorter than the frame being built ->
 //!   [`EthError::BufferTooSmall`] (the buffer is left untouched).
 //! - A NIC refusal (down link, queue full, ...) is preserved as
@@ -261,13 +262,16 @@ impl<N: Nic> EthernetEndpoint<N> {
         buf: &'a mut [u8],
     ) -> Result<(usize, EthernetFrame<'a>), EthError> {
         let len = self.nic.receive(buf)?;
+        if len > buf.len() {
+            return Err(EthError::FrameTooLarge);
+        }
         let frame = EthernetFrame::parse(&buf[..len])?;
         Ok((len, frame))
     }
 }
 
-/// `true` when every length in `MIN_FRAME_LEN..=MAX_FRAME_LEN` is accepted by
-/// [`write_frame`] and anything below the header is refused.
+/// The Ethernet II header is exactly the NIC minimum frame ([`MIN_FRAME_LEN`]),
+/// and a maximum EtherType payload plus that header fills [`MAX_FRAME_LEN`].
 const _: () = assert!(ETHERNET_HEADER_LEN == MIN_FRAME_LEN);
 const _: () = assert!(MAX_PAYLOAD_LEN + ETHERNET_HEADER_LEN == MAX_FRAME_LEN);
 
@@ -405,6 +409,48 @@ mod tests {
         assert!(
             out.iter().all(|&b| b == 0xEE),
             "a refused build must not write partial output"
+        );
+    }
+
+    struct LyingNic {
+        mac: MacAddress,
+        reported: usize,
+    }
+
+    impl Nic for LyingNic {
+        fn mac(&self) -> MacAddress {
+            self.mac
+        }
+        fn link(&self) -> LinkState {
+            LinkState::Up
+        }
+        fn transmit(&mut self, _frame: &[u8]) -> Result<(), NicError> {
+            Ok(())
+        }
+        fn receive(&mut self, _buf: &mut [u8]) -> Result<usize, NicError> {
+            Ok(self.reported)
+        }
+    }
+
+    #[test]
+    fn nic_reporting_more_than_the_buffer_is_refused_not_panicked() {
+        let mut net = EthernetEndpoint::new(LyingNic {
+            mac: A,
+            reported: MAX_FRAME_LEN + 1,
+        });
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(
+            net.receive(&mut buf).unwrap_err(),
+            EthError::FrameTooLarge,
+            "a hostile NIC length must fail closed before slicing"
+        );
+        let mut short = EthernetEndpoint::new(LyingNic {
+            mac: A,
+            reported: 8,
+        });
+        assert_eq!(
+            short.receive(&mut buf).unwrap_err(),
+            EthError::FrameTooShort
         );
     }
 

@@ -12282,3 +12282,43 @@ Format per entry (per `implementation-guide.md` §31):
   clean.
 - **Final:** committed; REVIEW #1431 F1/F2 closed; F3 (live `Nic` seam) is the
   open note for the live e1000 wiring slice.
+
+## S17 slice 2: ARP over EthernetEndpoint + Nic (host-verifiable) (2026-12-29)
+
+- **Decision:** add `crates/kernel/src/arp.rs`: an RFC 826 Ethernet/IPv4 ARP
+  codec (`Ipv4Address`, `ArpOpcode` request/reply, 28-byte `ArpPacket`
+  parse/write validating htype=1/ptype=0x0800/hlen=6/plen=4/opcode=1|2 and
+  ignoring trailing Ethernet padding), a bounded `ArpCache` (update in place,
+  fail closed `CacheFull` with no mutation), and an `ArpEndpoint<N: Nic>` over
+  `EthernetEndpoint` that broadcasts requests, answers requests for its own IP
+  and learns the sender, learns matching replies, and ignores foreign/other-IP
+  frames. Also closes REVIEW #1435 F4: `EthernetEndpoint::receive` now refuses
+  `len > buf.len()` with `EthError::FrameTooLarge` instead of slicing/panicking,
+  `Nic::receive` documents the `len <= buf.len()` invariant, and a hostile-Nic
+  test pins it; the stale const-assert comment is corrected.
+- **Why:** S17 moves to L3; ARP is the first consumer of the Ethernet layer and
+  needs host-proven packet/cache semantics before IPv4/UDP/TCP and the live
+  e1000 `Nic` wiring. F4 was a cheap fail-closed gap on the shared receive path.
+- **Alternatives:** (a) put ARP in `net.rs` (rejected: driver-heavy file, eth
+  is its own module); (b) strict 28-byte exact parse rejecting padding
+  (rejected: Ethernet pads short frames to 60 bytes, real RX payloads carry
+  trailing pad); (c) eviction policy on a full cache (rejected: fail-closed
+  `CacheFull` keeps mutation deterministic; ageing belongs to a later slice);
+  (d) pending-request queue + retry timer now (deferred: caller retry via
+  `send_request` is the smallest end-to-end shape).
+- **Failure model:** payload < 28 -> `Truncated`; bad htype/ptype/hlen/plen/
+  opcode -> matching `ArpError`; short build buffer -> `BufferTooSmall` with
+  buffer untouched; full cache new address -> `CacheFull` with cache untouched;
+  malformed addressed ARP mutates nothing and sends nothing; NIC/Ethernet
+  refusals propagate as `ArpError::Eth`.
+- **Expected:** 11 arp tests + 1 eth hostile-Nic test (12 new) pass on host.
+- **Measured:** `cargo test -p baseos-kernel arp::` 11/11; `cargo test -p
+  baseos-kernel eth::` 12/12; `cargo test -p baseos-kernel` 688 passed / 1
+  ignored; full `cargo test` green (kernel 688/1 ignored, boot-info 23,
+  serial-marker 4 + guard 2 + S01 harness 4, version 2, doc-tests 5); `cargo
+  clippy -p baseos-kernel --all-targets -- -D warnings` clean; `cargo fmt --all
+  -- --check` clean.
+- **Final:** committed; S17 slice 2 host slice complete. Open note: live e1000
+  `Nic` seam (REVIEW #1431 F3) remains deferred to the live-wiring slice; ARP is
+  not yet wired into the live e1000 path (host-verifiable only). Next S17 slice:
+  IPv4 over EthernetEndpoint/ARP.
