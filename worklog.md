@@ -12161,8 +12161,42 @@ Format per entry (per `implementation-guide.md` §31):
   `UEFI BOOT PASS`.
 - **Decision:** Measured `ns/poll = 6386` gives an implied 16M-poll ceiling of
   ~102.2 s (`capns=102176000000`), while the 100 ms RX budget costs
-  ~15,660 polls � more than three orders of magnitude below
+  ~15,660 polls — more than three orders of magnitude below
   `NIC_WIRE_RX_HARD_POLLS`, so the hard cap terminates a crawling clock long
   after the real time budget without truncating legitimately slow peers.
 - **Final:** committed; #128 remains active for the final close-out review /
   facts update.
+
+## Fix: restore worklog em dash + automated UTF-8/U+FFFD guard (board #139, 2026-12-28)
+
+- **What:** Replaced the lone CP1252 byte `0x97` at `worklog.md:12164` with a
+  proper UTF-8 em dash (`E2 80 94`), so the line reads `polls — more than three
+  orders...`. Added `tests/repo_text_integrity.rs` plus the Cargo wrapper
+  `crates/serial-marker/tests/repo_text_integrity.rs`: the host test runs
+  `git ls-files -z` and fails on invalid UTF-8 (the exact class that lossily
+  decodes to U+FFFD) or any literal U+FFFD in any tracked text file. A second
+  test pins the detector against a raw `0x97` byte, a literal U+FFFD, and a
+  valid em-dash control.
+- **Why:** REVIEW #1423 / TASK #1424: 4th recurrence of the mojibake class
+  (#96, #115, #127); fixing the character alone had not prevented repeat.
+- **Alternatives:** (a) ASCII `-` instead of an em dash (rejected: prior fixes
+  restored the intended em dash and this is prose); (b) gate-script-only check
+  (rejected: a host test runs automatically under `cargo test` and covers
+  every tracked file without a hand-maintained path list).
+- **Expected:** Guard fails before the fix with
+  `worklog.md: invalid UTF-8 at byte 1211098`; passes after; tracked tree is
+  valid UTF-8 with zero U+FFFD.
+- **Measured:** Before fix: `cargo test -p baseos-serial-marker --test
+  repo_text_integrity` failed on `worklog.md` invalid UTF-8 at byte 1211098
+  (1 passed / 1 failed). After fix: that command passes 2/2; default
+  `cargo test` is green (kernel 665 passed / 1 ignored, boot-info 23, kernel
+  doc-tests 5, serial-marker 4 + guard 2 + S01 harness 4, version 2);
+  `cargo test -p baseos-boot-uefi` 96 passed; `cargo clippy -p
+  baseos-serial-marker --all-targets -- -D warnings` clean; `cargo fmt --all
+  -- --check` clean; strict UTF-8 decode of `worklog.md` is valid with 0
+  literal U+FFFD, and the guard reports no offenders across all tracked files.
+- **Final:** committed; #139 done; #128 approved by REVIEW #1423 with its only
+  remaining doc blocker fixed and guarded here.
+- **#128 close-out:** REVIEW #1423 approved the live NIC-WIRE slice; the only
+  remaining blocker was this doc defect, fixed and guarded here, so #128 has
+  no open residual and no further S16 work is required.
