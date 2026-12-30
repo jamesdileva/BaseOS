@@ -12252,3 +12252,33 @@ Format per entry (per `implementation-guide.md` §31):
   clean.
 - **Final:** committed; S17 slice 1 host slice complete, next S17 slice is ARP
   over this frame layer.
+
+## S17 slice 1 follow-up: close REVIEW #1431 (multicast classification + parse bound) (2026-12-29)
+
+- **Decision:** add `FrameDestination` (`Local` / `Broadcast` / `Multicast` /
+  `Other`) plus `EthernetFrame::destination(local)`; `is_for` stays true only
+  for `Local` and `Broadcast` and now explicitly documents that multicast is
+  excluded so IPv6 NDP can opt in via `destination` without an L2 API break
+  (F1). `EthernetFrame::parse` now enforces the `MAX_FRAME_LEN` upper bound
+  with `EthError::FrameTooLarge` so the enum doc matches the code (F2).
+- **Why:** both review findings were non-blocking for ARP but cheap to close
+  now; the multicast seam determines the S17 IPv6/NDP shape and the missing
+  parse bound was a real doc/code mismatch on a public function.
+- **Alternatives:** (a) only document multicast exclusion + pin a test
+  (rejected: still forces an API break for NDP); (b) narrow the `FrameTooLarge`
+  doc instead of enforcing in parse (rejected: leaves a needless hole in a
+  pub parser); (c) wire a live `Nic` impl for the e1000 in this slice (F3,
+  deferred: non-blocking, belongs to the live-wiring slice).
+- **Failure model:** raw frame < 14 bytes -> `FrameTooShort`; raw frame >
+  `MAX_FRAME_LEN` -> `FrameTooLarge`; payload > `MAX_PAYLOAD_LEN` ->
+  `FrameTooLarge` with nothing transmitted; multicast classified but never
+  accepted by `is_for`.
+- **Expected:** 11 eth tests (3 new: oversized parse reject + max parse
+  accept, multicast classified-not-accepted, 4-way destination classification).
+- **Measured:** `cargo test -p baseos-kernel eth::` 11/11 pass; full `cargo
+  test` green (kernel 676 passed / 1 ignored, boot-info 23, serial-marker 4 +
+  guard 2 + S01 harness 4, version 2, doc-tests 5); `cargo clippy -p
+  baseos-kernel --all-targets -- -D warnings` clean; `cargo fmt --all -- --check`
+  clean.
+- **Final:** committed; REVIEW #1431 F1/F2 closed; F3 (live `Nic` seam) is the
+  open note for the live e1000 wiring slice.

@@ -9,7 +9,8 @@
 //!
 //! Failure model (fail-closed, never panics, no partial output on refuse):
 //! - A raw frame shorter than the 14-byte header -> [`EthError::FrameTooShort`].
-//! - A payload above [`MAX_PAYLOAD_LEN`] -> [`EthError::FrameTooLarge`]
+//! - A raw frame above [`MAX_FRAME_LEN`] -> [`EthError::FrameTooLarge`]. A
+//!   payload above [`MAX_PAYLOAD_LEN`] likewise -> [`EthError::FrameTooLarge`]
 //!   (nothing is transmitted).
 //! - A caller buffer shorter than the frame being built ->
 //!   [`EthError::BufferTooSmall`] (the buffer is left untouched).
@@ -83,6 +84,21 @@ impl EtherType {
     }
 }
 
+/// How a frame's destination relates to a local hardware address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDestination {
+    /// Addressed to the local unicast address.
+    Local,
+    /// Addressed to [`MacAddress::BROADCAST`].
+    Broadcast,
+    /// A multicast group address (e.g. IPv6 `33:33:xx:xx:xx:xx`). Deliberately
+    /// not accepted by [`EthernetFrame::is_for`]; upper layers such as IPv6
+    /// NDP opt in through [`EthernetFrame::destination`].
+    Multicast,
+    /// Addressed to some other unicast host.
+    Other,
+}
+
 /// Borrowed Ethernet II frame: parsed header plus payload slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EthernetFrame<'a> {
@@ -93,11 +109,14 @@ pub struct EthernetFrame<'a> {
 }
 
 impl<'a> EthernetFrame<'a> {
-    /// Parse a raw frame. Fails closed on anything shorter than the header;
-    /// an empty payload is valid.
+    /// Parse a raw frame. Fails closed on anything shorter than the header or
+    /// longer than [`MAX_FRAME_LEN`]; an empty payload is valid.
     pub fn parse(frame: &'a [u8]) -> Result<Self, EthError> {
         if frame.len() < ETHERNET_HEADER_LEN {
             return Err(EthError::FrameTooShort);
+        }
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(EthError::FrameTooLarge);
         }
         let mut dst = [0u8; 6];
         let mut src = [0u8; 6];
@@ -136,10 +155,29 @@ impl<'a> EthernetFrame<'a> {
         self.payload
     }
 
+    /// Classify the destination relative to `local`.
+    #[must_use]
+    pub fn destination(&self, local: MacAddress) -> FrameDestination {
+        if self.dst == local {
+            FrameDestination::Local
+        } else if self.dst.is_broadcast() {
+            FrameDestination::Broadcast
+        } else if self.dst.is_multicast() {
+            FrameDestination::Multicast
+        } else {
+            FrameDestination::Other
+        }
+    }
+
     /// `true` when `local` may accept this frame: addressed to it or broadcast.
+    /// Multicast is deliberately excluded; IPv6 NDP opts in via
+    /// [`Self::destination`].
     #[must_use]
     pub fn is_for(&self, local: MacAddress) -> bool {
-        self.dst == local || self.dst.is_broadcast()
+        matches!(
+            self.destination(local),
+            FrameDestination::Local | FrameDestination::Broadcast
+        )
     }
 }
 
@@ -280,6 +318,44 @@ mod tests {
         let header_only = [0u8; ETHERNET_HEADER_LEN];
         let frame = EthernetFrame::parse(&header_only).unwrap();
         assert!(frame.payload().is_empty());
+    }
+
+    #[test]
+    fn parse_rejects_frames_above_the_ethernet_limit() {
+        let oversized = [0u8; MAX_FRAME_LEN + 1];
+        assert_eq!(
+            EthernetFrame::parse(&oversized).unwrap_err(),
+            EthError::FrameTooLarge
+        );
+        let max = [0u8; MAX_FRAME_LEN];
+        let frame = EthernetFrame::parse(&max).unwrap();
+        assert_eq!(frame.payload().len(), MAX_PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn multicast_is_not_for_local_but_is_classified() {
+        let multicast = MacAddress::new([0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+        let mut out = [0u8; MAX_FRAME_LEN];
+        let len = write_frame(&mut out, multicast, A, EtherType::IPV6, b"ndp").unwrap();
+        let frame = EthernetFrame::parse(&out[..len]).unwrap();
+        assert!(!frame.is_for(A), "multicast must be an explicit opt-in");
+        assert_eq!(frame.destination(A), FrameDestination::Multicast);
+    }
+
+    #[test]
+    fn destination_classifies_all_four_cases() {
+        let multicast = MacAddress::new([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]);
+        let mut out = [0u8; MAX_FRAME_LEN];
+        for (dst, expected) in [
+            (A, FrameDestination::Local),
+            (MacAddress::BROADCAST, FrameDestination::Broadcast),
+            (multicast, FrameDestination::Multicast),
+            (B, FrameDestination::Other),
+        ] {
+            let len = write_frame(&mut out, dst, A, EtherType::IPV4, b"x").unwrap();
+            let frame = EthernetFrame::parse(&out[..len]).unwrap();
+            assert_eq!(frame.destination(A), expected, "dst {dst:?}");
+        }
     }
 
     #[test]
